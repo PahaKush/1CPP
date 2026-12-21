@@ -1,0 +1,484 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Конфигурация из нескольких общих модулей: компоновка в один модуль."""
+
+from __future__ import annotations
+
+import copy
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, fields, replace
+from functools import cache
+from pathlib import Path
+
+from .ast_utils import transform, walk
+from .configuration import standalone_context
+from .context import ModuleContext
+from .errors import CompileError, too_deep
+from .lexer import normalize_newlines, read_source
+from .lint import config_errors, configuration_warnings, lint, platform_rules
+from .lint.style import style_warnings
+from .lowering import lower
+from .nodes import (
+    ASSIGNMENTS,
+    ExprStmt,
+    ForEachStmt,
+    FuncCall,
+    FuncDecl,
+    MethodCall,
+    Module,
+    Node,
+    UndefLit,
+    VarRef,
+)
+from .parser import parse
+from .preproc import OSCRIPT_SYMBOLS, VM_SYMBOLS, Block, Region, guard_active, guard_text
+from .semantic import (
+    Prepared,
+    analyzed_module,
+    call_sites,
+    check_declarations,
+    check_methods_only,
+    coexists,
+    is_suppressed,
+    method_modes,
+    method_table,
+    method_variants,
+    prepare,
+    required_args,
+    resolve_calls,
+    site_active,
+)
+from .symbols import declared_names
+from .symbols import local_names as symbols_local_names
+from .transpiler import BSLTranspiler
+
+LINE_STRIDE = 100_000
+SEPARATOR = "__"
+
+
+class LinkError(CompileError):
+    """Ошибка компиляции в одном из модулей конфигурации (module — его имя)."""
+
+    def __init__(self, module: str, message: str, line: int = 0, col: int = 0):
+        self.module = module
+        super().__init__(message, line, col)
+
+
+@dataclass
+class LinkWarning:
+    module: str
+    line: int
+    col: int
+    code: str
+    message: str
+
+
+@dataclass
+class Linked:
+    module: Module  # склеенный модуль: методы всех общих модулей с именами Модуль__Метод
+    names: list[str]  # имена модулей по порядку; модуль k (с 1) — строки k * LINE_STRIDE + n
+    sources: dict[str, Module] = field(default_factory=dict)  # разобранные модули по именам
+    warnings: list[LinkWarning] = field(default_factory=list)
+
+    def origin(self, line: int) -> tuple[str, int]:
+        """Строка склеенного модуля -> (имя модуля, строка его исходника)."""
+        k, n = divmod(line, LINE_STRIDE)
+        return (self.names[k - 1] if 1 <= k <= len(self.names) else "?"), n
+
+    def display(self, text: str) -> str:
+        """Модуль__Метод в тексте -> Модуль.Метод: только имена модулей (в них «__» нет), а «__» в своих именах
+        программы остаются как есть."""
+        if not self.names:
+            return text
+        mods = "|".join(re.escape(n) for n in sorted(self.names, key=len, reverse=True))
+        return re.sub(rf"(?<!\w)({mods}){SEPARATOR}(?=\w)", r"\1.", text)
+
+    def qualified(self, module: str, method: str) -> str:
+        """Имя метода в склеенном модуле: Модуль__Метод (как объявлен, с регистром объявления)."""
+        mod = self.sources[_key(self.names, module)]
+        decl = method_table(mod)[method.lower()]
+        return f"{_key(self.names, module)}{SEPARATOR}{decl.name}"
+
+
+def _key(names: list[str], name: str) -> str:
+    for n in names:
+        if n.lower() == name.lower():
+            return n
+    raise KeyError(name)
+
+
+def local_names(m: FuncDecl) -> set[str]:
+    """Имена, которые в методе — переменные: параметры, Перем, присваивания, переменные циклов (начало Для (;;) —
+    присваивание, его walk обходит)."""
+    return {p.name.lower() for p in m.params} | symbols_local_names(m.body)
+
+
+@cache
+def _position_fields(cls: type[Node]) -> tuple[str, ...]:
+    """Дополнительные координаты узла. *_line — строка, *_position — пара (строка, колонка),
+    множественное число — кортеж таких значений. Общие line и ends есть у всех узлов."""
+    return tuple(f.name for f in fields(cls) if f.name.endswith(("_line", "_lines", "_position", "_positions")))
+
+
+def _shift_lines(tree: FuncDecl, offset: int, blocks: dict[Block | Region, Block | Region]):
+    """Копия метода со строками склейки. У всех методов одного блока общая копия его позиций."""
+    def shifted(line: int) -> int:
+        return line + offset if line else 0
+
+    def shift(position):
+        line, col = position
+        return (line + offset, col) if line else position
+
+    for block, _ in tree.nest:
+        if block not in blocks:
+            clone = replace(block, line=shifted(block.line), end_line=shifted(block.end_line))
+            if isinstance(clone, Block):
+                clone.branch_lines = [shifted(line) for line in clone.branch_lines]
+            blocks[block] = clone
+    tree = copy.deepcopy(tree, {id(b): blocks[b] for b, _ in tree.nest})
+    for n in walk(tree):
+        if n.line:
+            n.line += offset
+        for name in _position_fields(type(n)):
+            value = getattr(n, name)
+            move = shift if name.endswith(("_position", "_positions")) else shifted
+            setattr(n, name, tuple(map(move, value)) if name.endswith("s") else move(value))
+        if n.ends:
+            n.ends = tuple(e + offset if e else e for e in n.ends)
+    return tree
+
+
+def _at(new: Node, old: Node) -> Node:
+    new.line, new.col = old.line, old.col
+    return new
+
+
+def _target_modes(active: set[str], caller: ModuleContext, target: str, dest: ModuleContext) -> set[str]:
+    """Вызов своей копии общего модуля либо серверной, если клиент видит модуль только по «Вызов сервера»."""
+    modes = active.intersection(dest.modes)
+    if "S" in dest.modes and any(k in "TW" and target.lower() in caller.names.get(k, ())
+                                 for k in active - modes):
+        modes.add("S")
+    return modes
+
+
+def _module_sites(module: Module, ctx: ModuleContext | None, modules: set[str], known: set[str]):
+    """Условия вызовов через точку и ссылки на видимые модули до замены узлов."""
+    sites = {}
+    visible = set()
+    kinds = (MethodCall, VarRef, ForEachStmt)
+    modes = {}
+    for n, conds, caller in call_sites(module, kinds):
+        if isinstance(n, MethodCall):
+            sites[n.line, n.col, n.method.lower()] = conds
+            continue
+        key = (n.var if isinstance(n, ForEachStmt) else n.name).lower()
+        if key not in modules:
+            continue
+        if ctx is None or not ctx.complete or key not in known:
+            visible.add(id(n))
+            continue
+        if id(caller) not in modes:
+            modes[id(caller)] = method_modes(module, caller, ctx, ctx.directives_split, for_checks=False)
+        if any(key in ctx.names.get(k, ()) and site_active(conds, s) for k, s in modes[id(caller)]):
+            visible.add(id(n))
+    return sites, visible
+
+
+def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = False,
+         context_for: Callable[[str, Module], ModuleContext | None] | None = None) -> Linked:
+    """{имя общего модуля: исходник 1C++} -> склеенный модуль. Ошибка — LinkError с именем модуля.
+    for_check — статический анализ по видам компиляции вызова, независимо от символов VM и OneScript.
+    vm_only — исполнение только в эмуляторе, с обычными ошибками вызова недоступного метода.
+    context_for передаёт описатели модулей для проверки каталога."""
+    names = list(sources)
+    lowered = [n.lower() for n in names]
+    if len(set(lowered)) != len(lowered):
+        raise LinkError("", "имена общих модулей повторяются")
+    for name in names:
+        if SEPARATOR in name:
+            # А + Б__В и А__Б + В дали бы в склеенном модуле одно имя А__Б__В
+            raise LinkError(name, f"имя общего модуля с «{SEPARATOR}» — компоновщик так не умеет: в склеенном модуле "
+                                  f"метод — Модуль{SEPARATOR}Метод")
+    parsed: dict[str, Module] = {}
+    checked: dict[str, Module] = {}
+    contexts: dict[str, ModuleContext] = {}
+    variants: dict[str, dict[str, list[FuncDecl]]] = {}  # и варианты метода из веток #Если
+    for name in names:
+        try:
+            module = parse(sources[name])
+            ctx = context_for(name, module) if for_check and context_for is not None else None
+            check_declarations(module, ctx)
+            if ctx is None or ctx.kind not in ("Common", "CommandModule"):
+                check_methods_only(module, ctx)
+            checked[name] = analyzed_module(module, ctx)
+            if ctx is not None:
+                contexts[name] = ctx
+            method_table(module, ctx)
+            variants[name.lower()] = method_variants(checked[name])
+        except CompileError as e:
+            raise LinkError(name, e.message, e.line, e.col) from None
+        except RecursionError:
+            raise LinkError(name, too_deep().message) from None
+        parsed[name] = module
+
+    known = {key.lower() for key, dest in contexts.items() if dest.kind and dest.complete}
+    modules = set(lowered)
+    methods: list[FuncDecl] = []
+    warnings: list[LinkWarning] = []
+    suppress: dict[int, set[str]] = {}
+    notes: list = []
+    for k, name in enumerate(names, start=1):
+        offset = k * LINE_STRIDE
+        blocks: dict[Block | Region, Block | Region] = {}
+        ctx = contexts.get(name)
+        try:
+            # transform может заменить вызов вместе с его аргументами. Привязка — по месту до преобразования.
+            bound = {(c.node.line, c.node.col): c for c in resolve_calls(parsed[name], ctx, for_checks=False)
+                     if c.own}
+            sites, visible = _module_sites(parsed[name], ctx, modules, known)
+        except CompileError as e:
+            raise LinkError(name, e.message, e.line, e.col) from None
+        except RecursionError:
+            raise LinkError(name, too_deep().message) from None
+        for m in checked[name].methods:
+            views = method_modes(parsed[name], m, ctx, ctx.directives_split) if ctx is not None else None
+            if ctx is not None and not views and not method_modes(parsed[name], m, ctx, ctx.directives_split,
+                                                                  for_checks=False):
+                continue
+            shadow = ({p.name.lower() for p in m.params}
+                      | declared_names(m.body)) & modules
+            clash = set()
+            for stmt in walk(m.body):
+                if isinstance(stmt, ASSIGNMENTS) and id(stmt.target) in visible:
+                    clash.add(stmt.target.name.lower())
+                if isinstance(stmt, ForEachStmt) and id(stmt) in visible:
+                    clash.add(stmt.var.lower())
+            clash -= shadow
+            if clash:
+                raise LinkError(name, f"{m.name}: переменная {min(clash)} названа как общий модуль — в 1С присваивание ей "
+                                      f"падает при выполнении («Поле объекта недоступно для записи»), переименуйте",
+                                m.line, m.col)
+            calls_modules = modules - shadow
+            # По месту, как sites: transform снизу вверх копирует MethodCall вместе с изменённым аргументом.
+            stmt_calls = {(n.expr.line, n.expr.col, n.expr.method.lower()) for n in walk(m)
+                          if isinstance(n, ExprStmt) and isinstance(n.expr, MethodCall)}
+
+            def relink(node: Node, bound=bound, name=name, sites=sites, stmt_calls=stmt_calls,
+                       calls_modules=calls_modules, visible=visible, views=views, ctx=ctx) -> Node:
+                if isinstance(node, FuncCall) and (call := bound.get((node.line, node.col))):
+                    return replace(node, name=f"{name}{SEPARATOR}{call.own[0].name}", platform_name=call.platform_name)
+                if isinstance(node, MethodCall) and isinstance(node.obj, VarRef) \
+                        and node.obj.name.lower() in calls_modules and id(node.obj) in visible:
+                    target = _key(names, node.obj.name)
+                    # варианты метода из веток #Если: экспортный может быть не в каждой (Экспорт — у варианта); в счёт —
+                    # те, с которыми вызов может оказаться в одном виде компиляции
+                    conds = sites.get((node.line, node.col, node.method.lower()), ())
+                    every = variants[target.lower()].get(node.method.lower(), [])
+                    dest = contexts.get(target)
+                    if views is None or dest is None:
+                        found = [v for v in every if coexists(conds, v)]
+                    else:
+                        active = {k for k, s in views if site_active(conds, s)}
+                        modes = _target_modes(active, ctx, target, dest)
+                        if not modes:
+                            # Ветка выключена либо модуль недоступен (E100 по исходнику).
+                            return _at(MethodCall(_at(UndefLit(), node), node.method, node.args), node)
+                        found = [v for v in every if any(k in modes for k, _ in method_modes(
+                            parsed[target], v, dest, dest.directives_split, for_checks=False))]
+                    exported = [m for m in found if m.export]
+                    hidden = next((m for m in found if not m.export), None)
+                    if hidden is not None and not is_suppressed(parsed[name], "W201", node.line):
+                        what = ("нет среди экспортных" if not exported else
+                                f"нет среди экспортных под {guard_text(hidden.preproc)} (экспортный — в другой ветке)")
+                        warnings.append(LinkWarning(
+                            name, node.line, node.col, "W201",
+                            f"метода {target}.{node.method} {what} — 1С скомпилирует, а при выполнении «Метод объекта не "
+                            f"обнаружен ({node.method})»",
+                        ))
+                    elif not found and not is_suppressed(parsed[name], "W201", node.line):
+                        where = ""
+                        if every:
+                            where = " там, где стоит вызов"
+                            if len(every) == 1:
+                                v = every[0]
+                                guard = guard_text(v.preproc) or (f"&{v.directive}" if v.directive else "")
+                                if guard:
+                                    where += f" (он только под {guard})"
+                        warnings.append(LinkWarning(
+                            name, node.line, node.col, "W201",
+                            f"метода {target}.{node.method} нет{where} — 1С скомпилирует, а при выполнении «Метод объекта "
+                            f"не обнаружен ({node.method})»",
+                        ))
+                    # эмулятор выполняет вариант внешнего соединения (VM_SYMBOLS): нет его или неэкспортный — та же
+                    # ошибка, что в 1С. Вызов там, где эмулятор его не выполнит (#Если ТонкийКлиент), — по вариантам,
+                    # с которыми он компилируется: есть экспортный — обычный вызов, его аргументы проверяются
+                    def missing_in(symbols) -> bool:
+                        if not site_active(conds, symbols):
+                            return not exported
+                        active = next((m for m in found if guard_active(m.preproc, symbols)), None)
+                        return active is None or not active.export
+
+                    missing = not exported if for_check else missing_in(VM_SYMBOLS)
+                    if not (for_check or vm_only) and missing != missing_in(OSCRIPT_SYMBOLS):
+                        # склеенный модуль один и для эмулятора, и для OneScript (все символы ложны)
+                        raise LinkError(name, f"вызов {target}.{node.method}: в эмуляторе и в OneScript — разные варианты "
+                                              f"метода, экспортный и нет; склеенный модуль так не выразить",
+                                        node.line, node.col)
+                    if missing or (for_check and contexts):
+                        # После склейки виды исходных модулей теряются. Проверяем каждый доступный экспорт
+                        # здесь, пока известны обе стороны вызова, а также перед подменой отсутствующего метода.
+                        for v in exported:
+                            if not v.is_func and (node.line, node.col, node.method.lower()) not in stmt_calls:
+                                raise LinkError(name, f"Обращение к процедуре {target}.{node.method} как к функции",
+                                                node.line, node.col)
+                            if not required_args(v) <= len(node.args) <= len(v.params):
+                                many = len(node.args) > len(v.params)
+                                raise LinkError(name, f"{'Слишком много' if many else 'Недостаточно'} фактических "
+                                                      f"параметров в вызове {target}.{node.method}", node.line, node.col)
+                    if missing:
+                        if for_check:
+                            return _at(MethodCall(_at(UndefLit(), node), node.method, node.args), node)
+                        return _at(MethodCall(_at(FuncCall("ИнформацияОбОшибке", []), node), node.method, node.args),
+                                   node)
+                    return _at(FuncCall(f"{target}{SEPARATOR}{exported[0].name}", node.args, exported_only=True), node)
+                return node
+
+            try:
+                body = transform(m.body, relink)
+                params = transform(m.params, relink)
+                # Поля метода, области и позиции нужны и склеенному модулю для дальнейшей генерации BSL.
+                decl = replace(m, name=f"{name}{SEPARATOR}{m.name}", params=params, body=body, origin=(name, m.name))
+                shifted = _shift_lines(decl, offset, blocks)
+            except LinkError:
+                raise
+            except CompileError as e:
+                raise LinkError(name, e.message, e.line or m.line, e.col or m.col) from None
+            except RecursionError:
+                raise LinkError(name, too_deep().message, m.line, m.col) from None
+            for n in walk(body):
+                if isinstance(n, VarRef) and n.name.lower() in calls_modules and id(n) in visible:
+                    raise LinkError(name, f"общий модуль {n.name} значением (присвоить, передать, свойство) 1С принимает, "
+                                          f"а эмулятор и анализатор — нет: вызывайте его методы напрямую", n.line, n.col)
+            methods.append(shifted)
+        # по числу строк текста, а не по узлам: «}» метода и комментарии после последнего оператора — тоже строки
+        # модуля, и 1cpp-ignore-file действует на них (опечатка в 1cpp-ignore в конце файла — W001 и при проверке каталога)
+        last = normalize_newlines(sources[name]).count("\n") + 1
+        if last >= LINE_STRIDE:
+            # строки модуля k — k * LINE_STRIDE + n: длиннее — и origin() отнёс бы хвост к следующему модулю
+            raise LinkError(name, f"модуль длиннее {LINE_STRIDE - 1} строк — компоновщик так не умеет", last)
+        for line, codes in parsed[name].suppress.items():
+            if line > last:  # отдельный комментарий без следующей строки кода
+                continue
+            for target_line in (range(1, last + 1) if line == 0 else [line]):
+                suppress.setdefault(offset + target_line, set()).update(codes)
+        # (строка, колонка, коды, не коды, директива)
+        notes += [(offset + note[0], *note[1:]) for note in parsed[name].ignore_notes]
+    linked = Module([], methods, [], suppress=suppress, ignore_notes=notes, linked_modules=tuple(names))
+    return Linked(linked, names, parsed, warnings)
+
+
+def link_error(linked: Linked | None, e: CompileError) -> LinkError:
+    """Ошибка проверки склеенного модуля -> ошибка в строке исходного модуля."""
+    if isinstance(e, LinkError) or linked is None:
+        return e if isinstance(e, LinkError) else LinkError("", e.message, e.line, e.col)
+    module, line = linked.origin(e.line)
+    return LinkError(module, linked.display(e.message), line, e.col)
+
+
+@dataclass
+class ModuleDiagnostic:
+    module: str
+    line: int
+    col: int
+    code: str
+    message: str
+
+
+def module_files(path: str | Path) -> dict[str, Path]:
+    """Реальные пути модулей без вложенных каталогов. Имена в 1С не различают регистр."""
+    paths = {}
+    seen = {}
+    for file in sorted(Path(path).iterdir()):
+        if file.suffix.lower() != ".1cpp" or not file.is_file():
+            continue
+        key = file.stem.lower()
+        if key in seen:
+            raise ValueError(f"имена общих модулей повторяются: {seen[key]} и {file.name}")
+        seen[key] = file.name
+        paths[file.stem] = file
+    return paths
+
+
+def read_modules(path: str | Path, *, files: dict[str, Path] | None = None) -> dict[str, str]:
+    """Каталог конфигурации: файл <Имя>.1cpp — общий модуль Имя (по алфавиту)."""
+    if files is None:
+        files = module_files(path)
+    return {name: read_source(file) for name, file in files.items()}
+
+
+def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(), context: str | None = None,
+                  contexts: Mapping[str, ModuleContext | None] | Callable[[str, Module], ModuleContext | None] | None = None,
+                  *, audit: bool = False, performance: bool = False,
+                  queries: bool = False, query_style: bool = False, style: bool = False) -> tuple[Linked, list[ModuleDiagnostic]]:
+    """Проверяет вызовы между общими модулями и возвращает сообщения с координатами исходных файлов."""
+    limited = standalone_context(context) if context and contexts is None else None
+    resolve = contexts
+    contexts = {} if resolve is not None else None
+
+    def context_for(name: str, module: Module) -> ModuleContext | None:
+        if resolve is None:
+            return limited
+        config = resolve(name, module) if callable(resolve) else resolve.get(name)
+        if config is not None:
+            contexts[name] = config
+        return config
+
+    linked = link(sources, for_check=True, context_for=context_for)
+    # общие модули каталога — тоже имена глобального контекста: Модуль.Метод() — не имя платформы не из контекста
+    names = frozenset(extern) | frozenset(sources)
+    new_modules = frozenset(n for n in sources if contexts is not None and not (contexts.get(n) and contexts[n].kind))
+    linked_modules = frozenset(n.lower() for n in sources)
+    config_extern = frozenset(extern) | new_modules
+    platform: list[ModuleDiagnostic] = []
+    for name in sources:
+        config = contexts.get(name) if contexts else limited
+        try:
+            form = None if config is not None else context == "form"
+            prepared = prepare(linked.sources[name], config, extern=config_extern, form=form)
+            t = BSLTranspiler(context=config, form=form)
+            bsl = t.transpile(prepared)  # дерево разбора транслятор не меняет (ast_utils.transform)
+            found = platform_rules(prepared, sources[name], context, (t, bsl), names)
+            if queries or query_style:
+                from .lint import query_warnings
+                found.extend(query_warnings(prepared, query_style))
+            if style:
+                # Секции, параметры и подавления принадлежат исходному файлу.
+                found.extend(style_warnings(prepared))
+            if config is not None and config.complete:
+                # Для известных модулей видимость задаёт выгрузка. Сигнатуры модулей каталога берутся из его файлов.
+                errors = config_errors(prepared.module, config, config_extern)
+                unknown_calls = {(d.line, d.col) for d in errors if d.code == "E101"}
+                found = [d for d in found if d.code != "B006" or (d.line, d.col) not in unknown_calls] + errors
+                found.extend(configuration_warnings(prepared.module, config, config_extern, linked_modules))
+        except CompileError as e:
+            raise LinkError(name, e.message, e.line, e.col) from None
+        platform += [ModuleDiagnostic(name, d.line, d.col, d.code, d.message) for d in found]
+    # Перем … Экспорт модулей приложения — общие на всю выгрузку: запись в них — не своя переменная склейки (W304, W302)
+    try:
+        module = Prepared(lower(linked.module), form=False) if contexts else linked.module
+        diags = lint(module, info=info, extern=extern, form=False, context=limited,
+                     audit=audit, performance=performance, linked_contexts=contexts)
+    except CompileError as e:
+        raise link_error(linked, e) from None
+    out = [ModuleDiagnostic(w.module, w.line, w.col, w.code, w.message) for w in linked.warnings] + platform
+    for d in diags:
+        module, line = linked.origin(d.line)
+        if d.code == "W100" and contexts and module in contexts and contexts[module].complete:
+            continue  # имена модуля знает описатель: чтение неизвестного имени — E100
+        out.append(ModuleDiagnostic(module, line, d.col, d.code, linked.display(d.message)))
+    order = {n: i for i, n in enumerate(linked.names)}
+    out.sort(key=lambda d: (order.get(d.module, len(order)), d.line, d.col, d.code))
+    return linked, out

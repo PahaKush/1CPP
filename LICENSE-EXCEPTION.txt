@@ -1,0 +1,17 @@
+1C++ generated BSL output permission
+
+The 1C++ compiler is licensed under the Mozilla Public License, version 2.0
+(MPL-2.0). The following additional permission applies to BSL output.
+
+To the extent that the copyright holders of 1C++ have rights in code
+automatically inserted into generated BSL, including the _1cpp* helper
+functions, they grant everyone worldwide, perpetual, royalty-free permission
+to use, copy, modify, distribute, sublicense and sell that code as part of
+the output or works derived from it, under terms of their choice.
+
+You do not have to include this notice, apply the MPL-2.0 to the output or
+disclose your source code solely because the output contains this code.
+
+This permission does not change the rights in the input or in third-party
+material. It does not apply to the compiler itself or to copies of its
+source code taken outside the process of generating BSL.

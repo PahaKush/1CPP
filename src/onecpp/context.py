@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Вид модуля 1С — один описатель для компилятора, анализатора, транслятора и bslcheck."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from .ast_utils import directive_key
+from .preproc import CONTEXTS, guard_active
+
+# Виды компиляции -> имена в таблице истинности препроцессора.
+COMPILATION_VIEWS = {
+    "T": "ТонкийКлиент", "W": "ВебКлиент", "S": "Сервер", "X": "ВнешнееСоединение",
+    "K": "ТолстыйКлиентОбычноеПриложение", "U": "ТолстыйКлиентУправляемоеПриложение",
+    "M": "МобильныйКлиент", "A": "МобильноеПриложениеКлиент",
+    "B": "МобильноеПриложениеСервер", "J": "МобильныйАвтономныйСервер",
+}
+VIEW_SYMBOLS = {mode: CONTEXTS[name] for mode, name in COMPILATION_VIEWS.items()}
+ALL_VIEWS = "".join(COMPILATION_VIEWS)
+CLIENT_VIEWS = frozenset(k for k, symbols in VIEW_SYMBOLS.items() if "НаКлиенте" in symbols)
+SERVER_VIEWS = frozenset(k for k, symbols in VIEW_SYMBOLS.items() if "НаСервере" in symbols)
+FORM_SERVER_VIEWS = SERVER_VIEWS - CLIENT_VIEWS - {"X"}
+_CHECK_NAMES = {
+    "T": "тонкий клиент", "W": "веб-клиент", "S": "сервер", "X": "внешнее соединение",
+    "K": "толстый клиент (обычное приложение)",
+}
+CHECK_MODES = {k: (COMPILATION_VIEWS[k], name) for k, name in _CHECK_NAMES.items()}
+ALL_MODES = "".join(CHECK_MODES)  # TWSXK
+EXTRA_VIEWS = "".join(k for k in ALL_VIEWS if k not in ALL_MODES)
+BSL_CONTEXTS = ALL_MODES.replace("W", "")  # доступность имён справки, без веб-клиента
+DIRECTED_KINDS = frozenset({"Form", "CommandModule"})  # виды модуля выгрузки, где директивы делят клиент и сервер
+_COMMON_EXTRA_SOURCES = {"U": "STW", "M": "TW", "A": "TW", "B": "S"}
+UNVERIFIED_COMMON_VIEWS = "".join(k for k in EXTRA_VIEWS if k not in _COMMON_EXTRA_SOURCES)
+
+
+def extra_common_views(modes: str) -> str:
+    """Дополнительная локальная компиляция общего модуля по подтверждённым флагам.
+
+    В исходной маске S означает флаг «Сервер», TW — «Клиент (управляемое приложение)».
+    Матрица 1С 8.3.27 проверена на глобальных и неглобальных модулях, включая «Вызов сервера».
+    """
+    return "".join(k for k, required in _COMMON_EXTRA_SOURCES.items() if any(c in modes for c in required))
+
+
+def directed_syntax_modes(modes: str) -> str:
+    """Виды разбора формы или команды поверх видов проверки имён."""
+    extra = ("UMA" if "T" in modes or "W" in modes else "") + ("B" if "S" in modes else "")
+    return modes + "".join(k for k in extra if k not in modes)
+
+
+def bsl_contexts(modes: str) -> str:
+    """Виды компиляции (буквы CHECK_MODES) -> контексты bslcheck (без веб-клиента)."""
+    return "".join(c for c in BSL_CONTEXTS if c in modes)
+
+
+@dataclass(frozen=True)
+class ModuleKind:
+    """Контекст модуля для bslcheck."""
+    contexts: str | None       # где компилируется код модуля вне методов с директивой; None — неизвестно
+    directives: bool = False    # действуют ли &НаКлиенте/&НаСервере
+    default_method: str | None = None  # контекст метода без директивы (форма — сервер)
+    own: tuple[str, ...] = ()  # семейства собственных методов справки (вызов без точки): F, O, FR…
+    attrs: frozenset = frozenset()  # собственные имена модуля из выгрузки (configuration.module_own): имя без точки —
+                                    # они, а не глобальный контекст (реквизит ТипШтрихкода справочника)
+    common: bool = False       # общий модуль: только методы, без Перем и тела (B015)
+    modes: str | None = None   # виды синтаксической проверки, включая дополнительные виды
+    command: bool = False      # модуль команды: директивы как у формы, только методы как у общего модуля
+    catalog_manager: bool = False
+    object_properties_known: bool = False  # свойства в списке подтверждены для данного объекта
+    manager_methods_only: bool = False
+
+    @property
+    def methods_only(self) -> bool:
+        return self.common or self.command or self.manager_methods_only
+
+    @property
+    def methods_location(self) -> str:
+        if self.manager_methods_only:
+            return "модуле менеджера"
+        return "модуле команды" if self.command else "общем модуле"
+
+    @classmethod
+    def for_module(cls, modes: str, kind: str, own: tuple[str, ...], attrs: frozenset[str], *,
+                   split: bool, catalog_manager: bool = False, object_properties_known: bool = False,
+                   manager_methods_only: bool = False) -> ModuleKind:
+        """Из описания модуля выгрузки или явного контекста в режимы синтаксической проверки BSL."""
+        syntax = modes
+        if split:
+            syntax = directed_syntax_modes(modes)
+        elif kind == "Common":
+            syntax += "".join(k for k in extra_common_views(modes) if k not in modes)
+        return cls(bsl_contexts(modes) or None, split, "S" if split else None, own, attrs,
+                   common=kind == "Common", modes=syntax, command=kind == "CommandModule",
+                   catalog_manager=catalog_manager, object_properties_known=object_properties_known,
+                   manager_methods_only=manager_methods_only)
+
+
+UNKNOWN = ModuleKind(None)
+# --context у bslcheck и onecpp check: вид модуля без выгрузки; у E100/E101 с --config — виды компиляции модуля,
+# которого в выгрузке нет (новый модуль). Форма и объект — те же виды, что у модуля выгрузки (configuration.KIND_MODES)
+CONTEXT_MODES = {"server": "S", "client": "TW", "extconn": "X", "form": "TWKS", "object": "SXK"}
+CONTEXT_OPTIONS = {
+    name: ModuleKind.for_module(modes, "", {"form": ("F",), "object": ("O",)}.get(name, ()),
+                                frozenset(), split=name == "form")
+    for name, modes in CONTEXT_MODES.items()
+}
+
+
+@dataclass(frozen=True)
+class ModuleContext:
+    """Что о модуле известно из конфигурации (onecpp.configuration): виды, в которых 1С его компилирует (буквы
+    CHECK_MODES), имена конфигурации в каждом виде (общие модули — по флагам, Перем … Экспорт модулей приложения,
+    реквизиты и собственные свойства объекта или формы, предопределённые элементы менеджера) и модуль ли это формы.
+    С ним чтение до присваивания и вызов несуществующей функции — ошибки компиляции, как в 1С: имён, которых
+    анализатор не знает, не остаётся. functions — имена вызовов без точки по видам: платформа, экспорт глобальных
+    общих модулей и приложения, собственные методы формы или объекта."""
+    modes: str
+    names: dict = field(default_factory=dict)  # буква вида -> frozenset имён (нижний регистр)
+    form: bool = False
+    title: str = ""  # модуль в конфигурации — для сообщений
+    functions: dict = field(default_factory=dict)  # буква вида -> frozenset имён вызовов (нижний регистр)
+    shared_names: dict | None = None  # общие имена без собственных свойств формы/объекта; None — names
+    shared_functions: dict | None = None  # общие вызовы без собственных методов формы/объекта; None — functions
+    config_names: frozenset[str] = frozenset()  # имена конфигурации и собственные — для B005/B006, без платформы
+    directed: bool | None = None  # директивы делят клиент/сервер: форма и команда; None — как form
+    kind: str = ""  # вид в выгрузке (configuration.module_place): Form, CommandModule, Common, ObjectModule…; "" — нет
+    # Реквизит ТипШтрихкода может совпадать с именем системного перечисления и входить
+    # одновременно в names и shared_names. Записываемые внешние имена учитываем отдельно.
+    own_vars: frozenset[str] = frozenset()  # реквизиты, табличные части, собственные свойства формы или объекта
+    app_vars: frozenset[str] = frozenset()  # Перем … Экспорт модулей приложения и внешнего соединения
+    # Свои методы, которые вызывает платформа, с её сигнатурой (W305 о параметрах молчит): события вида модуля из
+    # справки (ПередЗаписью, ОбработкаКоманды) и обработчики из Form.xml формы — событий формы и элементов, команд
+    event_handlers: frozenset[str] = frozenset()
+    # Модуль.Метод(…) с выгрузкой: имя общего модуля -> {метод: варианты сигнатуры} (configuration.common_signatures);
+    # None — модуля нет или выгрузки нет
+    common_methods: Callable[[str], dict | None] | None = field(default=None, compare=False)
+    # Справочники.Имя и Справочники.Имя.Свойство с выгрузкой: (коллекция, объект или None) -> имена (configuration.metadata_names)
+    metadata: Callable[..., frozenset | None] | None = field(default=None, compare=False)
+    # Тип("СправочникСсылка.Имя") и Новый("Вид.Имя") с выгрузкой: текст ошибки 1С или None.
+    type_error: Callable[[str], str | None] | None = field(default=None, compare=False)
+    catalog_manager: bool = False
+    own_families: tuple[str, ...] = ()  # семейства собственных методов с учётом главного реквизита формы
+    complete: bool = True  # без выгрузки известны виды, но отсутствие внешнего имени не доказано
+    object_properties_known: bool = False  # свойства в списке подтверждены для данного объекта
+    extension_headers: Callable[[], dict] | None = field(default=None, compare=False, repr=False)
+
+    app_var_modes: dict[str, str] = field(default_factory=dict)
+    script_variant: str | None = None
+    query_fields: Callable | None = field(default=None, compare=False, repr=False)
+    server_calls: frozenset[str] = frozenset()  # виды доступности в пределах этого модуля
+
+    manager_methods_only: bool = False
+
+    attribute_types: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
+    metadata_member: Callable[[str, str, int | None, str], str | None] | None = field(default=None, compare=False, repr=False)
+    common_result: Callable[[str, str, int, str], str | None] | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def directives_split(self) -> bool:
+        """Делят ли директивы клиент и сервер: форма и модуль команды — да, общий модуль — нет."""
+        return self.directed if self.directed is not None else self.form
+
+    @property
+    def outer_names(self) -> frozenset[str]:
+        """Записываемые имена снаружи модуля: собственные (own_vars) и Перем … Экспорт приложения (app_vars) — запись в
+        них не создаёт свою переменную (onecpp.symbols). Не они: общие модули и свойства платформы (запись — ошибка
+        выполнения, а не общая переменная) и перечисления платформы — локальная переменная с таким именем (HTTPМетод,
+        ИспользованиеПолнотекстовогоПоиска) своя, и W302/W304 на ней настоящие."""
+        return self.own_vars | self.app_vars
+
+    def own_for(self, m) -> frozenset[str]:
+        """Собственные имена, доступные в методе без префикса, без экспортов приложения."""
+        if self.form and m and m.directive and directive_key(m.directive) in NO_CONTEXT_DIRECTIVES:
+            return frozenset()
+        return self.own_vars
+
+    def outer_for(self, m) -> frozenset[str]:
+        """Собственные реквизиты и экспортные переменные приложения в активных видах метода."""
+        if m is None:
+            return self.outer_names
+        own = self.own_for(m)
+        if not self.app_vars:
+            return own
+        views = method_views(m.directive, self.modes, self.directives_split, command=self.kind == "CommandModule")
+        active = {k for k in views if guard_active(m.preproc, VIEW_SYMBOLS[k])}
+        return own | self.app_vars_for(active)
+
+    def app_vars_for(self, active: set[str]) -> frozenset[str]:
+        """Экспортные переменные приложения, доступные хотя бы в одном из видов тела."""
+        if not self.app_var_modes:
+            return self.app_vars
+        return frozenset(n for n, modes in self.app_var_modes.items() if not active.isdisjoint(modes))
+
+    @property
+    def known_names(self) -> frozenset[str]:
+        """Все имена конфигурации во всех видах — транслятор не перекрывает их своей Перем (BSLTranspiler.outer_names)."""
+        return frozenset().union(*self.names.values())
+
+    def module_kind(self) -> ModuleKind:
+        return ModuleKind.for_module(self.modes, self.kind, self.own_families, self.own_vars,
+                                     split=self.directives_split, catalog_manager=self.catalog_manager,
+                                     object_properties_known=self.object_properties_known,
+                                     manager_methods_only=self.manager_methods_only)
+
+
+FORM_ONLY_DIRECTIVES = frozenset({"насерверебезконтекста", "наклиентенасерверебезконтекста", "наклиентенасервере"})
+NO_CONTEXT_DIRECTIVES = FORM_ONLY_DIRECTIVES - {"наклиентенасервере"}
+DEFAULT_METHOD_DIRECTIVES = {"T": "наклиенте", "S": "насервере", "TS": "наклиентенасервере"}
+
+
+def directive_compiled(directive: str | None, client: bool, server: bool, split: bool) -> bool:
+    side = directive_key(directive) if directive else ("насервере" if split else None)
+    if side is None:
+        return True
+    if not split and side in FORM_ONLY_DIRECTIVES:
+        return False
+    if side == "наклиентенасервере":
+        return True
+    on_client = side in ("наклиенте", "наклиентенасерверебезконтекста")
+    on_server = side != "наклиенте"
+    if split:
+        return on_client and client or on_server and server and not client
+    return on_client and client or on_server and server
+
+
+def server_header_visible(side: str | None, *, command: bool, explicit: bool) -> bool:
+    """Конфликт имён на тонком клиенте. В команде участвует только неявное серверное объявление."""
+    return side in ("насервере", "насерверебезконтекста") and not (command and explicit)
+
+
+def header_conflicts(headers, *, command: bool):
+    """Пары конфликтующих заголовков формы в видах S, T и W.
+
+    Двусторонний бесконтекстный метод на одном из клиентов также занимает
+    серверное имя, если этот же заголовок попал на сервер.
+    """
+    dual = "наклиентенасерверебезконтекста"
+    shared = {id(node) for _, mode, side, node in headers if side == dual and mode in "TW"}
+    server = {}
+    for name, mode, side, node in headers:
+        if mode != "S":
+            continue
+        if (server_header_visible(side or "насервере", command=command, explicit=side is not None)
+                or not command and side == dual and id(node) in shared):
+            server.setdefault(name, []).append((side, node))
+    for name, mode, side, node in headers:
+        if mode in "TW":
+            for other_side, other in server.get(name, ()):
+                if side == "наклиенте" or side == dual and other_side == "насерверебезконтекста":
+                    yield node, mode, other
+
+
+def form_directive(previous: str | None, side: str, mode: str) -> str:
+    """Если после препроцессора соседствуют клиентская и серверная директивы, 1С видит оба заголовка."""
+    if mode in "TWS" and {previous, side} == {"наклиенте", "насервере"}:
+        return "насервере" if mode == "S" else "наклиенте"
+    return side
+
+
+def method_views(directive: str | None, modes: str, split: bool, *, command: bool = False) -> str:
+    """Виды компиляции тела. Параметры заголовка формы и команды проверяются во всех видах модуля."""
+    if directive is None and not split:
+        return modes
+    server = FORM_SERVER_VIEWS if split else SERVER_VIEWS
+    clients = CLIENT_VIEWS
+    if command:
+        if directive and directive_key(directive) in NO_CONTEXT_DIRECTIVES:
+            return ""
+        # В обычном толстом клиенте команда проверяет серверные методы. Символы #Если при этом прежние.
+        server = server | {"K"}
+        clients = clients - {"K"}
+    if split:
+        modes = "".join(k for k in modes if k in clients or k in server)
+    return "".join(k for k in modes if directive_compiled(directive, k in clients, k in server, split))
+
+
+def module_var_views(side: str | None, modes: str, *, form_declaration: bool = False) -> str:
+    """Виды объявления Перем формы/команды по стороне, указанной в директиве или по умолчанию."""
+    if side not in ("T", "S"):
+        return modes
+    allowed = CLIENT_VIEWS if side == "T" else FORM_SERVER_VIEWS
+    # При проверке объявлений формы толстый клиент обычного приложения
+    # проверяет серверный Перем. Символы препроцессора остаются прежними.
+    if form_declaration:
+        allowed = allowed - {"K"} if side == "T" else allowed | {"K"}
+    return "".join(k for k in modes if k in allowed)
+
+
+def form_module(module) -> bool:
+    """Вид модуля неизвестен: у методов или Перем есть директивы компиляции (&НаКлиенте…) — признак формы."""
+    return any(m.directive for m in module.methods) or any(v.directive for v in module.variables)
+
+
+def directives_split(module, context: ModuleContext | None) -> bool:
+    """Разделяют ли директивы клиент и сервер: с конфигурацией — по её описателю, без неё — по директивам модуля."""
+    return context.directives_split if context is not None else form_module(module)

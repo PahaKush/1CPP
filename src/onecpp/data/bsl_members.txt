@@ -1,0 +1,428 @@
+# Методы (m) и свойства (p). Имена типа и члена RU и EN, арность и признак функции.
+m	HTTPЗапрос	HTTPRequest	ДобавитьТокенДоступа	AddAccessToken	0	1	p
+m	HTTPЗапрос	HTTPRequest	ПолучитьИмяФайлаТела	GetBodyFileName	0	0	f
+m	HTTPЗапрос	HTTPRequest	ПолучитьТелоКакДвоичныеДанные	GetBodyAsBinaryData	0	0	f
+m	HTTPЗапрос	HTTPRequest	ПолучитьТелоКакПоток	GetBodyAsStream	0	0	f
+m	HTTPЗапрос	HTTPRequest	ПолучитьТелоКакСтроку	GetBodyAsString	0	0	f
+m	HTTPЗапрос	HTTPRequest	УстановитьИмяФайлаТела	SetBodyFileName	1	1	p
+m	HTTPЗапрос	HTTPRequest	УстановитьТелоИзДвоичныхДанных	SetBodyFromBinaryData	1	1	p
+m	HTTPЗапрос	HTTPRequest	УстановитьТелоИзСтроки	SetBodyFromString	1	3	p
+p	HTTPЗапрос	HTTPRequest	АдресРесурса	ResourceAddress
+p	HTTPЗапрос	HTTPRequest	Заголовки	Headers
+m	HTTPСоединение	HTTPConnection	ВызватьHTTPМетод	CallHTTPMethod	2	3	f
+m	HTTPСоединение	HTTPConnection	ВызватьHTTPМетодАсинх	CallHTTPMethodAsync	2	3	f
+m	HTTPСоединение	HTTPConnection	Записать	Put	1	1	f
+m	HTTPСоединение	HTTPConnection	ЗаписатьАсинх	PutAsync	1	1	f
+m	HTTPСоединение	HTTPConnection	Изменить	Patch	1	1	f
+m	HTTPСоединение	HTTPConnection	ИзменитьАсинх	PatchAsync	1	1	f
+m	HTTPСоединение	HTTPConnection	ОтправитьДляОбработки	Post	1	2	f
+m	HTTPСоединение	HTTPConnection	ОтправитьДляОбработкиАсинх	PostAsync	1	2	f
+m	HTTPСоединение	HTTPConnection	Получить	Get	1	2	f
+m	HTTPСоединение	HTTPConnection	ПолучитьАсинх	GetAsync	1	2	f
+m	HTTPСоединение	HTTPConnection	ПолучитьЗаголовки	Head	1	1	f
+m	HTTPСоединение	HTTPConnection	ПолучитьЗаголовкиАсинх	HeadAsync	1	1	f
+m	HTTPСоединение	HTTPConnection	Удалить	Delete	1	1	f
+m	HTTPСоединение	HTTPConnection	УдалитьАсинх	DeleteAsync	1	1	f
+p	HTTPСоединение	HTTPConnection	Защищенное	IsSecure
+p	HTTPСоединение	HTTPConnection	ЗащищенноеСоединение	SecureConnection
+p	HTTPСоединение	HTTPConnection	ИспользоватьАутентификациюОС	UseOSAuthentication
+p	HTTPСоединение	HTTPConnection	Пароль	Password
+p	HTTPСоединение	HTTPConnection	Пользователь	User
+p	HTTPСоединение	HTTPConnection	Порт	Port
+p	HTTPСоединение	HTTPConnection	Прокси	Proxy
+p	HTTPСоединение	HTTPConnection	Сервер	Host
+p	HTTPСоединение	HTTPConnection	Таймаут	Timeout
+m	ДвоичныеДанные	BinaryData	Записать	Write	0	1	p
+m	ДвоичныеДанные	BinaryData	ЗаписатьАсинх	WriteAsync	0	1	f
+m	ДвоичныеДанные	BinaryData	НачатьЗапись	BeginWrite	0	2	p
+m	ДвоичныеДанные	BinaryData	ОткрытьПотокДляЧтения	OpenStreamForRead	0	0	f
+m	ДвоичныеДанные	BinaryData	Размер	Size	0	0	f
+m	ДеревоЗначений	ValueTree	ВыбратьСтроку	ChooseRow	0	2	f
+m	ДеревоЗначений	ValueTree	Скопировать	Copy	0	0	f
+p	ДеревоЗначений	ValueTree	Колонки	Columns
+p	ДеревоЗначений	ValueTree	Строки	Rows
+m	ЗаписьJSON	JSONWriter	Закрыть	Close	0	0	f
+m	ЗаписьJSON	JSONWriter	ЗаписатьБезОбработки	WriteRaw	1	1	p
+m	ЗаписьJSON	JSONWriter	ЗаписатьЗначение	WriteValue	1	2	p
+m	ЗаписьJSON	JSONWriter	ЗаписатьИмяСвойства	WritePropertyName	1	1	p
+m	ЗаписьJSON	JSONWriter	ЗаписатьКонецМассива	WriteEndArray	0	0	p
+m	ЗаписьJSON	JSONWriter	ЗаписатьКонецОбъекта	WriteEndObject	0	0	p
+m	ЗаписьJSON	JSONWriter	ЗаписатьНачалоМассива	WriteStartArray	0	0	p
+m	ЗаписьJSON	JSONWriter	ЗаписатьНачалоОбъекта	WriteStartObject	0	0	p
+m	ЗаписьJSON	JSONWriter	ОткрытьПоток	OpenStream	1	4	p
+m	ЗаписьJSON	JSONWriter	ОткрытьФайл	OpenFile	1	4	p
+m	ЗаписьJSON	JSONWriter	УстановитьСтроку	SetString	0	1	p
+p	ЗаписьJSON	JSONWriter	Параметры	Settings
+p	ЗаписьJSON	JSONWriter	ПроверятьСтруктуру	ValidateStructure
+m	ЗаписьXML	XMLWriter	Закрыть	Close	0	0	f
+m	ЗаписьXML	XMLWriter	ЗаписатьАтрибут	WriteAttribute	2	3	p
+m	ЗаписьXML	XMLWriter	ЗаписатьБезОбработки	WriteRaw	1	1	p
+m	ЗаписьXML	XMLWriter	ЗаписатьИнструкциюОбработки	WriteProcessingInstruction	2	2	p
+m	ЗаписьXML	XMLWriter	ЗаписатьКомментарий	WriteComment	1	1	p
+m	ЗаписьXML	XMLWriter	ЗаписатьКонецАтрибута	WriteEndAttribute	0	0	p
+m	ЗаписьXML	XMLWriter	ЗаписатьКонецЭлемента	WriteEndElement	0	0	p
+m	ЗаписьXML	XMLWriter	ЗаписатьНачалоАтрибута	WriteStartAttribute	1	2	p
+m	ЗаписьXML	XMLWriter	ЗаписатьНачалоЭлемента	WriteStartElement	1	2	p
+m	ЗаписьXML	XMLWriter	ЗаписатьОбъявлениеXML	WriteXMLDeclaration	0	0	p
+m	ЗаписьXML	XMLWriter	ЗаписатьСекциюCDATA	WriteCDATASection	1	1	p
+m	ЗаписьXML	XMLWriter	ЗаписатьСоответствиеПространстваИмен	WriteNamespaceMapping	2	2	p
+m	ЗаписьXML	XMLWriter	ЗаписатьСсылкуНаСущность	WriteEntityReference	1	1	p
+m	ЗаписьXML	XMLWriter	ЗаписатьТекст	WriteText	1	1	p
+m	ЗаписьXML	XMLWriter	ЗаписатьТекущий	WriteCurrent	1	1	p
+m	ЗаписьXML	XMLWriter	ЗаписатьТипДокумента	WriteDocumentType	2	4	p
+m	ЗаписьXML	XMLWriter	НайтиПрефикс	LookupPrefix	1	1	f
+m	ЗаписьXML	XMLWriter	ОткрытьПоток	OpenStream	1	3	p
+m	ЗаписьXML	XMLWriter	ОткрытьФайл	OpenFile	1	3	p
+m	ЗаписьXML	XMLWriter	УстановитьСтроку	SetString	0	1	p
+p	ЗаписьXML	XMLWriter	КонтекстПространствИмен	NamespaceContext
+p	ЗаписьXML	XMLWriter	Отступ	Indent
+p	ЗаписьXML	XMLWriter	Параметры	Settings
+m	ЗаписьТекста	TextWriter	Закрыть	Close	0	0	p
+m	ЗаписьТекста	TextWriter	Записать	Write	1	1	p
+m	ЗаписьТекста	TextWriter	ЗаписатьСтроку	WriteLine	1	2	p
+m	ЗаписьТекста	TextWriter	Открыть	Open	1	5	p
+m	Запрос	Query	Выполнить	Execute	0	0	f
+m	Запрос	Query	ВыполнитьПакет	ExecuteBatch	0	0	f
+m	Запрос	Query	ВыполнитьПакетСПромежуточнымиДанными	ExecuteBatchWithIntermediateData	0	0	f
+m	Запрос	Query	НайтиПараметры	FindParameters	0	0	f
+m	Запрос	Query	УстановитьПараметр	SetParameter	2	2	p
+p	Запрос	Query	ИспользованиеКопийБазыДанных	DatabaseCopiesUse
+p	Запрос	Query	ИспользуемыеКопииБазыДанных	UsedDatabaseCopies
+p	Запрос	Query	МенеджерВременныхТаблиц	TempTablesManager
+p	Запрос	Query	Параметры	Parameters
+p	Запрос	Query	Текст	Text
+p	Запрос	Query	ТребуемаяАктуальностьДанных	RequiredDataRelevance
+p	Запрос	Query	ТребуемоеВремяАктуальностиДанных	RequiredDataRelevanceTime
+p	КвалификаторыДаты	DateQualifiers	ЧастиДаты	DateFractions
+p	КвалификаторыСтроки	StringQualifiers	Длина	Length
+p	КвалификаторыСтроки	StringQualifiers	ДопустимаяДлина	AllowedLength
+p	КвалификаторыЧисла	NumberQualifiers	ДопустимыйЗнак	AllowedSign
+p	КвалификаторыЧисла	NumberQualifiers	Разрядность	Digits
+p	КвалификаторыЧисла	NumberQualifiers	РазрядностьДробнойЧасти	FractionDigits
+m	Массив	Array	ВГраница	UBound	0	0	f
+m	Массив	Array	Вставить	Insert	1	2	p
+m	Массив	Array	Добавить	Add	0	1	p
+m	Массив	Array	Количество	Count	0	0	f
+m	Массив	Array	Найти	Find	1	1	f
+m	Массив	Array	Очистить	Clear	0	0	p
+m	Массив	Array	Получить	Get	1	1	f
+m	Массив	Array	Удалить	Delete	1	1	p
+m	Массив	Array	Установить	Set	2	2	p
+m	МенеджерВременныхТаблиц	TempTablesManager	Закрыть	Close	0	0	p
+p	МенеджерВременныхТаблиц	TempTablesManager	Таблицы	Tables
+m	ОписаниеТипов	TypeDescription	ПривестиЗначение	AdjustValue	0	1	f
+m	ОписаниеТипов	TypeDescription	СодержитТип	ContainsType	1	1	f
+m	ОписаниеТипов	TypeDescription	Типы	Types	0	0	f
+p	ОписаниеТипов	TypeDescription	КвалификаторыДаты	DateQualifiers
+p	ОписаниеТипов	TypeDescription	КвалификаторыДвоичныхДанных	BinaryDataQualifiers
+p	ОписаниеТипов	TypeDescription	КвалификаторыСтроки	StringQualifiers
+p	ОписаниеТипов	TypeDescription	КвалификаторыЧисла	NumberQualifiers
+m	РезультатЗапроса	QueryResult	Выбрать	Select	0	3	f
+m	РезультатЗапроса	QueryResult	Выгрузить	Unload	0	1	f
+m	РезультатЗапроса	QueryResult	Пустой	IsEmpty	0	0	f
+p	РезультатЗапроса	QueryResult	ВремяАктуальностиДанных	DataRelevanceTime
+p	РезультатЗапроса	QueryResult	ДанныеАктуальны	DataIsRelevant
+p	РезультатЗапроса	QueryResult	Колонки	Columns
+p	РезультатЗапроса	QueryResult	КопияБазыДанных	DatabaseCopy
+m	Соответствие	Map	Вставить	Insert	1	2	p
+m	Соответствие	Map	Количество	Count	0	0	f
+m	Соответствие	Map	Очистить	Clear	0	0	p
+m	Соответствие	Map	Получить	Get	1	1	f
+m	Соответствие	Map	Удалить	Delete	1	1	p
+m	СписокЗначений	ValueList	Вставить	Insert	1	5	f
+m	СписокЗначений	ValueList	ВыбратьЭлемент	ChooseItem	0	2	f
+m	СписокЗначений	ValueList	ВыбратьЭлементАсинх	ChooseItemAsync	0	2	f
+m	СписокЗначений	ValueList	ВыгрузитьЗначения	UnloadValues	0	0	f
+m	СписокЗначений	ValueList	Добавить	Add	0	4	f
+m	СписокЗначений	ValueList	ЗагрузитьЗначения	LoadValues	1	1	p
+m	СписокЗначений	ValueList	ЗаполнитьПометки	FillChecks	1	1	p
+m	СписокЗначений	ValueList	Индекс	IndexOf	1	1	f
+m	СписокЗначений	ValueList	Количество	Count	0	0	f
+m	СписокЗначений	ValueList	НайтиПоЗначению	FindByValue	1	1	f
+m	СписокЗначений	ValueList	НайтиПоИдентификатору	FindByID	1	1	f
+m	СписокЗначений	ValueList	ОтметитьЭлементы	CheckItems	0	1	f
+m	СписокЗначений	ValueList	ОтметитьЭлементыАсинх	CheckItemsAsync	0	1	f
+m	СписокЗначений	ValueList	Очистить	Clear	0	0	p
+m	СписокЗначений	ValueList	ПоказатьВыборЭлемента	ShowChooseItem	1	3	p
+m	СписокЗначений	ValueList	ПоказатьОтметкуЭлементов	ShowCheckItems	1	2	p
+m	СписокЗначений	ValueList	Получить	Get	1	1	f
+m	СписокЗначений	ValueList	Сдвинуть	Move	2	2	p
+m	СписокЗначений	ValueList	Скопировать	Copy	0	0	f
+m	СписокЗначений	ValueList	СортироватьПоЗначению	SortByValue	0	1	p
+m	СписокЗначений	ValueList	СортироватьПоПредставлению	SortByPresentation	0	1	p
+m	СписокЗначений	ValueList	Удалить	Delete	1	1	p
+p	СписокЗначений	ValueList	ДоступныеЗначения	AvailableValues
+p	СписокЗначений	ValueList	ТипЗначения	ValueType
+m	Структура	Structure	Вставить	Insert	1	2	p
+m	Структура	Structure	Количество	Count	0	0	f
+m	Структура	Structure	Очистить	Clear	0	0	p
+m	Структура	Structure	Свойство	Property	1	2	f
+m	Структура	Structure	Удалить	Delete	1	1	p
+m	ТаблицаЗначений	ValueTable	Вставить	Insert	1	1	f
+m	ТаблицаЗначений	ValueTable	ВыбратьСтроку	ChooseRow	0	2	f
+m	ТаблицаЗначений	ValueTable	ВыгрузитьКолонку	UnloadColumn	1	1	f
+m	ТаблицаЗначений	ValueTable	Добавить	Add	0	0	f
+m	ТаблицаЗначений	ValueTable	ЗагрузитьКолонку	LoadColumn	2	2	p
+m	ТаблицаЗначений	ValueTable	ЗаполнитьЗначения	FillValues	1	2	p
+m	ТаблицаЗначений	ValueTable	Индекс	IndexOf	1	1	f
+m	ТаблицаЗначений	ValueTable	Итог	Total	1	1	f
+m	ТаблицаЗначений	ValueTable	Количество	Count	0	0	f
+m	ТаблицаЗначений	ValueTable	Найти	Find	1	2	f
+m	ТаблицаЗначений	ValueTable	НайтиСтроки	FindRows	1	1	f
+m	ТаблицаЗначений	ValueTable	Очистить	Clear	0	0	p
+m	ТаблицаЗначений	ValueTable	Получить	Get	1	1	f
+m	ТаблицаЗначений	ValueTable	Свернуть	GroupBy	1	2	p
+m	ТаблицаЗначений	ValueTable	Сдвинуть	Move	2	2	p
+m	ТаблицаЗначений	ValueTable	Скопировать	Copy	0	2	f
+m	ТаблицаЗначений	ValueTable	СкопироватьКолонки	CopyColumns	0	1	f
+m	ТаблицаЗначений	ValueTable	Сортировать	Sort	1	2	p
+m	ТаблицаЗначений	ValueTable	Удалить	Delete	1	1	p
+p	ТаблицаЗначений	ValueTable	Индексы	Indexes
+p	ТаблицаЗначений	ValueTable	Колонки	Columns
+m	ТабличныйДокумент	SpreadsheetDocument	ВставитьОбласть	InsertArea	1	4	p
+m	ТабличныйДокумент	SpreadsheetDocument	Вывести	Put	1	4	f
+m	ТабличныйДокумент	SpreadsheetDocument	ВывестиВертикальныйРазделительСтраниц	PutVerticalPageBreak	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	ВывестиГоризонтальныйРазделительСтраниц	PutHorizontalPageBreak	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	ЗакончитьАвтогруппировкуКолонок	EndColumnAutoGrouping	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	ЗакончитьАвтогруппировкуСтрок	EndRowAutoGrouping	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	ЗакончитьГруппуКолонок	EndColumnGroup	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	ЗакончитьГруппуСтрок	EndRowGroup	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	Записать	Write	1	3	p
+m	ТабличныйДокумент	SpreadsheetDocument	ЗаписатьАсинх	WriteAsync	1	3	f
+m	ТабличныйДокумент	SpreadsheetDocument	КоличествоСтраниц	PageCount	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	КоличествоУровнейГруппировокКолонок	ColumnGroupLevelCount	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	КоличествоУровнейГруппировокСтрок	RowGroupLevelCount	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	НайтиЗначение	FindValue	1	5	f
+m	ТабличныйДокумент	SpreadsheetDocument	НайтиТекст	FindText	1	7	f
+m	ТабличныйДокумент	SpreadsheetDocument	Напечатать	Print	0	1	p
+m	ТабличныйДокумент	SpreadsheetDocument	НачатьАвтогруппировкуКолонок	StartColumnAutoGrouping	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	НачатьАвтогруппировкуСтрок	StartRowAutoGrouping	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	НачатьГруппуКолонок	StartColumnGroup	0	2	p
+m	ТабличныйДокумент	SpreadsheetDocument	НачатьГруппуСтрок	StartRowGroup	0	2	p
+m	ТабличныйДокумент	SpreadsheetDocument	НачатьЗапись	BeginWriting	2	4	p
+m	ТабличныйДокумент	SpreadsheetDocument	Область	Area	0	5	f
+m	ТабличныйДокумент	SpreadsheetDocument	ОтменитьПреобразованиеДокумента	RevertToDefaultMode	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	Очистить	Clear	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	Показать	Show	0	3	p
+m	ТабличныйДокумент	SpreadsheetDocument	ПоказатьУровеньГруппировокКолонок	ShowColumnGroupLevel	1	1	p
+m	ТабличныйДокумент	SpreadsheetDocument	ПоказатьУровеньГруппировокСтрок	ShowRowGroupLevel	1	1	p
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьКомпактныйДокумент	GetCompactDocument	0	2	p
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьОбласть	GetArea	0	5	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьРазмерОбластиДанныхПоВертикали	GetDataAreaVerticalSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьРазмерОбластиДанныхПоГоризонтали	GetDataAreaHorizontalSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьРазмерПоляПринтераСверху	GetPrinterTopMarginSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьРазмерПоляПринтераСлева	GetPrinterLeftMarginSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьРазмерПоляПринтераСнизу	GetPrinterBottomMarginSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПолучитьРазмерПоляПринтераСправа	GetPrinterRightMarginSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПреобразоватьВКомпактныйДокумент	ConvertToCompactMode	0	2	p
+m	ТабличныйДокумент	SpreadsheetDocument	Присоединить	Join	1	4	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПроверитьВывод	CheckPut	1	1	f
+m	ТабличныйДокумент	SpreadsheetDocument	ПроверитьПрисоединение	CheckAttachment	1	1	f
+m	ТабличныйДокумент	SpreadsheetDocument	Прочитать	Read	1	3	p
+m	ТабличныйДокумент	SpreadsheetDocument	РассчитатьРазмерКолонтитулаСверху	CalculateHeaderSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	РассчитатьРазмерКолонтитулаСнизу	CalculateFooterSize	0	0	f
+m	ТабличныйДокумент	SpreadsheetDocument	Скрыть	Hide	0	0	p
+m	ТабличныйДокумент	SpreadsheetDocument	УдалитьОбласть	DeleteArea	1	2	p
+m	ТабличныйДокумент	SpreadsheetDocument	УстановитьРастягиваниеПоГоризонтали	SetHorizontalStretch	1	1	p
+p	ТабличныйДокумент	SpreadsheetDocument	АвтоМасштаб	FitToPage
+p	ТабличныйДокумент	SpreadsheetDocument	ВерхнийКолонтитул	Header
+p	ТабличныйДокумент	SpreadsheetDocument	ВстроенныеТаблицы	EmbeddedTables
+p	ТабличныйДокумент	SpreadsheetDocument	Вывод	Output
+p	ТабличныйДокумент	SpreadsheetDocument	ВыделенныеОбласти	SelectedAreas
+p	ТабличныйДокумент	SpreadsheetDocument	ВысотаСтраницы	PageHeight
+p	ТабличныйДокумент	SpreadsheetDocument	ВысотаТаблицы	TableHeight
+p	ТабличныйДокумент	SpreadsheetDocument	ДвусторонняяПечать	DuplexPrinting
+p	ТабличныйДокумент	SpreadsheetDocument	Защита	Protection
+p	ТабличныйДокумент	SpreadsheetDocument	ИмяПараметровПечати	PrintParametersName
+p	ТабличныйДокумент	SpreadsheetDocument	ИмяПринтера	PrinterName
+p	ТабличныйДокумент	SpreadsheetDocument	ИмяСохраненияПоложенияОкна	WindowOptionsName
+p	ТабличныйДокумент	SpreadsheetDocument	ИспользуемоеИмяФайла	UsedFileName
+p	ТабличныйДокумент	SpreadsheetDocument	ИтогиСнизу	TotalsBelow
+p	ТабличныйДокумент	SpreadsheetDocument	ИтогиСправа	TotalsRight
+p	ТабличныйДокумент	SpreadsheetDocument	КлючПараметровПечати	PrintParametersKey
+p	ТабличныйДокумент	SpreadsheetDocument	КлючСохраненияПоложенияОкна	WindowOptionsKey
+p	ТабличныйДокумент	SpreadsheetDocument	КодЯзыка	LanguageCode
+p	ТабличныйДокумент	SpreadsheetDocument	КодЯзыкаМакета	TemplateLanguageCode
+p	ТабличныйДокумент	SpreadsheetDocument	КоличествоЭкземпляров	Copies
+p	ТабличныйДокумент	SpreadsheetDocument	Макет	Template
+p	ТабличныйДокумент	SpreadsheetDocument	МасштабПечати	PrintScale
+p	ТабличныйДокумент	SpreadsheetDocument	НаправлениеПерехода	StepDirection
+p	ТабличныйДокумент	SpreadsheetDocument	НаправлениеТекста	TextDirection
+p	ТабличныйДокумент	SpreadsheetDocument	НижнийКолонтитул	Footer
+p	ТабличныйДокумент	SpreadsheetDocument	НомерПервойСтраницы	FirstPageNumber
+p	ТабличныйДокумент	SpreadsheetDocument	Области	Areas
+p	ТабличныйДокумент	SpreadsheetDocument	ОбластьПечати	PrintArea
+p	ТабличныйДокумент	SpreadsheetDocument	ОриентацияСтраницы	PageOrientation
+p	ТабличныйДокумент	SpreadsheetDocument	ОтображатьГруппировки	ShowGroups
+p	ТабличныйДокумент	SpreadsheetDocument	ОтображатьЗаголовки	ShowHeaders
+p	ТабличныйДокумент	SpreadsheetDocument	ОтображатьСетку	ShowGrid
+p	ТабличныйДокумент	SpreadsheetDocument	Параметры	Parameters
+p	ТабличныйДокумент	SpreadsheetDocument	ПлотностьСохраняемыхКартинок	SavedPicturesDensity
+p	ТабличныйДокумент	SpreadsheetDocument	ПовторятьПриПечатиКолонки	RepeatOnColumnPrint
+p	ТабличныйДокумент	SpreadsheetDocument	ПовторятьПриПечатиСтроки	RepeatOnRowPrint
+p	ТабличныйДокумент	SpreadsheetDocument	ПолеСверху	TopMargin
+p	ТабличныйДокумент	SpreadsheetDocument	ПолеСлева	LeftMargin
+p	ТабличныйДокумент	SpreadsheetDocument	ПолеСнизу	BottomMargin
+p	ТабличныйДокумент	SpreadsheetDocument	ПолеСправа	RightMargin
+p	ТабличныйДокумент	SpreadsheetDocument	РазборПоКопиям	Collate
+p	ТабличныйДокумент	SpreadsheetDocument	РазмерКолонтитулаСверху	HeaderSize
+p	ТабличныйДокумент	SpreadsheetDocument	РазмерКолонтитулаСнизу	FooterSize
+p	ТабличныйДокумент	SpreadsheetDocument	РазмерСтраницы	PageSize
+p	ТабличныйДокумент	SpreadsheetDocument	Рисунки	Drawings
+p	ТабличныйДокумент	SpreadsheetDocument	СохранятьСвойстваОтображения	SaveViewProperties
+p	ТабличныйДокумент	SpreadsheetDocument	ТекущаяОбласть	CurrentArea
+p	ТабличныйДокумент	SpreadsheetDocument	ТолькоПросмотр	ReadOnly
+p	ТабличныйДокумент	SpreadsheetDocument	ТочностьПечати	PrintAccuracy
+p	ТабличныйДокумент	SpreadsheetDocument	ФиксацияСверху	FixedTop
+p	ТабличныйДокумент	SpreadsheetDocument	ФиксацияСлева	FixedLeft
+p	ТабличныйДокумент	SpreadsheetDocument	ФиксированныйФон	FixedBackground
+p	ТабличныйДокумент	SpreadsheetDocument	ФоноваяКартинка	BackgroundPicture
+p	ТабличныйДокумент	SpreadsheetDocument	ЦветТекстаГруппировки	GroupTextColor
+p	ТабличныйДокумент	SpreadsheetDocument	ЦветТекстаЗаголовков	HeaderTextColor
+p	ТабличныйДокумент	SpreadsheetDocument	ЦветФонаГруппировки	GroupBackColor
+p	ТабличныйДокумент	SpreadsheetDocument	ЦветФонаЗаголовков	HeaderBackColor
+p	ТабличныйДокумент	SpreadsheetDocument	ЧередованиеРасположенияСтраниц	PagePlacementAlternation
+p	ТабличныйДокумент	SpreadsheetDocument	ЧерноБелаяПечать	BlackAndWhite
+p	ТабличныйДокумент	SpreadsheetDocument	ЧерноБелыйПросмотр	BlackAndWhiteView
+p	ТабличныйДокумент	SpreadsheetDocument	ШиринаСтраницы	PageWidth
+p	ТабличныйДокумент	SpreadsheetDocument	ШиринаТаблицы	TableWidth
+p	ТабличныйДокумент	SpreadsheetDocument	ЭкземпляровНаСтранице	PerPage
+m	ТекстовыйДокумент	TextDocument	ВставитьСтроку	InsertLine	2	2	p
+m	ТекстовыйДокумент	TextDocument	Вывести	Put	1	1	p
+m	ТекстовыйДокумент	TextDocument	ДобавитьСтроку	AddLine	1	1	p
+m	ТекстовыйДокумент	TextDocument	ЗаменитьСтроку	ReplaceLine	2	2	p
+m	ТекстовыйДокумент	TextDocument	Записать	Write	1	4	p
+m	ТекстовыйДокумент	TextDocument	ЗаписатьАсинх	WriteAsync	1	4	f
+m	ТекстовыйДокумент	TextDocument	КоличествоСтрок	LineCount	0	0	f
+m	ТекстовыйДокумент	TextDocument	НачатьЗапись	BeginWriting	2	4	p
+m	ТекстовыйДокумент	TextDocument	НачатьЧтение	BeginReading	2	4	p
+m	ТекстовыйДокумент	TextDocument	Очистить	Clear	0	0	p
+m	ТекстовыйДокумент	TextDocument	Показать	Show	0	2	p
+m	ТекстовыйДокумент	TextDocument	ПолучитьОбласть	GetArea	1	1	f
+m	ТекстовыйДокумент	TextDocument	ПолучитьСтроку	GetLine	1	1	f
+m	ТекстовыйДокумент	TextDocument	ПолучитьТекст	GetText	0	0	f
+m	ТекстовыйДокумент	TextDocument	Прочитать	Read	1	3	p
+m	ТекстовыйДокумент	TextDocument	ПрочитатьАсинх	ReadAsync	1	3	f
+m	ТекстовыйДокумент	TextDocument	УдалитьСтроку	DeleteLine	1	1	p
+m	ТекстовыйДокумент	TextDocument	УстановитьТекст	SetText	1	1	p
+m	ТекстовыйДокумент	TextDocument	УстановитьТипФайла	SetFileType	0	1	p
+p	ТекстовыйДокумент	TextDocument	Вывод	Output
+p	ТекстовыйДокумент	TextDocument	ИспользуемоеИмяФайла	UsedFileName
+p	ТекстовыйДокумент	TextDocument	КодЯзыкаМакета	TemplateLanguageCode
+p	ТекстовыйДокумент	TextDocument	Параметры	Parameters
+p	ТекстовыйДокумент	TextDocument	РазделительСтрок	LineSeparator
+p	ТекстовыйДокумент	TextDocument	ТолькоПросмотр	ReadOnly
+m	Файл	File	ИнициализироватьАсинх	InitializeAsync	1	1	f
+m	Файл	File	НачатьИнициализацию	BeginInitialization	2	2	p
+m	Файл	File	НачатьПолучениеВремениИзменения	BeginGettingModificationTime	1	1	p
+m	Файл	File	НачатьПолучениеКартинкиПредставленияФайлаБиблиотекиМобильногоУстройства	BeginGetMobileDeviceLibraryFileThumbnail	0	0	p
+m	Файл	File	НачатьПолучениеНевидимости	BeginGettingHidden	0	1	p
+m	Файл	File	НачатьПолучениеРазмера	BeginGettingSize	1	1	p
+m	Файл	File	НачатьПолучениеТолькоЧтения	BeginGettingReadOnly	1	1	p
+m	Файл	File	НачатьПолучениеУниверсальногоВремениИзменения	BeginGettingModificationUniversalTime	1	1	p
+m	Файл	File	НачатьПроверкуСуществования	BeginCheckingExistence	1	1	p
+m	Файл	File	НачатьПроверкуЭтоКаталог	BeginCheckingIsDirectory	1	1	p
+m	Файл	File	НачатьПроверкуЭтоФайл	BeginCheckingIsFile	1	1	p
+m	Файл	File	НачатьУстановкуВремениИзменения	BeginSettingModificationTime	2	2	p
+m	Файл	File	НачатьУстановкуНевидимости	BeginSettingHidden	2	2	p
+m	Файл	File	НачатьУстановкуТолькоЧтения	BeginSettingReadOnly	2	2	p
+m	Файл	File	НачатьУстановкуУниверсальногоВремениИзменения	BeginSettingModificationUniversalTime	2	2	p
+m	Файл	File	ПолучитьВремяИзменения	GetModificationTime	0	0	f
+m	Файл	File	ПолучитьВремяИзмененияАсинх	GetModificationTimeAsync	0	0	f
+m	Файл	File	ПолучитьКартинкуПредставленияФайлаБиблиотекиМобильногоУстройства	GetMobileDeviceLibraryFileThumbnail	0	0	f
+m	Файл	File	ПолучитьКартинкуПредставленияФайлаБиблиотекиМобильногоУстройстваАсинх	GetMobileDeviceLibraryFileThumbnailAsync	0	0	f
+m	Файл	File	ПолучитьНевидимость	GetHidden	0	0	f
+m	Файл	File	ПолучитьНевидимостьАсинх	GetHiddenAsync	0	0	f
+m	Файл	File	ПолучитьПредставлениеФайлаБиблиотекиМобильногоУстройства	GetMobileDeviceLibraryFilePresentation	0	0	f
+m	Файл	File	ПолучитьТолькоЧтение	GetReadOnly	0	0	f
+m	Файл	File	ПолучитьТолькоЧтениеАсинх	GetReadOnlyAsync	0	0	f
+m	Файл	File	ПолучитьУниверсальноеВремяИзменения	GetModificationUniversalTime	0	0	f
+m	Файл	File	ПолучитьУниверсальноеВремяИзмененияАсинх	GetModificationUniversalTimeAsync	0	0	f
+m	Файл	File	Размер	Size	0	0	f
+m	Файл	File	РазмерАсинх	SizeAsync	0	0	f
+m	Файл	File	Существует	Exists	0	0	f
+m	Файл	File	СуществуетАсинх	ExistsAsync	0	0	f
+m	Файл	File	УстановитьВремяИзменения	SetModificationTime	1	1	p
+m	Файл	File	УстановитьВремяИзмененияАсинх	SetModificationTimeAsync	1	1	f
+m	Файл	File	УстановитьНевидимость	SetHidden	1	1	p
+m	Файл	File	УстановитьНевидимостьАсинх	SetHiddenAsync	1	1	f
+m	Файл	File	УстановитьТолькоЧтение	SetReadOnly	1	1	p
+m	Файл	File	УстановитьТолькоЧтениеАсинх	SetReadOnlyAsync	1	1	f
+m	Файл	File	УстановитьУниверсальноеВремяИзменения	SetModificationUniversalTime	1	1	p
+m	Файл	File	УстановитьУниверсальноеВремяИзмененияАсинх	SetModificationUniversalTimeAsync	1	1	f
+m	Файл	File	ЭтоКаталог	IsDirectory	0	0	f
+m	Файл	File	ЭтоКаталогАсинх	IsDirectoryAsync	0	0	f
+m	Файл	File	ЭтоФайл	IsFile	0	0	f
+m	Файл	File	ЭтоФайлАсинх	IsFileAsync	0	0	f
+p	Файл	File	Имя	Name
+p	Файл	File	ИмяБезРасширения	BaseName
+p	Файл	File	ПолноеИмя	FullName
+p	Файл	File	Путь	Path
+p	Файл	File	Расширение	Extension
+m	ФиксированнаяСтруктура	FixedStructure	Количество	Count	0	0	f
+m	ФиксированнаяСтруктура	FixedStructure	Свойство	Property	1	2	f
+m	ФиксированноеСоответствие	FixedMap	Количество	Count	0	0	f
+m	ФиксированноеСоответствие	FixedMap	Получить	Get	1	1	f
+m	ФиксированныйМассив	FixedArray	ВГраница	UBound	0	0	f
+m	ФиксированныйМассив	FixedArray	Количество	Count	0	0	f
+m	ФиксированныйМассив	FixedArray	Найти	Find	1	1	f
+m	ФиксированныйМассив	FixedArray	Получить	Get	1	1	f
+m	ХранилищеЗначения	ValueStorage	Получить	Get	0	0	f
+m	ЧтениеJSON	JSONReader	Закрыть	Close	0	0	p
+m	ЧтениеJSON	JSONReader	ОткрытьПоток	OpenStream	1	2	p
+m	ЧтениеJSON	JSONReader	ОткрытьФайл	OpenFile	1	2	p
+m	ЧтениеJSON	JSONReader	Пропустить	Skip	0	0	f
+m	ЧтениеJSON	JSONReader	Прочитать	Read	0	0	f
+m	ЧтениеJSON	JSONReader	УстановитьСтроку	SetString	1	1	p
+p	ЧтениеJSON	JSONReader	ТекущаяПозиция	CurrentPosition
+p	ЧтениеJSON	JSONReader	ТекущаяСтрока	CurrentLine
+p	ЧтениеJSON	JSONReader	ТекущееЗначение	CurrentValue
+p	ЧтениеJSON	JSONReader	ТипТекущегоЗначения	CurrentValueType
+m	ЧтениеXML	XMLReader	URIПространстваИменАтрибута	AttributeNamespaceURI	1	1	f
+m	ЧтениеXML	XMLReader	Закрыть	Close	0	0	p
+m	ЧтениеXML	XMLReader	ЗначениеАтрибута	AttributeValue	1	2	f
+m	ЧтениеXML	XMLReader	ИмяАтрибута	AttributeName	1	1	f
+m	ЧтениеXML	XMLReader	КоличествоАтрибутов	AttributeCount	0	0	f
+m	ЧтениеXML	XMLReader	ЛокальноеИмяАтрибута	AttributeLocalName	1	1	f
+m	ЧтениеXML	XMLReader	ОткрытьПоток	OpenStream	1	4	p
+m	ЧтениеXML	XMLReader	ОткрытьФайл	OpenFile	1	4	p
+m	ЧтениеXML	XMLReader	ПервоеОбъявление	FirstDeclaration	0	0	f
+m	ЧтениеXML	XMLReader	ПервыйАтрибут	FirstAttribute	0	0	f
+m	ЧтениеXML	XMLReader	ПерейтиКСодержимому	MoveToContent	0	1	f
+m	ЧтениеXML	XMLReader	ПолучитьАтрибут	GetAttribute	1	2	f
+m	ЧтениеXML	XMLReader	ПрефиксАтрибута	AttributePrefix	1	1	f
+m	ЧтениеXML	XMLReader	Пропустить	Skip	0	0	p
+m	ЧтениеXML	XMLReader	Прочитать	Read	0	0	f
+m	ЧтениеXML	XMLReader	ПрочитатьАтрибут	ReadAttribute	0	0	f
+m	ЧтениеXML	XMLReader	СледующееОбъявление	NextDeclaration	0	0	f
+m	ЧтениеXML	XMLReader	СледующийАтрибут	NextAttribute	0	0	f
+m	ЧтениеXML	XMLReader	ТипАтрибута	AttributeType	1	1	f
+m	ЧтениеXML	XMLReader	УстановитьСтроку	SetString	1	3	p
+p	ЧтениеXML	XMLReader	URIПространстваИмен	NamespaceURI
+p	ЧтениеXML	XMLReader	Автономный	Standalone
+p	ЧтениеXML	XMLReader	БазовыйURI	BaseURI
+p	ЧтениеXML	XMLReader	ВерсияXML	XMLVersion
+p	ЧтениеXML	XMLReader	Значение	Value
+p	ЧтениеXML	XMLReader	ИгнорироватьПробелы	IgnoreWhitespace
+p	ЧтениеXML	XMLReader	ИмеетЗначение	HasValue
+p	ЧтениеXML	XMLReader	ИмеетИмя	HasName
+p	ЧтениеXML	XMLReader	Имя	Name
+p	ЧтениеXML	XMLReader	ИмяНотации	NotationName
+p	ЧтениеXML	XMLReader	КодировкаXML	XMLEncoding
+p	ЧтениеXML	XMLReader	КодировкаИсточника	InputEncoding
+p	ЧтениеXML	XMLReader	КонтекстПространствИмен	NamespaceContext
+p	ЧтениеXML	XMLReader	ЛокальноеИмя	LocalName
+p	ЧтениеXML	XMLReader	Параметры	Settings
+p	ЧтениеXML	XMLReader	Префикс	Prefix
+p	ЧтениеXML	XMLReader	ПробельныеСимволы	Space
+p	ЧтениеXML	XMLReader	ПубличныйИдентификатор	PublicId
+p	ЧтениеXML	XMLReader	СистемныйИдентификатор	SystemId
+p	ЧтениеXML	XMLReader	ТипУзла	NodeType
+p	ЧтениеXML	XMLReader	ЭтоАтрибутПоУмолчанию	IsDefaultAttribute
+p	ЧтениеXML	XMLReader	ЭтоПробельныеСимволы	IsWhitespace
+p	ЧтениеXML	XMLReader	ЭтоСимвольныеДанные	IsCharacters
+p	ЧтениеXML	XMLReader	Язык	Lang
+m	ЧтениеТекста	TextReader	Закрыть	Close	0	0	p
+m	ЧтениеТекста	TextReader	Открыть	Open	1	5	p
+m	ЧтениеТекста	TextReader	Прочитать	Read	0	1	f
+m	ЧтениеТекста	TextReader	ПрочитатьСтроку	ReadLine	0	1	f

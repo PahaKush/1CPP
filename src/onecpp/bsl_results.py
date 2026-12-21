@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Тип результата функции BSL в одной проекции кода, для своих и внешних вызовов."""
+
+from __future__ import annotations
+
+from . import bsl_parser
+from .ast_utils import compile_side
+from .context import ModuleKind, method_views
+from .platform_data import platform_type_names
+
+
+def member_type(expr, types: dict[str, str | None], returns, active: str, external=None) -> str | None:
+    if external and id(expr) in external:
+        return external[id(expr)]
+    if isinstance(expr, bsl_parser.New) and expr.type_name:
+        return platform_type_names().get(expr.type_name.lower())
+    if isinstance(expr, bsl_parser.Name):
+        return types.get(expr.name.lower())
+    if isinstance(expr, bsl_parser.Call) and (result := returns.get(expr.name.lower())):
+        name, modes, required, total = result
+        if required <= len(expr.args) <= total and all(mode in modes for mode in active):
+            return name
+    return None
+
+
+def _result_type(body, outer):
+    """Все пути возвращают результат одного конструктора. Неполная ветка оставляет тип неизвестным."""
+    pending = [body]
+    found = set()
+    while pending:
+        block = pending.pop()
+        if (len(block) == 2 and isinstance(block[0], bsl_parser.Assign)
+                and isinstance(target := block[0].target, bsl_parser.Name) and target.name.lower() not in outer
+                and isinstance(block[1], bsl_parser.Return) and isinstance(block[1].expr, bsl_parser.Name)
+                and block[1].expr.name.lower() == target.name.lower()):
+            found.add(member_type(block[0].value, {}, {}, ""))
+            continue
+        if len(block) != 1:
+            return None
+        stmt = block[0]
+        if isinstance(stmt, bsl_parser.Return):
+            found.add(member_type(stmt.expr, {}, {}, ""))
+        elif isinstance(stmt, bsl_parser.If) and stmt.else_body:
+            pending.extend(branch for _, branch, _, _ in stmt.branches)
+            pending.append(stmt.else_body)
+        else:
+            return None
+    return found.pop() if len(found) == 1 else None
+
+
+def returned_types(items, kind: ModuleKind, modes: str, default: str | None, *, exports=False):
+    """Результат собственной функции в данной проекции. Асинх возвращает обещание."""
+    seen = set()
+    globals_ = {n.lower() for decl in items if isinstance(decl, bsl_parser.Var) for n, _ in decl.names}
+    returns = {}
+    for m in items:
+        if not isinstance(m, bsl_parser.MethodDecl):
+            continue
+        key = m.name.lower()
+        if key in seen:
+            returns.pop(key, None)
+            continue
+        seen.add(key)
+        if not m.is_func or m.is_async or (exports and not m.export):
+            continue
+        name = _result_type(m.body, globals_ | kind.attrs | {p.name.lower() for p in m.params})
+        if not name:
+            continue
+        side = compile_side(m.directives, default)
+        active = method_views(side, modes, kind.directives, command=kind.command)
+        required = max((i for i, p in enumerate(m.params, 1) if p.default is None), default=0)
+        returns[key] = name, active, required, len(m.params)
+    return returns

@@ -1,0 +1,618 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Командная строка 1C++.
+
+    onecpp bsl программа.1cpp [-o модуль.bsl] [--tabs] [--check] [--comments] [--context …]   транспиляция в код 1С
+    onecpp bytecode программа.1cpp [-o листинг.txt]                 листинг байт-кода
+    onecpp run программа.1cpp [--engine vm|oscript] [--entry Метод] [--max-steps N] [--timeout С] [арг ...]
+    onecpp run каталог --entry Модуль.Метод [--max-steps N] [арг ...]
+    onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
+                                                                    проверки (common — общий модуль: без Перем и тела)
+    onecpp check каталог [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] то же для конфигурации: <Имя>.1cpp —
+                                                                    общий модуль Имя, проверки через модули
+    onecpp bslcheck модуль.bsl|каталог … [--context …] [--config ВЫГРУЗКА]    проверка BSL
+    onecpp frombsl модуль.bsl [-o модуль.1cpp]                 перевод BSL в 1C++
+
+check принимает --style, --audit и --performance. Для проверки запросов в check и bslcheck
+выберите --queries или --query-style с дополнительными рекомендациями.
+--config ВЫГРУЗКА задаёт каталог XML для bsl, check, bslcheck и run в эмуляторе.
+bsl и check проверяют имена и вызовы по данным конфигурации (E100, E101).
+Для check и run укажите --metadata-extension ВЫГРУЗКА для каждого расширения.
+
+--extern ФАЙЛ — имена глобального контекста конфигурации, которых нет среди
+проверяемых модулей: общие модули на BSL (МойОбщийМодуль), Перем … Экспорт
+модуля приложения (ПараметрыПриложения). Через пробел, запятую или с новой строки,
+«//» — комментарий; на них нет W100. Ключ можно повторить.
+
+check показывает и B005, B006 bslcheck по BSL транслятора: метода, свойства, перечисления
+или типа нет в контексте модуля, опечатка в функции или типе платформы. --context server|client|extconn|form|object
+— контекст модуля (form — модуль формы с директивами &НаКлиенте…); без него B005 молчит: модуль формы от общего
+модуля с директивами по тексту не отличить. У bsl --context решает директиву служебных функций транслятора
+(_1cppМассивN, _1cppВыражение): в модуле формы — &НаКлиентеНаСервереБезКонтекста, в общем модуле и модуле команды
+(client) — без директивы; без ключа модуль с директивами считается модулем формы.
+
+run выполняет программу в эмуляторе байт-кода (vm, по умолчанию) или в
+OneScript (oscript) — настоящей среде BSL с полной стандартной библиотекой.
+Эмулятор работает без предела шагов (вечный цикл — Ctrl+C); --max-steps N
+останавливает его после N операций, OneScript --timeout С — через С секунд (по
+умолчанию 120). bsl --check проверяет результат через oscript -check (строже
+1С-предупреждений транспилятора: чтение неопределённой переменной — ошибка).
+
+Ошибки печатаются как «файл:строка[:колонка]: текст» — строки исходника 1C++,
+в том числе для ошибок из OneScript. Коды: 2 — ошибка компиляции, 1 — ошибка
+выполнения, 3 — нарушение модели байт-кода (ошибка компилятора), 4 — предел
+эмулятора (функции или типа нет в эмуляторе, превышен --max-steps, глубина вызовов, длина строки) или OneScript
+(--timeout), 130 — прервано Ctrl+C. Предупреждения — в stderr.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+from . import __version__
+from .bytecode import compile_program
+from .errors import CompileError
+from .lexer import read_source
+from .oscript import OScriptTimeout
+from .parser import parse
+from .runtime import EmulatorLimit, OneCError, RuntimeEnv, from_utf16, parse_number, serialize
+from .transpiler import BSLTranspiler
+from .vm import VM, VMError
+
+
+def _arg(text: str):
+    """Аргумент командной строки -> значение: число (по правилам Число() 1С — «NaN», «1e5»
+    остаются строками), Истина/Ложь или строка."""
+    low = text.lower()
+    if low in ("истина", "true"):
+        return True
+    if low in ("ложь", "false"):
+        return False
+    try:
+        return parse_number(text) if text.strip() else text
+    except OneCError:
+        return text
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise argparse.ArgumentTypeError("ожидается положительное целое число")
+    return value
+
+
+def _stream(stream, text: str) -> None:
+    if getattr(stream, "buffer", None) is not None and not stream.isatty():
+        stream.flush()
+        stream.buffer.write(text.encode("utf-8", "backslashreplace"))
+    else:
+        encoding = getattr(stream, "encoding", None)
+        if encoding:
+            text = text.encode(encoding, "backslashreplace").decode(encoding)
+        stream.write(text)
+
+
+class _Parser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        if message:
+            _stream(file or sys.stderr, message)
+
+
+def _error(text: str) -> None:
+    _stream(sys.stderr, text + "\n")
+
+
+def _where(path, line=0, col=0) -> str:
+    if not line:
+        return str(path)
+    return f"{path}:{line}:{col}" if col else f"{path}:{line}"
+
+
+def _print(text: str) -> None:
+    _stream(sys.stdout, text + "\n")
+
+
+def _write(text: str, out: str | None, *, bsl: bool = False) -> None:
+    if not text.endswith("\n"):
+        text += "\n"
+    if out:
+        # У файла для Конфигуратора BOM. Переводы строк у файла и потока одинаковые.
+        Path(out).write_bytes(text.encode("utf-8-sig" if bsl else "utf-8"))
+    else:
+        _stream(sys.stdout, text)
+
+
+def _warn(warnings: list[str], path: str) -> None:
+    for w in warnings:
+        _error(f"{path}: предупреждение: {w}")
+
+
+def read_extern(files: list[str]) -> frozenset[str]:
+    """Имена из файлов --extern: через пробел, запятую или с новой строки; «//» до конца строки — комментарий."""
+    names: set[str] = set()
+    for f in files:
+        for line in read_source(f).splitlines():
+            names.update(x for x in re.split(r"[\s,;]+", line.split("//", 1)[0]) if x)
+    return frozenset(names)
+
+
+def _entry_outside_preproc(module, entry: str, engine: str) -> str:
+    """Текст ошибки, если у точки входа нет варианта, активного в этой среде (эмулятор — символы внешнего
+    соединения, OneScript — все символы ложны); пустая строка — вариант есть."""
+    from .preproc import OSCRIPT_SYMBOLS, VM_SYMBOLS, guard_active, guard_text
+
+    named = [m for m in module.methods if m.name.lower() == entry.lower()]
+    symbols, where = ((OSCRIPT_SYMBOLS, "OneScript считает ложными все символы препроцессора") if engine == "oscript"
+                      else (VM_SYMBOLS, "эмулятор выполняет код внешнего соединения (" + ", ".join(sorted(VM_SYMBOLS)) + ")"))
+    if any(guard_active(m.preproc, symbols) for m in named):
+        return ""
+    return f"метод {entry} объявлен только под {guard_text(named[0].preproc)}, а {where} — в модуле его нет"
+
+
+def config_context(config: str, path: str | Path, context: str | None, module=None, *, extensions=()):
+    """Выгрузка задаёт вид существующего модуля. Для нового модуля вид задаёт --context.
+    Без --context определяем форму по директивам. При --module common дерево для
+    автоопределения не передаём. Для неверного пути или описания возможна ValueError."""
+    from .configuration import read_configuration
+
+    return _module_config_context(read_configuration(config, extensions=extensions), Path(path).stem, context, module)
+
+
+def _module_config_context(cfg, stem: str, context: str | None, module=None):
+    from .configuration import module_context
+    from .context import CONTEXT_MODES, form_module
+
+    form = context == "form" or context is None and module is not None and form_module(module)
+    return module_context(cfg, stem, CONTEXT_MODES.get(context or ""), form, obj=context == "object")
+
+
+def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = frozenset(),
+               context: str | None = None, config: str | None = None, *, common: bool = False, extensions=(),
+               audit: bool = False, performance: bool = False, queries: bool = False,
+               query_style: bool = False, style: bool = False) -> int:
+    """onecpp check каталог: модули конфигурации склеиваются (onecpp.linker), и анализатор видит вызовы
+    Модуль.Метод(…) насквозь; у одного файла каждый такой вызов — W100. С --config у каждого модуля свой описатель из
+    выгрузки: E100/E101, контекст bslcheck, BSL и имена конфигурации — как у onecpp check файл --config."""
+    from .linker import LinkError, check_modules, module_files, read_modules
+
+    try:
+        files = module_files(path)
+        sources = read_modules(path, files=files)
+    except (OSError, ValueError) as e:
+        _error(f"{path}: {e}")
+        return 2
+    if not sources:
+        _error(f"{path}: нет модулей *.1cpp")
+        return 2
+    contexts = None
+    if config is not None:
+        from .configuration import read_configuration
+
+        try:
+            cfg = read_configuration(config, extensions=extensions)
+        except (OSError, ValueError) as e:
+            _error(f"{path}: --config: {e}")
+            return 2
+
+        def context_for(name, module):
+            try:
+                return _module_config_context(cfg, name, context, None if common else module)
+            except (OSError, ValueError) as e:
+                raise LinkError(name, f"--config: {e}") from None
+
+        contexts = context_for
+    try:
+        _, diags = check_modules(sources, info=info, extern=extern, context=context, contexts=contexts,
+                                 audit=audit, performance=performance, queries=queries, query_style=query_style, style=style)
+    except OSError as e:
+        # Сигнатуры вызываемых модулей выгрузки читаются при анализе места вызова.
+        _error(f"{path}: --config: {e}")
+        return 2
+    except LinkError as e:
+        where = files.get(e.module, path)
+        _error(f"{_where(where, e.line, e.col)}: {e.message}")
+        return 2
+    found = [(d.module, d) for d in diags]  # порядок — check_modules: модули как в каталоге, в модуле — по строкам
+    for module, d in found:
+        _print(f"{_where(files.get(module, path), d.line, d.col)}: {d.code} {d.message}")
+    warnings = sum(d.code[0] in "WB" for _, d in found)
+    errors = sum(d.code[0] == "E" for _, d in found)
+    summary = (f"ошибок {errors}, предупреждений {warnings}" if errors else
+               f"ошибок нет, предупреждений {warnings}" if warnings else "ошибок и предупреждений нет")
+    _print(f"{path}: модулей {len(sources)}, {summary}")
+    return 2 if errors else 1 if strict and warnings else 0
+
+
+def _run_dir(path: Path, a) -> int:
+    """onecpp run каталог --entry Модуль.Метод: общие модули каталога (<Имя>.1cpp) склеиваются, как у check каталога
+    (onecpp.linker), и выполняются в эмуляторе — тела модулей, затем метод; ошибки — в строках своего модуля."""
+    from .linker import LinkError, link, link_error, module_files, read_modules
+
+    if a.engine != "vm":
+        _error(f"{path}: каталог выполняется только в эмуляторе (--engine vm)")
+        return 2
+    module_name, _, method = (a.entry or "").rpartition(".")
+    if not module_name or not method:
+        _error(f"{path}: для каталога нужен --entry Модуль.Метод")
+        return 2
+    try:
+        files = module_files(path)
+        sources = read_modules(path, files=files)
+        if not sources:
+            _error(f"{path}: нет модулей *.1cpp")
+            return 2
+        linked = link(sources, vm_only=True)
+        try:
+            entry = linked.qualified(module_name, method)
+        except KeyError:
+            _error(f"{path}: метод {a.entry} не найден")
+            return 2
+        if missing := _entry_outside_preproc(linked.module, entry, a.engine):
+            _error(f"{path}: {linked.display(missing)}")
+            return 2
+        try:
+            program = compile_program(linked.module)
+        except CompileError as e:
+            raise link_error(linked, e) from None
+        _warn([linked.display(w) for w in program.warnings], path)
+        vm = VM(program, max_steps=a.max_steps, env=a.env)
+        try:
+            vm.run_main()
+            result = vm.deref(vm.call(entry, *[_arg(x) for x in a.args]))
+        finally:
+            for m in vm.messages:
+                _print(m)
+        _print(f"=> {serialize(result)}")
+    except LinkError as e:
+        where = files.get(e.module, path)
+        _error(f"{_where(where, e.line, e.col)}: {e.message}")
+        return 2
+    except OneCError as e:
+        module, line = linked.origin(e.line)
+        where = f"{files.get(module, path)}:{line}" if e.line else str(path)
+        _error(f"{where}: ошибка выполнения: {linked.display(from_utf16(e.message))}")
+        return 1
+    except EmulatorLimit as e:
+        module, line = linked.origin(e.line)
+        where = f"{files.get(module, path)}:{line}" if e.line else str(path)
+        _error(f"{where}: эмулятор: {e.message}")
+        return 4
+    except KeyboardInterrupt:
+        _error(f"{path}: прервано")
+        return 130
+    except VMError as e:
+        _error(f"{path}: нарушение модели байт-кода: {e}")
+        return 3
+    except (OSError, ValueError) as e:
+        _error(f"{path}: {e}")
+        return 2
+    return 0
+
+
+def _module_tree(root: Path, suffix: str) -> list[Path]:
+    """Находит модули по расширению во вложенных каталогах. Ошибка чтения прерывает проверку."""
+    files = []
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                elif Path(entry.name).suffix.lower() == suffix and entry.is_file():
+                    files.append(Path(entry.path))
+    return sorted(files)
+
+
+def _bslcheck(paths: list[str], context: str, config: str | None = None, *,
+              queries: bool = False, query_style: bool = False) -> int:
+    """Проверка файлов BSL и вложенных каталогов."""
+    from .bslcheck import check_file
+    from .configuration import bsl_module_context, context_kind, read_configuration
+
+    try:
+        cfg = read_configuration(config) if config else None
+    except (OSError, ValueError) as e:
+        _error(f"--config: {e}")
+        return 2
+    kind = None if context == "auto" else context_kind(context)
+    files: list[Path] = []
+    for p in map(Path, paths):
+        try:
+            files.extend(_module_tree(p, ".bsl") if p.is_dir() else [p])
+        except OSError as e:
+            _error(f"{p}: {e}")
+            return 2
+    if not files:
+        _error(f"{', '.join(paths)}: нет модулей *.bsl")
+        return 2
+    found = 0
+    for f in files:
+        try:
+            ctx = bsl_module_context(cfg, f) if cfg else None
+            diags = check_file(f, kind, config=ctx, queries=queries, query_style=query_style)
+        except (OSError, ValueError) as e:
+            _error(f"{f}: {e}")
+            return 2
+        for d in diags:
+            found += 1
+            _print(f"{f}:{d.line}:{d.col}: {d.code} {d.message}")
+    _error(f"файлов {len(files)}, замечаний {found}" if found else f"файлов {len(files)}, замечаний нет")
+    return 1 if found else 0
+
+
+def _frombsl(path: str, output: str | None) -> int:
+    """BSL -> 1C++; что не передано дословно — в stderr (комментарии внутри многострочных строк, Перейти…)."""
+    from . import frombsl
+
+    try:
+        res = frombsl.convert(read_source(path))
+        if not res.notes.unsupported:
+            _write(res.code, output)
+    except CompileError as e:
+        _error(f"{_where(path, e.line, e.col)}: {e.message}")
+        return 2
+    except (OSError, ValueError) as e:
+        _error(f"{path}: {e}")
+        return 2
+    n = res.notes
+    if n.inner_comments:
+        _error(f"{path}: комментариев внутри многострочных строк — {n.inner_comments}: в 1C++ строке им места нет, "
+              f"они не перенесены")
+    for line, what in n.unsupported:
+        _error(f"{path}:{line}: 1C++ не умеет: {what} — перевод не записан")
+    return 2 if n.unsupported else 0
+
+
+def _run_file(module, a) -> int:
+    path = a.file
+    if a.entry and not any(m.name.lower() == a.entry.lower() for m in module.methods):
+        _error(f"{path}: метод {a.entry} не найден в модуле")
+        return 2
+    if a.entry and (missing := _entry_outside_preproc(module, a.entry, a.engine)):
+        _error(f"{path}: {missing}")
+        return 2
+    if a.engine == "oscript":
+        from . import oscript
+
+        res = oscript.run(module, a.entry, [_arg(x) for x in a.args], timeout=a.timeout)
+        for m in res.messages:
+            _print(m)
+        if res.error:
+            where = f"{path}:{res.error.line}" if res.error.line else path
+            _error(f"{where}: ошибка (OneScript): {res.error.message}")
+            return 1
+        if a.entry:
+            _print(f"=> {res.result}")
+        return 0
+
+    program = compile_program(module)
+    _warn(program.warnings, path)
+    vm = VM(program, max_steps=a.max_steps, env=a.env)
+    try:
+        vm.run_main()
+        result = vm.deref(vm.call(a.entry, *[_arg(x) for x in a.args])) if a.entry else None
+    finally:
+        # Сообщения до ошибки выполнения видны и в ВМ, и в OneScript.
+        for m in vm.messages:
+            _print(m)
+    if a.entry:
+        _print(f"=> {serialize(result)}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _Parser(prog="onecpp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    sub = ap.add_subparsers(dest="command", required=True)
+    p_bsl = sub.add_parser("bsl", help="транспилировать в код 1С")
+    p_bsl.add_argument("file")
+    p_bsl.add_argument("-o", "--output")
+    p_bsl.add_argument("--tabs", action="store_true", help="отступы табуляцией, как в Конфигураторе")
+    p_bsl.add_argument("--check", action="store_true", help="проверить результат через oscript -check")
+    p_bsl.add_argument("--comments", action="store_true",
+                       help="перенести и комментарии внутри методов (описание метода и шапка файла — всегда)")
+    p_bsl.add_argument("--context", choices=["server", "client", "extconn", "form", "object"], default=None,
+                       help="виды компиляции для проверки объявлений, вызовов и генерации служебных функций")
+    p_bsl.add_argument("--config", metavar="ВЫГРУЗКА",
+                       help="выгрузка конфигурации: неизвестные имена и вызовы — ошибки компиляции E100/E101, как в 1С")
+    p_bc = sub.add_parser("bytecode", help="листинг байт-кода")
+    p_bc.add_argument("file")
+    p_bc.add_argument("-o", "--output")
+    p_run = sub.add_parser("run", help="выполнить в эмуляторе")
+    p_run.add_argument("file", help="программа .1cpp или каталог конфигурации из общих модулей <Имя>.1cpp (тогда "
+                                    "--entry Модуль.Метод)")
+    p_run.add_argument("--engine", choices=["vm", "oscript"], default="vm",
+                       help="vm — эмулятор байт-кода, oscript — OneScript")
+    p_run.add_argument("--entry", help="метод модуля, который вызвать после тела модуля")
+    p_run.add_argument("--max-steps", type=_positive_int, default=None,
+                       help="эмулятор: остановиться после N операций (по умолчанию предела нет)")
+    p_run.add_argument("--language", metavar="КОД", help="эмулятор: язык НСтр (по умолчанию ru)")
+    p_run.add_argument("--config", metavar="ВЫГРУЗКА",
+                       help="проверять отсутствие производных типов по полной выгрузке конфигурации (эмулятор)")
+    p_run.add_argument("--absent-type", action="append", default=[], metavar="ИМЯ",
+                       help="эмулятор: тип отсутствует в базе (можно повторить)")
+    p_run.add_argument("--absent-function", action="append", default=[], metavar="ИМЯ",
+                       help="эмулятор: глобальная функция недоступна в Вычислить и Выполнить (можно повторить)")
+    p_run.add_argument("--timeout", type=_positive_int, default=120,
+                       help="OneScript: остановить через столько секунд (по умолчанию 120)")
+    p_run.add_argument("args", nargs="*")
+    p_chk = sub.add_parser("check", help="статический анализ: ошибки компиляции и предупреждения (onecpp.lint)")
+    p_chk.add_argument("file", help="файл .1cpp или каталог конфигурации из общих модулей <Имя>.1cpp")
+    p_chk.add_argument("--strict", action="store_true", help="есть предупреждения — код 1")
+    p_chk.add_argument("--audit", action="store_true", help="проверить рискованные пути выполнения и операции (W6xx)")
+    p_chk.add_argument("--performance", action="store_true", help="проверить дорогие операции и контекст 1С (W7xx)")
+    p_chk.add_argument("--query-style", action="store_true", help="проверить запросы и их стиль (W8xx, W9xx)")
+    p_chk.add_argument("--queries", action="store_true", help="проверить постоянные тексты запросов (W8xx)")
+    p_chk.add_argument("--style", action="store_true", help="проверять стиль 1C++ (W5xx)")
+    p_chk.add_argument("--info", action="store_true", help="показывать и подсказки (I4xx)")
+    p_chk.add_argument("--extern", action="append", default=[], metavar="ФАЙЛ",
+                       help="имена глобального контекста вне проверяемых модулей (модули на BSL, ПараметрыПриложения)")
+    p_chk.add_argument("--context", choices=["server", "client", "extconn", "form", "object"], default=None,
+                       help="виды компиляции для проверки объявлений, вызовов и доступности имён платформы")
+    p_chk.add_argument("--module", choices=["common"], default=None,
+                       help="вид модуля: common — общий модуль (только методы: Перем и операторы вне методов — ошибка)")
+    p_chk.add_argument("--config", metavar="ВЫГРУЗКА",
+                       help="выгрузка конфигурации: неизвестные имена и вызовы — ошибки E100/E101 "
+                            "(модуль — по имени файла, Имя, Documents.Имя.ObjectModule…)")
+    for parser in (p_run, p_chk):
+        parser.add_argument("--metadata-extension", action="append", default=[], metavar="ВЫГРУЗКА",
+                            help="добавить имена объектов расширения к --config (можно повторить)")
+    p_bslchk = sub.add_parser("bslcheck", help="проверить синтаксис, имена и обращения к известным типам в BSL")
+    p_bslchk.add_argument("paths", nargs="+", metavar="ПУТЬ", help="модуль .bsl или каталог выгрузки")
+    p_bslchk.add_argument("--context", choices=["auto", "server", "client", "extconn", "form", "object"], default="auto",
+                          help="контекст модуля; auto — по пути в выгрузке (модуль формы, объекта, общий модуль…)")
+    p_bslchk.add_argument("--config", metavar="ВЫГРУЗКА", help="XML для проверки типов, запросов и текста расширений (W338)")
+    p_bslchk.add_argument("--query-style", action="store_true", help="проверить запросы и их стиль (W8xx, W9xx)")
+    p_bslchk.add_argument("--queries", action="store_true", help="проверить постоянные тексты запросов (W8xx)")
+    p_from = sub.add_parser("frombsl", help="перевести модуль 1С (.bsl) на 1C++")
+    p_from.add_argument("file", help="модуль .bsl")
+    p_from.add_argument("-o", "--output")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "run":
+        # В Python 3.10 argparse может завершить args перед --entry и оставить значения
+        # после ключа неразобранными. Повторный разбор применим только к самой подкоманде.
+        a, rest = p_run.parse_known_args(argv[1:])
+        if rest:
+            a = p_run.parse_intermixed_args(argv[1:])
+        a.command = "run"
+        if a.engine != "vm" and a.config:
+            _error("Параметр --config при запуске действует только в эмуляторе")
+            return 2
+        if a.engine != "vm" and (a.language is not None or a.absent_type or a.absent_function):
+            _error("Параметры --language, --absent-type и --absent-function действуют только в эмуляторе")
+            return 2
+        try:
+            options = dict(language=a.language if a.language is not None else "ru",
+                           absent_types=frozenset(a.absent_type), absent_functions=frozenset(a.absent_function))
+            a.env = (RuntimeEnv.from_dump(a.config, extensions=a.metadata_extension, **options)
+                     if a.config else RuntimeEnv(**options))
+        except (ValueError, OSError) as exc:
+            _error(str(exc))
+            return 2
+    else:
+        a = ap.parse_args(argv)
+    if a.command in ("run", "check") and a.metadata_extension and not a.config:
+        _error("Для --metadata-extension нужна основная конфигурация --config")
+        return 2
+    if a.command == "run" and a.args and not a.entry:
+        _error(f"{a.file}: аргументы требуют --entry")
+        return 2
+
+    if a.command == "bslcheck":
+        return _bslcheck(a.paths, a.context, a.config, queries=a.queries, query_style=a.query_style)
+    if a.command == "frombsl":
+        return _frombsl(a.file, a.output)
+    path = a.file
+    try:
+        extern = read_extern(a.extern) if a.command == "check" else frozenset()
+    except OSError as e:
+        _error(f"{path}: --extern: {e}")
+        return 2
+    common = a.command == "check" and a.module == "common"
+    if a.command == "check" and Path(path).is_dir():
+        return _check_dir(Path(path), a.strict, a.info, extern, a.context, a.config, common=common,
+                          extensions=a.metadata_extension, audit=a.audit, performance=a.performance,
+                          queries=a.queries, query_style=a.query_style, style=a.style)
+    if a.command == "run" and Path(path).is_dir():
+        return _run_dir(Path(path), a)
+    ctx = None
+    try:
+        source = read_source(path)
+        module = parse(source)
+        form = None
+        if a.command in ("check", "bsl"):
+            if a.config:
+                try:
+                    ctx = config_context(a.config, path, a.context, None if common else module,
+                                         extensions=getattr(a, "metadata_extension", ()))
+                except (OSError, ValueError) as e:
+                    _error(f"{path}: --config: {e}")
+                    return 2
+            if ctx is None and a.context is not None:
+                from .configuration import standalone_context
+
+                ctx = standalone_context(a.context)
+        if a.command == "bsl":
+            from .semantic import prepare, undefined_error
+
+            # ошибки — в том же порядке, что у check --config: проверки компилятора (prepare), затем E100/E101
+            prepared = prepare(module, ctx, form=form)
+            if ctx is not None and (err := undefined_error(prepared.module, ctx)) is not None:
+                raise err
+            t = BSLTranspiler(indent="\t" if a.tabs else "    ", keep_comments=a.comments, form=form, context=ctx)
+            text = t.transpile(prepared)
+            _warn(t.warnings, path)
+            if a.check:
+                from . import oscript
+
+                err, _ = oscript.check(module, t, text)  # тот же текст, что выведен (--comments, --tabs)
+                if err:
+                    _error(f"{_where(path, err.line)}: oscript -check: {err.message}")
+                    return 2
+            _write(text, a.output, bsl=True)
+        elif a.command == "bytecode":
+            program = compile_program(module)
+            _warn(program.warnings, path)
+            _write(program.listing(), a.output)
+        elif a.command == "check":
+            from .lint import lint, platform_rules
+            from .semantic import check_methods_only, prepare
+
+            if common and ctx is None:
+                form = False
+            if common and (ctx is None or ctx.kind not in ("Common", "CommandModule")):
+                check_methods_only(module, ctx)
+            # lower+analyze — один раз на анализатор и BSL для bslcheck; с --config описатель модуля (ModuleContext)
+            # даёт E100/E101, а platform_rules — контекст bslcheck, BSL и имена конфигурации
+            prepared = prepare(module, ctx, extern=extern, form=form)
+            diags = lint(prepared, info=a.info, extern=extern, form=form,
+                         audit=a.audit, performance=a.performance, queries=a.queries, query_style=a.query_style, style=a.style)
+            platform = platform_rules(prepared, source, a.context, extern=extern)
+            if ctx is not None:
+                unknown_calls = {(d.line, d.col) for d in diags if d.code == "E101"}
+                platform = [d for d in platform if d.code != "B006" or (d.line, d.col) not in unknown_calls]
+            diags = sorted(diags + platform, key=lambda d: (d.line, d.col, d.code))
+            for d in diags:
+                _print(f"{_where(path, d.line, d.col)}: {d.code} {d.message}")
+            warnings = sum(d.code[0] in "WB" for d in diags)
+            errors = sum(d.code[0] == "E" for d in diags)
+            if errors:
+                _print(f"{path}: ошибок {errors}, предупреждений {warnings}")
+                return 2
+            _print(f"{path}: ошибок нет, предупреждений {warnings}" if warnings else f"{path}: ошибок и предупреждений нет")
+            if a.strict and warnings:
+                return 1
+        elif a.command == "run":
+            return _run_file(module, a)
+    except CompileError as e:
+        _error(f"{_where(path, e.line, e.col)}: {e.message}")
+        return 2
+    except OneCError as e:
+        where = f"{path}:{e.line}" if e.line else path
+        _error(f"{where}: ошибка выполнения: {from_utf16(e.message)}")
+        return 1
+    except EmulatorLimit as e:
+        where = f"{path}:{e.line}" if e.line else path
+        _error(f"{where}: эмулятор: {e.message}")
+        return 4
+    except OScriptTimeout as e:  # run --engine oscript (--timeout) и bsl --check
+        _error(f"{path}: {e}" + (" (--timeout)" if a.command == "run" else ""))
+        return 4
+    except KeyboardInterrupt:
+        _error(f"{path}: прервано")
+        return 130
+    except VMError as e:
+        _error(f"{path}: нарушение модели байт-кода: {e}")
+        return 3
+    except (OSError, ValueError) as e:
+        _error(f"{path}: {e}")
+        return 2
+    return 0

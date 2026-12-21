@@ -1,0 +1,1229 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Конфигурация 1С из выгрузки (Конфигуратор → «Выгрузить конфигурацию в файлы»): какие имена и вызовы у модуля
+есть в каждом виде компиляции — чтобы чтение до присваивания (W100) и вызов несуществующей функции стали ошибками
+компиляции E100/E101, как в 1С (onecpp check --config)."""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, replace
+from functools import cache, cached_property, lru_cache, partial
+from heapq import merge
+from itertools import groupby
+from operator import itemgetter
+from pathlib import Path
+
+from .ast_utils import COMPILE_DIRECTIVES, compile_side, directive_key, directive_name
+from .bsl_lexer import Tok, tokenize
+from .bsl_views import PreprocLine, TokenSlice, live_tokens, mark_tokens, project_views
+from .context import (
+    ALL_MODES,
+    ALL_VIEWS,
+    CONTEXT_MODES,
+    CONTEXT_OPTIONS,
+    DIRECTED_KINDS,
+    EXTRA_VIEWS,
+    UNKNOWN,
+    UNVERIFIED_COMMON_VIEWS,
+    ModuleContext,
+    ModuleKind,
+    extra_common_views,
+    method_views,
+)
+from .lexer import EXECUTE_WORDS, normalize_newlines
+from .metadata_types import (
+    ACCOUNTING_EXT_DIMENSIONS,
+    DERIVED_TYPES,
+    EXTERNAL_TYPES,
+    FAMILIES,
+    METADATA_FOLDERS,
+    METADATA_ROOTS,
+    PREDEFINED_FOLDERS,
+    QUERY_FOLDERS,
+    QUERY_STANDARD,
+    invalid_derived_type_name,
+)
+from .metadata_types import THIN_UNAVAILABLE_METADATA as THIN_UNAVAILABLE_METADATA
+from .platform_data import (
+    WEB_UNAVAILABLE_MEASURED,
+    available_in,
+    common_value_modes,
+    module_events,
+    own_properties,
+    platform_context,
+    platform_value_available,
+)
+
+FLAG_MODES = {
+    "Server": "SXK", "ExternalConnection": "X", "ClientOrdinaryApplication": "K", "ClientManagedApplication": "TW",
+}
+
+
+def _common_properties(xml_text: str) -> set[str]:
+    try:
+        root = ET.fromstring(xml_text)
+    except (ET.ParseError, ValueError):
+        # common_flags принимает также фрагмент с несколькими соседними свойствами.
+        try:
+            root = ET.fromstring(f"<Properties>{xml_text}</Properties>")
+        except (ET.ParseError, ValueError):
+            return set()
+    props = root.find(".//{*}Properties")
+    elements = props if props is not None else root.iter()
+    return {_local(node) for node in elements if (node.text or "").strip() == "true"}
+
+
+def common_flags(xml_text: str) -> set[str]:
+    """Флаги общего модуля из его XML: те, что решают виды (FLAG_MODES), и «Вызов сервера»."""
+    return _common_properties(xml_text).intersection((*FLAG_MODES, "ServerCall"))
+
+
+def compiled_modes(flags: set[str]) -> str:
+    return "".join(k for k in ALL_MODES if any(k in FLAG_MODES[f] for f in flags if f in FLAG_MODES))
+
+
+def visible_modes(flags: set[str]) -> str:
+    extra = "TW" if "ServerCall" in flags else ""
+    return "".join(k for k in ALL_MODES if k in compiled_modes(flags) or k in extra)
+
+
+KIND_MODES = {"ObjectModule": "SXK", "ManagerModule": "SXK", "RecordSetModule": "SXK", "ValueManagerModule": "SXK",
+              "Form": "TWKS", "CommandModule": "TWKS", "SessionModule": "S", "ManagedApplicationModule": "TW",
+              "OrdinaryApplicationModule": "K", "ExternalConnectionModule": "X", "ServiceModule": "S"}
+SERVICE_GROUPS = frozenset({"WebServices", "HTTPServices", "WebSocketClients"})
+ROOT_MODULES = frozenset({"SessionModule", "ManagedApplicationModule", "OrdinaryApplicationModule",
+                          "ExternalConnectionModule"})
+KIND_FAMILY = {"ObjectModule": "O", "ManagerModule": "M", "RecordSetModule": "R", "ValueManagerModule": "V", "Form": "F"}
+# Методы, доступные в /CheckModules, которые пропускает разбор справки. У расширений формы
+# английское имя типа с пробелами (own_family его не узнаёт), ПолучитьИмяПредопределенного в справке менеджера нет.
+MEASURED_OWN_FUNCTIONS = {
+    "F": frozenset({"создатьэлементыформыпользовательскихнастроек", "createusersettingsformitems"}),
+    "M": frozenset({"получитьимяпредопределенного", "getpredefinedname"}),
+}
+
+
+@lru_cache(maxsize=1)
+def platform_functions() -> dict[str, frozenset[str]]:
+    """Методы глобального контекста из справки и встроенные функции языка -> имена по видам компиляции."""
+    # Выполнить — оператор языка. Для встроенных методов доступность задаёт справочник,
+    # в том числе когда ВМ знает их арность (ЗначениеВСтрокуВнутр недоступна в TW).
+    out = {k: set(EXECUTE_WORDS) for k in ALL_MODES}
+    for name, (_, available) in platform_context().methods.items():
+        for k in ALL_MODES:
+            if k == "W" and name in WEB_UNAVAILABLE_MEASURED:
+                continue
+            if available_in(available, k):
+                out[k].add(name)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+@lru_cache(maxsize=2)
+def platform_value_names(common: bool = False) -> dict[str, frozenset[str]]:
+    """Свойства и системные перечисления платформы по видам компиляции — для E100 с --config.
+    У общего модуля приоритет у /CheckModules. Для прочих имён X наследует серверную доступность,
+    K не ограничивается справкой, W требует клиентской доступности.
+    """
+    out: dict[str, set[str]] = {k: set() for k in ALL_MODES}
+    measured = common_value_modes() if common else {}
+    for name, (_, _, available) in platform_context().values.items():
+        if name in measured:
+            for k in measured[name]:
+                out[k].add(name)
+            continue
+        for k in ALL_MODES:
+            if platform_value_available(name, available, k):
+                out[k].add(name)
+    for names in out.values():
+        names.update(("этотобъект", "thisobject"))
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+def _read(path: Path) -> str:
+    """Необязательный файл выгрузки. Смещение ошибки считаем от начала файла, включая BOM."""
+    try:
+        return path.read_text(encoding="utf-8").removeprefix("\ufeff")
+    except FileNotFoundError:
+        return ""
+    except UnicodeDecodeError as e:
+        raise OSError(f"{path}: файл не в кодировке UTF-8 (байт 0x{e.object[e.start]:02X} "
+                      f"на смещении {e.start})") from None
+
+
+def _xml_names(root, tags=("Name",)) -> frozenset[str]:
+    if root is None:
+        return frozenset()
+    return frozenset(name.lower() for node in root.iter() if _local(node) in tags
+                     and (name := (node.text or "").strip()) and not any(c.isspace() for c in name))
+
+
+def _xml_root(path: Path):
+    text = _read(path)
+    try:
+        return ET.fromstring(text)
+    except (ET.ParseError, ValueError):
+        return None
+
+
+def _local(node) -> str:
+    return node.tag.rsplit("}", 1)[-1]
+
+
+def _child(node, name: str):
+    return next((child for child in node if _local(child) == name), None)
+
+
+def _object_names(path: Path) -> frozenset[str]:
+    """Реквизиты (у задач — и адресации, у планов счетов — и признаки учёта) и табличные части; не колонки и команды."""
+    root = _xml_root(path)
+    if root is None or not len(root):
+        return frozenset()
+    children = _child(root[0], "ChildObjects")
+    out = set()
+    for item in (children if children is not None else []):
+        if _local(item) not in ("Attribute", "TabularSection", "AddressingAttribute", "AccountingFlag"):
+            continue
+        properties = _child(item, "Properties")
+        name = _child(properties, "Name") if properties is not None else None
+        if name is not None and name.text and name.text.strip():
+            out.add(name.text.strip().lower())
+    return frozenset(out)
+
+
+_XML_SCALARS = {"xs:string": "Строка", "xs:decimal": "Число", "xs:boolean": "Булево", "xs:datetime": "Дата"}
+
+
+@lru_cache(maxsize=1024)
+def _attribute_types(path: Path) -> dict[str, str]:
+    """Только однозначный тип собственного реквизита. Не колонки табличных частей."""
+    xml = _xml_root(path)
+    if xml is None or not len(xml):
+        return {}
+    out = {}
+    for props in xml[0].findall("./{*}ChildObjects/{*}Attribute/{*}Properties"):
+        name = props.findtext("./{*}Name", "").strip().lower()
+        kinds = props.findall("./{*}Type/{*}Type")
+        if not name or len(kinds) != 1 or props.find("./{*}Type/{*}TypeSet") is not None:
+            continue
+        key = (kinds[0].text or "").strip().lower()
+        if key in _XML_SCALARS:
+            out[name] = _XML_SCALARS[key]
+        elif key.startswith(("cfg:catalogref.", "cfg:documentref.")):
+            out[name] = key[4:]
+    return out
+
+
+def _enum_values(path: Path) -> frozenset[str]:
+    """Значения перечисления из XML объекта (ChildObjects/EnumValue)."""
+    root = _xml_root(path)
+    children = _child(root[0], "ChildObjects") if root is not None and len(root) else None
+    out = set()
+    for item in (children if children is not None else []):
+        properties = _child(item, "Properties") if _local(item) == "EnumValue" else None
+        name = _child(properties, "Name") if properties is not None else None
+        if name is not None and name.text and name.text.strip():
+            out.add(name.text.strip().lower())
+    return frozenset(out)
+
+
+def _form_data(root) -> tuple[frozenset[str], frozenset[str]]:
+    """Имена реквизитов и типы основного реквизита формы из Form.xml."""
+    attributes = _child(root, "Attributes") if root is not None else None
+    names, main_types = set(), set()
+    for attr in attributes if attributes is not None else ():
+        if _local(attr) != "Attribute":
+            continue
+        if "name" in attr.attrib:
+            names.add(attr.attrib["name"].lower())
+        main = _child(attr, "MainAttribute")
+        if main is not None and (main.text or "").strip() == "true":
+            main_types.update(t.text.strip().rsplit(":", 1)[-1].lower() for t in attr.iter()
+                              if _local(t) == "Type" and t.text and t.text.strip())
+    return frozenset(names), frozenset(main_types)
+
+
+def _form_handlers(root) -> frozenset[str]:
+    """Обработчики из Form.xml: событий формы и элементов (<Event name="…">Имя</Event>) и команд (<Action>Имя</Action>)
+    — их сигнатуру задаёт платформа, а имя — форма."""
+    return _xml_names(root, ("Event", "Action"))
+
+
+@dataclass(frozen=True)
+class Configuration:
+    path: Path
+    common: dict  # имя общего модуля (нижний регистр) -> (виды, где компилируется, виды, где виден)
+    app_vars: frozenset[str]  # Перем … Экспорт модулей приложения и внешнего соединения
+    global_functions: dict  # экспортный метод глобального общего модуля (нижний регистр) -> виды, где он виден
+    app_functions: dict  # экспортный метод модуля приложения (нижний регистр) -> виды его модуля
+    common_names: dict = field(default_factory=dict)  # имя общего модуля (нижний регистр) -> как в выгрузке
+    app_var_modes: dict = field(default_factory=dict)  # Перем … Экспорт модуля приложения -> виды его модуля
+    extensions: tuple[Path, ...] = ()
+
+    @cached_property
+    def script_variant(self) -> str | None:
+        node = _configuration_node(self.path)
+        if node is None:
+            return None
+        return node.findtext("./{*}Properties/{*}ScriptVariant", "").strip() or None
+
+    @cached_property
+    def type_inventory(self) -> dict[str, frozenset[str]]:
+        """Только виды с полным перечнем объектов во всех подключённых выгрузках."""
+        return _type_inventory(self.path, self.extensions)
+
+    @cached_property
+    def server_calls(self):
+        """Серверные общие модули, видимые клиенту только за счёт ВызовСервера."""
+        return frozenset(k for k, (compiled, visible) in self.common.items()
+                         if "S" in compiled and "T" not in compiled and "T" in visible)
+
+    def names_by_mode(self, *, common: bool = False) -> dict[str, frozenset[str]]:
+        values = platform_value_names(common)
+        return {k: frozenset(n for n, (_, vis) in self.common.items() if k in vis) | values[k]
+                | frozenset(n for n in self.app_vars if k in self.app_var_modes.get(n, ALL_MODES)) for k in ALL_MODES}
+
+    def functions_by_mode(self) -> dict[str, frozenset[str]]:
+        platform = platform_functions()
+        return {k: platform[k] | frozenset(n for n, modes in self.global_functions.items() if k in modes)
+                | frozenset(n for n, modes in self.app_functions.items() if k in modes) for k in ALL_MODES}
+
+
+_DECLARATION_WORDS = {"перем", "var", "процедура", "функция", "procedure", "function"}
+
+
+def _declaration_tokens(toks: list[Tok], dead: list[bool], available: list[str]):
+    """Директивы и ключевые слова объявлений вне имён полей и меток."""
+    after_prefix: set[str] = set()
+    for i, t in enumerate(toks):
+        if dead[i]:
+            continue
+        views = available[i]
+        if t.kind == "directive" or t.low in _DECLARATION_WORDS:
+            yield i, t, "".join(k for k in views if k not in after_prefix)
+        if t.text == ".":
+            after_prefix.update(views)
+        elif after_prefix:
+            after_prefix.difference_update(views)
+
+
+def _slice_declarations(sl: TokenSlice) -> Iterator[tuple[int, str, Iterator[Tok]]]:
+    tokens = sl.toks
+    for i, t in enumerate(tokens):
+        if (t.kind == "directive" or t.low in _DECLARATION_WORDS) and (not i or tokens[i - 1].text != "."):
+            yield sl.orig_indices[i], sl.modes, (tokens[j] for j in range(i + 1, len(tokens)))
+
+
+def _declaration_projections(toks: list[Tok], pre: list[PreprocLine], modes: str
+                             ) -> Iterator[tuple[int, str, Iterator[Tok]]]:
+    slices = project_views(toks, pre, modes)
+    if slices is not None:
+        yield from merge(*(_slice_declarations(sl) for sl in slices), key=itemgetter(0))
+        return
+    marks = mark_tokens(len(toks), pre, modes)
+    for i, _, views in _declaration_tokens(toks, marks.dead, marks.possible):
+        for mode in views:
+            yield i, mode, live_tokens(toks, marks, i + 1, mode)
+
+
+def _exported_variables(tokens: Iterator[Tok]) -> Iterator[str]:
+    for name in tokens:
+        if name.kind != "ident":
+            break
+        after = next(tokens, None)
+        if after is not None and after.low in ("экспорт", "export"):
+            yield name.low
+            after = next(tokens, None)
+        if after is None or after.text != ",":
+            break
+
+
+def _export_header(tokens: Iterator[Tok]) -> tuple[Tok, int, int] | None:
+    name, opening = next(tokens, None), next(tokens, None)
+    if name is None or name.kind != "ident" or opening is None or opening.text != "(":
+        return None
+    closers: list[str] = []
+    low, count = 0, 0
+    current = default = False
+    for t in tokens:
+        if t.text == ";" or t.low in ("конецфункции", "конецпроцедуры", "endfunction", "endprocedure"):
+            return None
+        if not closers and t.text in (",", ")"):
+            if current:
+                count += 1
+                if not default:
+                    low = count
+            if t.text == ")":
+                after = next(tokens, None)
+                return (name, low, count) if after is not None and after.low in ("экспорт", "export") else None
+            current = default = False
+        elif t.text in ("(", "["):
+            closers.append(")" if t.text == "(" else "]")
+            current = True
+        elif t.text in (")", "]"):
+            if not closers or closers.pop() != t.text:
+                return None
+        elif not closers:
+            current = True
+            default |= t.text == "="
+    return None
+
+
+def _exports(text: str, modes: str) -> tuple[dict[str, str], list[tuple[Tok, Tok, int, int, str]]]:
+    """Перем и заголовки методов за один проход по общим проекциям модуля."""
+    if not text or not modes:
+        return {}, []
+    toks, pre = tokenize(text)
+    directives: dict[str, str] = {}
+    variables: dict[str, str] = {}
+    headers = []
+    for i, projections in groupby(_declaration_projections(toks, pre, modes), key=itemgetter(0)):
+        t = toks[i]
+        if t.kind == "directive":
+            name = directive_name(t.text)
+            if name in COMPILE_DIRECTIVES:
+                for _, views, _ in projections:
+                    directives.update(dict.fromkeys(views, directive_key(name)))
+            continue
+        if t.low in ("перем", "var"):
+            for _, views, tokens in projections:
+                for mode in views:
+                    directives.pop(mode, None)
+                for var in _exported_variables(tokens):
+                    variables[var] = "".join(k for k in modes if k in views or k in variables.get(var, ""))
+        else:
+            variants: dict[tuple[Tok, int, int], str] = {}
+            for _, views, tokens in projections:
+                compiled = "".join(mode for mode in views if method_views(directives.pop(mode, None), mode, split=False))
+                if not compiled:
+                    continue
+                header = _export_header(tokens)
+                if header is not None:
+                    variants[header] = variants.get(header, "") + compiled
+            ordered = [(header, "".join(k for k in ALL_VIEWS if k in available))
+                       for header, available in variants.items()]
+            ordered.sort(key=lambda variant: ALL_VIEWS.index(variant[1][0]))
+            for (name, low, high), available in ordered:
+                headers.append((t, name, low, high, available))
+    return variables, headers
+
+
+def _export_names(text: str, modes: str) -> tuple[dict[str, str], dict[str, str]]:
+    variables, headers = _exports(text, modes)
+    methods: dict[str, str] = {}
+    for _, name, _, _, available in headers:
+        methods[name.low] = "".join(k for k in modes if k in available or k in methods.get(name.low, ""))
+    return variables, methods
+
+
+def _export_methods(text: str, modes: str) -> dict[str, str]:
+    """Экспортные методы модуля BSL и виды, где они доступны."""
+    return _export_names(text, modes)[1]
+
+
+def _export_vars(text: str) -> set[str]:
+    """Имена экспортных Перем приложения, без удалённого расширением."""
+    return set(_exports(text, ALL_MODES)[0])
+
+
+@dataclass(frozen=True)
+class MethodSignature:
+    """Вариант экспортного метода общего модуля: функция ли, минимум аргументов (позиция последнего параметра
+    без умолчания) и всего параметров; устарел ли — первая строка описания «// Устарела. …» (как в БСП:
+    аннотации &Устарела в BSL нет, пометку понимают EDT и BSL Language Server): её текст или None."""
+
+    name: str
+    func: bool
+    low: int
+    high: int
+    deprecated: str | None = None
+    modes: str | None = field(default=None, compare=False)
+
+
+DEPRECATED_LINE_RE = re.compile(r"^\s*(?://+)?\s*(?:устарела|deprecated)\b\.?\s*(.*)$", re.I)
+
+
+def deprecation_text(doc: list[str]) -> str | None:
+    """Пометка «Устарела» по описанию метода (строки комментария над ним, сверху вниз): текст после «Устарела.» —
+    с продолжением, если первая строка обрывается на «использовать» (БСП: «Устарела. Следует использовать» и имя
+    ниже); не устарел — None."""
+    m = DEPRECATED_LINE_RE.match(doc[0]) if doc else None
+    if m is None:
+        return None
+    text = m.group(1).strip()
+    if (not text or text.lower().endswith(("использовать", "use"))) and len(doc) > 1:
+        text = f"{text} {doc[1].lstrip('/').strip()}".strip()
+    return text
+
+
+def _doc_above(lines: list[str], line: int) -> list[str]:
+    """Описание через директивы компиляции и Асинх. Пустая строка и препроцессор отделяют описание."""
+    doc = []
+    for k in range(line - 2, -1, -1):
+        text = lines[k].strip()
+        if text.startswith("//"):
+            doc.append(text)
+        elif text.startswith("&"):
+            # На той же строке с директивой может целиком находиться предыдущий метод.
+            tokens, _ = tokenize(text)
+            if not all(t.kind == "directive" and t.closed or t.low in ("асинх", "async") for t in tokens):
+                break
+        elif text.partition("//")[0].rstrip().lower() not in ("асинх", "async"):
+            break
+    return doc[::-1]
+
+
+def module_signatures(text: str, modes: str, visible: str | None = None, *,
+                      additional_views: str = EXTRA_VIEWS) -> dict[str, list[MethodSignature]]:
+    lines = normalize_newlines(text).split("\n")
+    out: dict[str, list[MethodSignature]] = {}
+    _, headers = _exports(text, ALL_VIEWS)
+    for keyword, name, low, high, available in headers:
+        compiled = "".join(k for k in modes if k in available)
+        remote = "".join(k for k in (visible or "") if k not in modes) if "S" in compiled else ""
+        if not (compiled or remote):
+            if any(k in additional_views for k in available):
+                out.setdefault(name.low, [])
+            continue
+        variants = out.setdefault(name.low, [])
+        sig = MethodSignature(name.text, keyword.low in ("функция", "function"), low, high,
+                              deprecation_text(_doc_above(lines, keyword.line)), compiled + remote)
+        if sig in variants:
+            i = variants.index(sig)
+            variants[i] = replace(sig, modes="".join(k for k in ALL_VIEWS if k in sig.modes or k in variants[i].modes))
+        else:
+            variants.append(sig)
+    return out
+
+
+@lru_cache(maxsize=256)
+def _common_signatures(root: Path, name: str, modes: str, visible: str) -> dict[str, list[MethodSignature]]:
+    additional = extra_common_views(modes) + UNVERIFIED_COMMON_VIEWS
+    return module_signatures(_read(root / "CommonModules" / name / "Ext" / "Module.bsl"), modes, visible,
+                             additional_views=additional)
+
+
+def common_signatures(cfg: Configuration, name: str) -> dict[str, list[MethodSignature]] | None:
+    """Экспортные методы общего модуля конфигурации (имя — без учёта регистра), лениво; None — такого модуля нет."""
+    key = name.lower()
+    if key not in cfg.common:
+        return None
+    folder = cfg.common_names.get(key, name)
+    if not (cfg.path / "CommonModules" / folder / "Ext" / "Module.bsl").exists():
+        return None  # текста модуля в выгрузке нет (свой модуль каталога на 1C++) — методов не знаем
+    return _common_signatures(cfg.path, folder, *cfg.common[key])
+
+
+@lru_cache(maxsize=512)
+def _export_results(path: Path, compiled: str):
+    """Без повторного разбора для каждого вызова. Храним только результаты, без деревьев BSL."""
+    from . import bsl_parser
+    from .bsl_results import returned_types
+
+    toks, pre = tokenize(_read(path))
+    out = {}
+    for view in project_views(toks, pre, compiled) or ():
+        try:
+            items = bsl_parser.parse_projected(view.toks)
+        except bsl_parser.BslError:
+            continue
+        results = returned_types(items, ModuleKind(compiled, common=True), view.modes, None, exports=True)
+        for key, (t, active, low, high) in results.items():
+            for mode in active:
+                out[mode, key] = t, low, high
+    return out
+
+
+def common_result(cfg: Configuration, module: str, method: str, count: int, active: str) -> str | None:
+    """У клиента со своей копией приоритет местной функции, иначе возможен вызов сервера."""
+    if not active or module not in cfg.common:
+        return None
+    compiled, visible = cfg.common[module]
+    if not set(active) <= set(visible):
+        return None
+    path = cfg.path / "CommonModules" / cfg.common_names.get(module, module) / "Ext" / "Module.bsl"
+    results = _export_results(path, compiled)
+    return _result_in_views(results, method, count, "".join(k if k in compiled else "S" for k in active))
+
+
+def _result_in_views(results, method, count, active):
+    found = set()
+    for mode in active:
+        sig = results.get((mode, method))
+        if not sig or not sig[1] <= count <= sig[2]:
+            return None
+        found.add(sig[0])
+    return found.pop() if len(found) == 1 else None
+
+
+def metadata_member(cfg: Configuration, base: str, key: str, count: int | None, active: str) -> str | None:
+    """Результат обращения по известной цепочке менеджер → объект → реквизит."""
+    if base in ("Catalogs", "Documents") and count is None:
+        if key in _metadata_objects(cfg.path, base)[0]:
+            return FAMILIES[base].en.lower() + "manager." + key
+        return None
+    kind, _, name = base.partition(".")
+    folder = DERIVED_TYPES.get(kind)
+    if folder not in ("Catalogs", "Documents") or not name:
+        return None
+    stem = _metadata_objects(cfg.path, folder)[0].get(name)
+    if not stem or any(name in _metadata_objects(path, folder)[0] for path in cfg.extensions):
+        return None
+    prefix = FAMILIES[folder].en.lower()
+    if kind == prefix + "ref" and count == 0 and key in ("пустая", "isempty"):
+        return "Булево"
+    if kind == prefix + "manager" and count == 0 and key in ("пустаяссылка", "emptyref"):
+        return prefix + "ref." + name
+    if not set(active) <= set(KIND_MODES["ObjectModule"]):
+        return None
+    if kind == prefix + "manager" and count is not None:
+        create = ("создатьэлемент", "createitem") if folder == "Catalogs" else ("создатьдокумент", "createdocument")
+        if count == 0 and key in create:
+            return prefix + "object." + name
+        results = _export_results(cfg.path / folder / stem / "Ext" / "ManagerModule.bsl", KIND_MODES["ManagerModule"])
+        return _result_in_views(results, key, count, active)
+    if kind == prefix + "object" and count is None:
+        if key in ("ссылка", "ref"):
+            return prefix + "ref." + name
+        return _attribute_types(cfg.path / folder / f"{stem}.xml").get(key)
+    return None
+
+
+MANAGER_PROPERTIES = {"BusinessProcesses": frozenset({"точкимаршрута", "routepoints"}),
+                      "CalculationRegisters": frozenset({"перерасчеты", "recalculations"})}
+
+
+def _configuration_node(root: Path):
+    if not (root / "Configuration.xml").is_file():
+        raise ValueError(f"{root}: нет Configuration.xml")
+    xml = _xml_root(root / "Configuration.xml")
+    return xml.find("./{*}Configuration") if xml is not None else None
+
+
+def _is_extension(cfg) -> bool:
+    return cfg is not None and (cfg.find("./{*}Properties/{*}ObjectBelonging") is not None
+                                or cfg.find("./{*}Properties/{*}ConfigurationExtensionPurpose") is not None)
+
+
+def _validate_extensions(extensions: tuple[Path, ...]) -> None:
+    for root in extensions:
+        if not _is_extension(_configuration_node(root)):
+            raise ValueError(f"{root}: ожидалась выгрузка расширения")
+
+
+def _dump_inventory(root: Path, *, extension: bool) -> dict[str, frozenset[str]]:
+    """Сверяем по каждому виду списки конфигурации, ведомости Конфигуратора и каталога."""
+    cfg = _configuration_node(root)
+    children = cfg.find("./{*}ChildObjects") if cfg is not None else None
+    if (children is None or not cfg.get("uuid") or _is_extension(cfg) != extension
+            or not (root / "ConfigDumpInfo.xml").is_file()):
+        return {}
+    kinds = {family.en: folder for folder, family in FAMILIES.items()}
+    listed = {kind: set() for kind in kinds}
+    config_ids = []
+    try:
+        # У больших конфигураций в ведомости сотни тысяч записей, включая колонки и формы.
+        with (root / "ConfigDumpInfo.xml").open("rb") as stream:
+            stack = []
+            for event, item in ET.iterparse(stream, events=("start", "end")):
+                if event == "start":
+                    stack.append(_local(item))
+                    continue
+                if len(stack) == 3 and stack == ["ConfigDumpInfo", "ConfigVersions", "Metadata"]:
+                    kind, _, name = item.get("name", "").partition(".")
+                    if kind == "Configuration" and name and "." not in name:
+                        config_ids.append(item.get("id"))
+                    if kind in kinds and name and "." not in name:
+                        listed[kind].add(name.lower())
+                stack.pop()
+                item.clear()
+    except ET.ParseError:
+        return {}
+    if config_ids != [cfg.get("uuid")]:
+        return {}
+    result = {}
+    for kind, folder in kinds.items():
+        declared = {(node.text or "").strip().lower() for node in children if _local(node) == kind}
+        files = frozenset(p.stem.lower() for p in (root / folder).glob("*.xml"))
+        if declared == listed[kind] == files:
+            result[folder] = files
+    return result
+
+
+def _type_inventory(root: Path, extensions: tuple[Path, ...]) -> dict[str, frozenset[str]]:
+    complete = _dump_inventory(root, extension=False)
+    for path in extensions:
+        addon = _dump_inventory(path, extension=True)
+        # Отсутствие доказано только на пересечении полных видов, имена складываются.
+        complete = {folder: names | addon[folder] for folder, names in complete.items() if folder in addon}
+    return complete
+
+
+def runtime_type_index(path: str | Path, *, extensions: Iterable[str | Path] = ()) -> dict[str, frozenset[str]]:
+    """Проверенные во внешнем соединении типы из согласованных выгрузок."""
+    roots = tuple(Path(p).resolve() for p in extensions)
+    _validate_extensions(roots)
+    inventory = _type_inventory(Path(path), roots)
+    return {prefix: inventory[folder] for folder, prefixes in EXTERNAL_TYPES.items() if folder in inventory
+            for prefix in prefixes}
+
+
+def metadata_type_error(cfg: Configuration, text: str) -> str | None:
+    """Отсутствие файла в неполной выгрузке не доказывает отсутствие типа."""
+    key = text.lower()
+    error = f"Тип не определен ({text})"
+    if invalid_derived_type_name(key):
+        return error
+    kind, sep, rest = key.partition(".")
+    folder = DERIVED_TYPES.get(kind)
+    if not sep or folder is None:
+        return None
+    for root in (cfg.path, *cfg.extensions):
+        name = _metadata_objects(root, folder)[0].get(rest)
+        if name is not None:
+            if kind in ACCOUNTING_EXT_DIMENSIONS and _accounting_without_dimensions(root, name):
+                return error
+            return None
+    names = cfg.type_inventory.get(folder)
+    return error if names is not None and rest not in names else None
+
+
+_BALANCE = {"остатки", "balance"}
+_TURNOVERS = {"обороты", "turnovers"}
+_BALANCE_AND_TURNOVERS = {"остаткииобороты", "balanceandturnovers"}
+_SLICES = {"срезпоследних", "slicelast", "срезпервых", "slicefirst"}
+_ACCUMULATION = _BALANCE | _TURNOVERS | _BALANCE_AND_TURNOVERS
+
+
+@lru_cache(maxsize=32)
+def _query_index(root, family):
+    xml = _xml_root(root / "Configuration.xml")
+    if xml is None:
+        return set()
+    return {(node.text or "").strip().lower() for node in xml.findall(f"./{{*}}Configuration/{{*}}ChildObjects/{{*}}{family}")}
+
+
+@lru_cache(maxsize=4)
+def _query_common_attributes(root):
+    """Общий реквизит может быть включён для отдельных объектов или исключён из автоприменения."""
+    # Если файл не выгружен, применение общего реквизита исключить нельзя.
+    rules = {key: (True, {}) for key in _query_index(root, "CommonAttribute")}
+    for path in (root / "CommonAttributes").glob("*.xml"):
+        xml = _xml_root(path)
+        props = xml.find("./{*}CommonAttribute/{*}Properties") if xml is not None else None
+        if props is None:
+            continue
+        default = props.findtext("./{*}AutoUse", "").strip() == "Use"
+        content = {}
+        for item in props.findall("./{*}Content/{*}Item"):
+            use = item.findtext("./{*}Use", "").strip()
+            if use in ("Use", "DontUse"):
+                content[item.findtext("./{*}Metadata", "").strip().lower()] = use == "Use"
+        rules[path.stem.lower()] = default, content
+    return rules
+
+
+@lru_cache(maxsize=4)
+def _exchange_objects(root):
+    """Неполный состав плана не доказывает отсутствие таблицы изменений."""
+    plans, _ = _metadata_objects(root, "ExchangePlans")
+    if not (root / "Configuration.xml").is_file() or _query_index(root, "ExchangePlan") - plans.keys():
+        return None
+    objects = set()
+    for name in plans.values():
+        xml = _xml_root(root / "ExchangePlans" / name / "Ext" / "Content.xml")
+        if xml is None:
+            return None
+        objects.update((node.text or "").strip().lower() for node in xml.findall("./{*}Item/{*}Metadata"))
+    return objects
+
+
+def _resource_suffixes(part, register_type):
+    """В виртуальной таблице вместо самого ресурса доступны только производные поля."""
+    if part in _BALANCE:
+        return ("остаток", "balance")
+    suffixes = ("оборот", "turnover")
+    if register_type == "Balance":
+        suffixes += ("приход", "расход", "receipt", "expense")
+    if part in _BALANCE_AND_TURNOVERS:
+        suffixes += ("начальныйостаток", "конечныйостаток", "openingbalance", "closingbalance")
+    return suffixes
+
+
+@lru_cache(maxsize=2048)
+def _query_fields(root, table):
+    """False — нет в списке основной конфигурации, None — неизвестная схема или неполная выгрузка."""
+    folder = QUERY_FOLDERS.get(table[0])
+    if not folder or len(table) not in (2, 3):
+        return None
+    names, _ = _metadata_objects(root, folder)
+    name = names.get(table[1])
+    if not name:
+        listed = _query_index(root, folder[:-1])
+        return False if listed and table[1] not in listed else None
+    xml = _xml_root(root / folder / f"{name}.xml")
+    if xml is None or not len(xml):
+        return None
+    children = _child(xml[0], "ChildObjects")
+    if children is None:
+        return None
+    qualified = f"{FAMILIES[folder].en}.{name}".lower()
+    part = table[2] if len(table) == 3 else None
+    suffixes = ()
+    if part and folder == "AccumulationRegisters":
+        if part not in _ACCUMULATION:
+            return False if part in _SLICES else None
+        register_type = xml[0].findtext("./{*}Properties/{*}RegisterType", "").strip()
+        if register_type not in ("Balance", "Turnovers"):
+            return None
+        if part not in _TURNOVERS and register_type == "Turnovers":
+            return False
+        suffixes = _resource_suffixes(part, register_type)
+    elif part and folder == "InformationRegisters":
+        if part not in _SLICES:
+            return False if part in _ACCUMULATION else None
+        period = xml[0].findtext("./{*}Properties/{*}InformationRegisterPeriodicity", "").strip()
+        if not period:
+            return None
+        if period == "Nonperiodical":
+            return False
+    if part and folder in ("Catalogs", "Documents"):
+        section = next((el for el in children if _local(el) == "TabularSection"
+                        and el.findtext("./{*}Properties/{*}Name", "").strip().lower() == table[2]), None)
+        if section is None:
+            if table[2] in ("изменения", "changes"):
+                objects = _exchange_objects(root)
+                if objects is None or qualified in objects:
+                    return None
+            return False
+        children = _child(section, "ChildObjects")
+        if children is None:
+            return None
+        fields = set(QUERY_STANDARD["TabularSection"])
+    else:
+        fields = set() if suffixes else set(QUERY_STANDARD[folder])
+        fields.update(key for key, (default, content) in _query_common_attributes(root).items()
+                      if content.get(qualified, default))
+        fields.update({"представление", "presentation"})
+    dims = set()
+    balances = set()
+    for item in children:
+        key = item.findtext("./{*}Properties/{*}Name", "").strip().lower()
+        if not key:
+            continue
+        tag = _local(item)
+        if tag == "Resource" and suffixes:
+            derived = {key + suffix for suffix in suffixes}
+            fields.update(derived)
+            if part in _BALANCE:
+                balances.update(derived)
+        elif tag in ("Attribute", "Dimension", "Resource", "TabularSection"):
+            fields.add(key)
+            if tag == "Dimension":
+                dims.add(key)
+    return fields, dims, balances
+
+
+@lru_cache(maxsize=64)
+def _metadata_objects(root: Path, folder: str) -> tuple[dict[str, str], frozenset[str]]:
+    objects = {p.stem.lower(): p.stem for p in (root / folder).glob("*.xml")}
+    return objects, frozenset(objects)
+
+
+@lru_cache(maxsize=256)
+def _accounting_without_dimensions(root: Path, name: str) -> bool:
+    """В 1С тип Субконто не доступен у регистра, чей план счетов имеет нулевой максимум субконто."""
+    register = _xml_root(root / "AccountingRegisters" / f"{name}.xml")
+    if register is None:
+        return False
+    ref = register.findtext("./{*}AccountingRegister/{*}Properties/{*}ChartOfAccounts", "")
+    plans, _ = _metadata_objects(root, "ChartsOfAccounts")
+    plan = plans.get(ref.rpartition(".")[-1].lower())
+    if plan is None:
+        return False
+    chart = _xml_root(root / "ChartsOfAccounts" / f"{plan}.xml")
+    return chart is not None and chart.findtext(
+        "./{*}ChartOfAccounts/{*}Properties/{*}MaxExtDimensionCount", "").strip() == "0"
+
+
+@lru_cache(maxsize=4096)
+def _manager_members(root: Path, folder: str, name: str) -> frozenset[str]:
+    if folder == "Enums":
+        return _enum_values(root / folder / f"{name}.xml")
+    if folder in PREDEFINED_FOLDERS:
+        return _xml_names(_xml_root(root / folder / name / "Ext" / "Predefined.xml"))
+    return MANAGER_PROPERTIES.get(folder, frozenset())
+
+
+def metadata_names(cfg: Configuration, root: str, obj: str | None = None) -> frozenset[str] | None:
+    """Имена метаданных для Справочники.Имя и Справочники.Имя.Свойство: без obj — объекты коллекции root (ru или en,
+    без учёта регистра), с obj — что у его менеджера после точки (предопределённые, значения перечисления, точки
+    маршрута, перерасчёты; у остальных — ничего); None — root не коллекция метаданных или объекта нет."""
+    folder = METADATA_ROOTS.get(root.lower())
+    if folder is None:
+        return None
+    roots = (cfg.path, *cfg.extensions)
+    if obj is None:
+        return frozenset.union(*(_metadata_objects(path, folder)[1] for path in roots))
+    members = [_manager_members(path, folder, stem) for path in roots
+               if (stem := _metadata_objects(path, folder)[0].get(obj.lower())) is not None]
+    return frozenset.union(*members) if members else None
+
+
+def read_configuration(path: str | Path, *, extensions: Iterable[str | Path] = ()) -> Configuration:
+    """Индекс выгрузки. После обновления файлов вызовите read_configuration.cache_clear() и прочитайте заново."""
+    return _read_configuration(Path(path).resolve(), tuple(Path(p).resolve() for p in extensions))
+
+
+@lru_cache(maxsize=4)
+def _read_configuration(root: Path, extensions: tuple[Path, ...]) -> Configuration:
+    if not (root / "Configuration.xml").exists():
+        raise ValueError(f"{root}: нет Configuration.xml — это не выгрузка конфигурации")
+    _validate_extensions(extensions)
+    common = {}
+    common_names: dict[str, str] = {}
+    global_functions: dict[str, str] = {}
+    for xml in (root / "CommonModules").glob("*.xml"):
+        text = _read(xml)
+        flags = _common_properties(text)
+        compiled = compiled_modes(flags)
+        visible = visible_modes(flags)
+        is_global = "Global" in flags
+        common[xml.stem.lower()] = (compiled, "" if is_global else visible)
+        common_names[xml.stem.lower()] = xml.stem
+        if is_global:
+            # Вызов через ServerCall доступен по имени неглобального модуля.
+            # Глобальный экспорт доступен только в собственной копии модуля в этом виде.
+            possible = compiled + extra_common_views(compiled) + UNVERIFIED_COMMON_VIEWS
+            for name, modes in _export_methods(_read(root / "CommonModules" / xml.stem / "Ext" / "Module.bsl"),
+                                               possible).items():
+                global_functions[name] = "".join(k for k in ALL_VIEWS if k in modes or k in global_functions.get(name, ""))
+    app = set()
+    app_functions: dict[str, str] = {}
+    app_var_modes: dict[str, str] = {}
+    # Управляемое приложение выполняет экспорт и в толстом управляемом клиенте.
+    for f, modes in (("ManagedApplicationModule.bsl", "TWU"), ("OrdinaryApplicationModule.bsl", "K"),
+                     ("ExternalConnectionModule.bsl", "X")):
+        variables, methods = _export_names(_read(root / "Ext" / f), modes)
+        for name, available in variables.items():
+            app.add(name)
+            app_var_modes[name] = "".join(k for k in ALL_VIEWS if k in available or k in app_var_modes.get(name, ""))
+        for name, available in methods.items():
+            app_functions[name] = "".join(k for k in ALL_VIEWS if k in available or k in app_functions.get(name, ""))
+    return Configuration(root, common, frozenset(app), global_functions, app_functions, common_names, app_var_modes,
+                         extensions=extensions)
+
+
+def clear_configuration_cache() -> None:
+    """Сброс всех индексов, зависящих от содержимого выгрузок, включая BSL и метаданные."""
+    for cached in (_read_configuration, _common_signatures, _export_results, _metadata_objects, _extension_headers,
+                   _accounting_without_dimensions, _attribute_types, _manager_members, _query_fields, _query_index,
+                   _query_common_attributes, _exchange_objects):
+        cached.cache_clear()
+
+
+read_configuration.cache_clear = clear_configuration_cache
+read_configuration.cache_info = _read_configuration.cache_info
+read_configuration.cache_parameters = _read_configuration.cache_parameters
+
+
+_KINDS_BY_NAME = {kind.lower(): kind for kind in KIND_MODES}
+_GROUPS_BY_NAME = {g.lower(): g for g in (*METADATA_FOLDERS.values(), *SERVICE_GROUPS, "CommonForms", "CommonCommands")}
+
+
+def module_place(stem: str) -> tuple[str, Path] | None:
+    """Определяет по имени вид модуля и каталог объекта в выгрузке конфигурации."""
+    parts = stem.split(".")
+    kind = _KINDS_BY_NAME.get(parts[-1].lower())
+    if len(parts) == 1 and kind in ROOT_MODULES:
+        return kind, Path(".")
+    if len(parts) == 1:
+        return "Common", Path("CommonModules") / parts[0]
+    # У служебных каталогов восстанавливаем написание выгрузки. Имена объектов оставляем как в исходнике.
+    group = _GROUPS_BY_NAME.get(parts[0].lower(), parts[0])
+    folder = Path(group) / parts[1]
+    if len(parts) == 5 and parts[2].lower() == "forms" and parts[4].lower() == "module":
+        return "Form", folder / "Forms" / parts[3]
+    if len(parts) == 5 and parts[2].lower() == "commands" and kind == "CommandModule":
+        return kind, folder / "Commands" / parts[3]
+    if len(parts) == 3 and parts[2].lower() == "module":
+        if group == "CommonForms":
+            return "Form", folder
+        if group in SERVICE_GROUPS:
+            return "ServiceModule", folder
+    if len(parts) == 3 and kind is not None:
+        return kind, folder
+    return None
+
+
+def module_file_place(path: str | Path) -> tuple[str, Path] | None:
+    """Файл модуля выгрузки (Конфигуратор или внешняя обработка, «Выгрузить в файлы») -> (вид, каталог объекта без
+    Ext): то же, что module_place по имени модуля, но по пути файла — корень выгрузки не нужен. Каталоги — без учёта
+    регистра; None — не модуль выгрузки."""
+    p = Path(path)
+    parts = [x.lower() for x in p.parts]
+    if len(parts) >= 4 and parts[-3:] == ["ext", "form", "module.bsl"]:
+        return "Form", p.parents[2]
+    if len(parts) < 2 or parts[-2] != "ext":
+        return None
+    folder = p.parent.parent
+    if parts[-1] == "module.bsl":
+        group = folder.parent.name.lower()
+        if group == "commonmodules":
+            return "Common", folder
+        return ("ServiceModule", folder) if _GROUPS_BY_NAME.get(group) in SERVICE_GROUPS else None
+    kind = _KINDS_BY_NAME.get(p.stem.lower()) if p.suffix.lower() == ".bsl" else None
+    return (kind, folder) if kind and kind not in ("Form", "ServiceModule") else None
+
+
+def own_names(family: str) -> frozenset[str]:
+    return own_properties().get(family, frozenset())
+
+
+@lru_cache(maxsize=64)
+def family_functions(families: tuple[str, ...]) -> frozenset[str]:
+    return frozenset().union(*(platform_context().own.get(f, frozenset()) | MEASURED_OWN_FUNCTIONS.get(f, frozenset())
+                               for f in families))
+
+
+def _manager_methods_only(kind: str, folder: Path) -> bool:
+    return kind == "ManagerModule" and folder.parent.name.lower() in {"catalogs", "documents", "informationregisters"}
+
+
+def _catalog_manager(kind: str, folder: Path) -> bool:
+    return kind == "ManagerModule" and folder.parent.name.lower() == "catalogs"
+
+
+# В справке имя вида дано в единственном числе, в выгрузке — папка из FAMILIES.
+_PROPERTY_TYPES = {folder.lower(): family.en for folder, family in FAMILIES.items()}
+_PROPERTY_TYPES.update(calculationregisters="CalculationRegister", sequences="Sequence")
+
+
+def module_own(kind: str, folder: Path) -> tuple[tuple[str, ...], frozenset[str], frozenset[str]]:
+    """Собственное модуля выгрузки вида kind (каталог объекта folder) -> (семейства собственных методов справки, имена
+    без точки, обработчики платформы). Имена — реквизиты и табличные части объекта, только реквизиты формы (элементы и
+    команды — не имена модуля), предопределённые элементы и значения перечисления у менеджера, свойства из справки; у
+    набора записей реквизитов нет. Один ответ для module_context (--config) и вида модуля bslcheck по пути выгрузки
+    (dump_module_kind)."""
+    form = kind == "Form"
+    family = KIND_FAMILY.get(kind, "")
+    group = folder.parent.name.lower()
+    # Например, InformationRegisterRecordManager не является менеджером регистра.
+    type_name = _PROPERTY_TYPES.get(group)
+    if type_name and family and not form:
+        own = own_names(f"{family}:{type_name}{kind.removesuffix('Module')}")
+    else:
+        own = frozenset() if family == "O" else own_names(family)
+    families = (family,) if family else ()
+    events = module_events()
+    handlers = events.get("G" if kind in ROOT_MODULES else "C" if kind == "CommandModule" else family, frozenset())
+    if form:
+        form_xml = _xml_root(folder / "Ext" / "Form.xml")
+        attributes, main_types = _form_data(form_xml)
+        own |= attributes
+        owner = folder.parent.parent
+        catalog = group == "forms" and owner.parent.name.lower() == "catalogs"
+        # У формы списка справочника с главным реквизитом DynamicList нет методов объекта.
+        # Если тип главного реквизита неизвестен, допускаем вызовы этих методов.
+        if group != "commonforms" and not (catalog and main_types == {"dynamiclist"}):
+            families += ("O",)
+        if any("reportobject" in t for t in main_types):
+            families += ("FR",)
+            own |= own_names("FR")
+        if catalog and f"catalogobject.{owner.name.lower()}" in main_types:
+            own |= frozenset({"режимвыбора", "choicemode"})
+        handlers = _form_handlers(form_xml)
+    elif kind == "ObjectModule":
+        # Общий справочник O объединяет разные объекты. Для записи нужны подтверждённые имена.
+        own |= _object_names(folder.parent / f"{folder.name}.xml")
+    elif kind == "ManagerModule":
+        own |= _xml_names(_xml_root(folder / "Ext" / "Predefined.xml"))
+        if group == "enums":  # значения перечисления — свойства его менеджера: Добавить(АктВыполненныхРабот)
+            own |= _enum_values(folder.parent / f"{folder.name}.xml")
+    elif kind == "ServiceModule":
+        # операции веб-сервиса, методы HTTP-сервиса — их вызывает платформа со своими параметрами; у WebSocket-клиента
+        # — события его модуля
+        handlers = _xml_names(_xml_root(folder.parent / f"{folder.name}.xml"), ("Handler", "ProcedureName"))
+        if group == "websocketclients":
+            handlers |= events.get("WS", frozenset())
+    return families, own, handlers
+
+
+def dump_module_kind(path: str | Path | None) -> ModuleKind:
+    """Контекст bslcheck по пути файла в выгрузке — из того же описателя, что module_context: виды — KIND_MODES (общий
+    модуль — по флагам его XML, compiled_modes), директивы делят клиент и сервер в форме и команде (метод без директивы
+    — сервер, тело — во всех видах модуля), собственные методы и имена — module_own."""
+    place = module_file_place(path) if path is not None else None
+    if place is None:
+        return UNKNOWN
+    kind, folder = place
+    if kind == "Common":
+        text = _read(folder.parent / f"{folder.name}.xml")
+        if not text:
+            return UNKNOWN
+        modes = compiled_modes(common_flags(text))
+        return ModuleKind.for_module(modes, kind, (), frozenset(), split=False)
+    families, own, _ = module_own(kind, folder)
+    return ModuleKind.for_module(KIND_MODES[kind], kind, families, own, split=kind in DIRECTED_KINDS,
+                                 manager_methods_only=_manager_methods_only(kind, folder),
+                                 catalog_manager=_catalog_manager(kind, folder), object_properties_known=kind in KIND_FAMILY)
+
+
+@cache
+def context_kind(name: str) -> ModuleKind:
+    """Контекст bslcheck по --context без выгрузки (context.CONTEXT_OPTIONS): у формы и объекта — и собственные имена
+    их семейств справки, как у модуля выгрузки (dump_module_kind; реквизитов из XML без выгрузки нет). Иначе
+    B018 считал бы свойство формы (Заголовок) локальной переменной."""
+    base = CONTEXT_OPTIONS[name]
+    return replace(base, attrs=frozenset().union(*(own_names(f) for f in base.own)))
+
+
+@cache
+def standalone_context(name: str) -> ModuleContext:
+    """Явный --context без --config. Ограничиваем виды, сохраняя открытый набор имён конфигурации."""
+    kind = context_kind(name)
+    modes = CONTEXT_MODES[name]
+    return ModuleContext(modes, names=dict.fromkeys(modes, kind.attrs), form=kind.directives,
+                         own_vars=kind.attrs, own_families=kind.own, config_names=kind.attrs,
+                         shared_names={}, complete=False)
+
+
+@dataclass(frozen=True)
+class _BaseMethod:
+    is_func: bool
+    by_value: tuple[bool, ...]
+    body: tuple[str, ...] | None
+
+
+@lru_cache(maxsize=64)
+def _extension_headers(path: Path, modes: str, kind: str) -> dict:
+    """Сигнатуры базового модуля, включая закрытые методы. Неизвестную проекцию пропускаем."""
+    from . import bsl_parser
+
+    if not path.is_file():
+        return {}
+    text = normalize_newlines(_read(path))
+    lines = text.split("\n")
+    toks, pre = tokenize(text)
+    result = {}
+    for view in project_views(toks, pre, modes) or ():
+        try:
+            items = bsl_parser.parse_projected(view.toks)
+        except bsl_parser.BslError:
+            continue
+        for mode in view.modes:
+            result[mode] = {}
+        for m in items:
+            if not isinstance(m, bsl_parser.MethodDecl):
+                continue
+            side = compile_side(m.directives)
+            # 1С исключает обе граничные строки целиком, даже когда на них есть операторы.
+            body = None
+            if m.header_end < m.end:
+                body = tuple(s.strip() for s in lines[m.header_end:m.end - 1] if s.strip())
+            base = _BaseMethod(m.is_func, tuple(p.by_val for p in m.params), body)
+            for mode in method_views(side, view.modes, kind in DIRECTED_KINDS, command=kind == "CommandModule"):
+                result[mode][m.name.lower()] = base
+    return result
+
+
+def bsl_module_context(cfg: Configuration, path: Path) -> ModuleContext | None:
+    """Сопоставить BSL расширения с основной выгрузкой по структуре каталогов или плоскому имени."""
+    place = module_file_place(path)
+    stem = path.stem
+    if place:
+        kind, folder = place
+        if kind == "Common":
+            stem = folder.name
+        elif kind not in ROOT_MODULES:
+            count = 4 if folder.parent.name.lower() in ("forms", "commands") else 2
+            stem = ".".join((*folder.parts[-count:], path.stem))
+    mapped = module_place(stem)
+    if mapped and mapped[0] != "Common" and not (cfg.path / mapped[1]).exists():
+        # Расширение может добавлять собственные объекты и формы.
+        return None
+    return module_context(cfg, stem)
+
+
+def module_context(cfg: Configuration, stem: str, modes: str | None = None, form: bool = False,
+                   obj: bool = False) -> ModuleContext:
+    """Модуль конфигурации по имени файла: виды, в которых 1С его компилирует, и имена в каждом. Модуля в выгрузке
+    нет (новый) — виды modes (onecpp check --context) или все пять; form — новый модуль формы (вызывающий решает, как
+    без выгрузки: --context form или директивы текста): имена и методы формы — из справки, своих реквизитов нет, а
+    директивы делят клиент и сервер; obj — новый модуль объекта (--context object): имена и методы объекта из справки
+    (Ссылка, Записать()), как без выгрузки; иначе свои имена — никакие, и директивы клиент и сервер не делят. Модулю из
+    выгрузки вид — по выгрузке, form и obj не меняют его. ValueError — такого общего модуля, объекта или формы в
+    выгрузке нет, а имя на модуль выгрузки похоже."""
+    functions = cfg.functions_by_mode()
+    place = module_place(stem)
+    own: frozenset[str] = frozenset()
+    own_functions: frozenset[str] = frozenset()
+    families: tuple[str, ...] = ()
+    handlers: frozenset[str] = frozenset()
+    catalog_manager = manager_methods_only = False
+    attributes = {}
+    assumed = frozenset()
+    title = stem
+    if place is None or place[0] == "Common" and stem.lower() not in cfg.common:
+        kind_modes = modes or (KIND_MODES["Form"] if form else ALL_MODES)
+        directed = form
+        kind = ""
+        family = "F" if form else "O" if obj else ""
+        if family:
+            own = own_names(family)
+            families = (family,)
+            own_functions = family_functions(families)
+    elif place[0] == "Common":
+        kind_modes = cfg.common[stem.lower()][0]
+        form = False
+        directed = False
+        kind = "Common"
+        title = f"общий модуль {stem}"
+    else:
+        kind, rel = place
+        folder = cfg.path / rel
+        if not folder.exists():
+            raise ValueError(f"{stem}: в выгрузке {cfg.path} нет {rel.as_posix()}")
+        kind_modes = KIND_MODES[kind]
+        form = kind == "Form"
+        directed = kind in DIRECTED_KINDS
+        if kind == "ObjectModule" and not cfg.extensions:
+            attributes = _attribute_types(folder.with_suffix(".xml"))
+        families, own, handlers = module_own(kind, folder)
+        if families and families[0] in ("O", "M", "R", "V") and not (
+                kind == "ObjectModule" and folder.parent.name.lower() in ("catalogs", "documents")):
+            assumed = own_names(families[0])
+        own_functions = family_functions(families)
+        manager_methods_only = _manager_methods_only(kind, folder)
+        catalog_manager = _catalog_manager(kind, folder)
+        title = f"{kind} {rel.as_posix()}"
+    # Предполагаемые свойства допускаем при чтении, но не запрещаем из-за них Перем.
+    base = cfg.names_by_mode(common=kind == "Common")
+    names = {k: base[k] | own | assumed for k in kind_modes}
+    app_modes = {n: available for n in cfg.app_vars
+                 if (available := "".join(k for k in kind_modes if k in cfg.app_var_modes.get(n, ALL_MODES)))}
+    extension_headers = None
+    if place and kind:
+        file = {"Common": "Module", "Form": "Form/Module", "ServiceModule": "Module"}.get(kind, kind)
+        rel = Path("CommonModules") / cfg.common_names.get(stem.lower(), stem) if kind == "Common" else place[1]
+        base_file = cfg.path / rel / "Ext" / (file + ".bsl")
+        extension_headers = partial(_extension_headers, base_file, kind_modes, kind)
+    callable_names = {k: functions[k] | own_functions for k in kind_modes}
+    config_names = (frozenset(n for n, (_, visible) in cfg.common.items() if visible)
+                    | frozenset(n for n in cfg.app_vars if cfg.app_var_modes.get(n, ALL_MODES))
+                    | frozenset(n for n, visible in cfg.global_functions.items() if visible)
+                    | frozenset(n for n, visible in cfg.app_functions.items() if visible) | own | own_functions)
+    return ModuleContext(kind_modes, names, form, title, callable_names, base, functions, config_names, directed, kind,
+                         own, frozenset(app_modes), handlers, app_var_modes=app_modes,
+                         script_variant=cfg.script_variant,
+                         query_fields=partial(_query_fields, cfg.path),
+                         server_calls=cfg.server_calls,
+                         attribute_types=attributes, metadata_member=partial(metadata_member, cfg),
+                         common_result=partial(common_result, cfg),
+                         common_methods=partial(common_signatures, cfg),
+                         manager_methods_only=manager_methods_only,
+                         catalog_manager=catalog_manager, own_families=families, object_properties_known=kind in KIND_FAMILY,
+                         metadata=partial(metadata_names, cfg), type_error=partial(metadata_type_error, cfg),
+                         extension_headers=extension_headers)

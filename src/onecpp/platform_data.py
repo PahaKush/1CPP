@@ -1,0 +1,475 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Данные платформы 1С 8.3.27 — нижний слой, общий для компилятора, анализатора, bslcheck и разбора выгрузки."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+
+from . import runtime as rt
+from .signatures import CALLBACK_RUNNERS, DATA, MANY_ARGS
+from .signatures import platform_signature as platform_signature
+from .signatures import platform_signatures as platform_signatures
+
+QUERY_EXECUTE_METHODS = frozenset({
+    "выполнить", "execute", "выполнитьпакет", "executebatch",
+    "выполнитьпакетспромежуточнымиданными", "executebatchwithintermediatedata",
+})
+
+# Аннотации расширений, распознаваемые при проверке модулей в 8.3.27.
+BEFORE_AFTER_ANNOTATIONS = frozenset({"перед", "после", "before", "after"})
+EDIT_ANNOTATIONS = frozenset({"изменениеиконтроль", "changeandvalidate"})
+EXTENSION_ANNOTATIONS = BEFORE_AFTER_ANNOTATIONS | EDIT_ANNOTATIONS | {"вместо", "around"}
+
+
+# ---------- таблицы API платформы (data/*.txt) ----------
+
+
+@dataclass(frozen=True)
+class TypeMembers:
+    """Методы и свойства одного типа из data/bsl_members.txt."""
+    name: str
+    aliases: frozenset
+    methods: dict  # ru/en, нижний регистр -> (Имя, наименьшее, наибольшее, функция ли)
+    properties: dict  # ru/en, нижний регистр -> Имя
+    dynamic_properties: bool = False  # Ключи структуры задаёт программа.
+
+
+@dataclass(frozen=True)
+class Context:
+    """Global context of the platform, from data/bsl_context.txt."""
+    methods: dict      # имя (ru/en, нижний регистр) -> (Имя, контексты)
+    values: dict       # свойства и системные перечисления -> (Имя, вид, контексты)
+    types: dict        # типы с конструктором -> (Имя, контексты)
+    own: dict          # семейство F/O/M/R/V -> имена методов, которые модуль вызывает без точки
+    method_names: tuple  # для подсказки при опечатке
+    type_names: tuple
+
+
+CALLBACK_TYPES = frozenset({"описаниеоповещения", "callbackdescription", "notifydescription"})
+
+# В модуле менеджера справочника 1С принимает 0–2 аргумента, у глобальной функции обязательны два.
+CATALOG_MANAGER_SIGNATURES = dict.fromkeys(("получитьданныевыбора", "getchoicedata"),
+                                          ("ПолучитьДанныеВыбора", 0, 2, True))
+
+
+ABSENT_METHODS = frozenset({"поддерживаетсяотображениекарты", "текущийсеанстестируется",
+                            "удалитьнедопустимыесимволыxml"})
+# ChoiceMode существует как свойство формы, но общий модуль отклоняет оба имени перечисления.
+ABSENT_VALUES = frozenset({"способвыбора", "choicemode"})
+WEB_UNAVAILABLE_MEASURED = frozenset({
+    "имякомпьютера", "computername", "получитьимявременногофайла", "gettempfilename",
+    "объединитьфайлы", "mergefiles", "найтинедопустимыесимволыxml", "finddisallowedxmlcharacters",
+    "методсжатияzip", "zipcompressionmethod",
+})
+MEASURED_METHOD_CONTEXT = {"получитьобщуюформу": "SKX"}
+
+
+@lru_cache(maxsize=1)
+def platform_members() -> dict[str, TypeMembers]:
+    """Типы, у которых известные переменные проверяются после точки (W201/W202 и B018), и их имена ru/en."""
+    out: dict[str, TypeMembers] = {}
+    for line in (DATA / "bsl_members.txt").read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        kind, type_ru, type_en, name_ru, name_en = fields[:5]
+        if type_ru not in out:
+            out[type_ru] = TypeMembers(type_ru, frozenset({type_ru.lower(), type_en.lower()}), {}, {},
+                                       type_en in ("Structure", "FixedStructure"))
+        info = out[type_ru]
+        if kind == "m":
+            lo, hi, func = int(fields[5]), MANY_ARGS if fields[6] == "*" else int(fields[6]), fields[7] == "f"
+            for name in (name_ru.lower(), name_en.lower()):
+                info.methods[name] = (name_ru, lo, hi, func)
+        else:
+            for name in (name_ru.lower(), name_en.lower()):
+                info.properties[name] = name_ru
+    return out
+
+
+@lru_cache(maxsize=1)
+def platform_type_names() -> dict[str, str]:
+    """Имя типа ru/en в любом регистре -> русское имя, ключ platform_members."""
+    return {alias: name for name, info in platform_members().items() for alias in info.aliases}
+
+
+@lru_cache(maxsize=1)
+def platform_context() -> Context:
+    methods, values, types, own, extra = {}, {}, {}, {}, {}
+    for line in (DATA / "bsl_context.txt").read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        kind, ru, en, ctx = line.split("\t")
+        if kind == "o":
+            own.setdefault(ctx, set()).update((ru.lower(), en.lower()))
+            continue
+        if kind == "a":  # поправка по коду, который компилируется: «a, Имя, вид, где ещё доступно»
+            extra.setdefault((en, ru.lower()), set()).update(ctx)
+            continue
+        for name in (ru.lower(), en.lower()):
+            if kind == "m":
+                methods[name] = (ru, ctx)
+            elif kind in "pe":
+                values[name] = (ru, kind, ctx)
+            elif kind == "t":
+                types[name] = (ru, ctx)
+    for (kind, low), ctx in extra.items():
+        table = methods if kind == "m" else types if kind == "t" else values
+        for name, info in list(table.items()):
+            if info[0].lower() == low and (kind not in "pe" or info[1] == kind):
+                table[name] = info[:-1] + (widen_context(info[-1], ctx),)
+    methods = {name: (ru, MEASURED_METHOD_CONTEXT.get(ru.lower(), ctx)) for name, (ru, ctx) in methods.items()
+               if ru.lower() not in ABSENT_METHODS}
+    methods.update(dict.fromkeys(CALLBACK_RUNNERS, methods["выполнитьобработкуоповещения"]))
+    types.update(dict.fromkeys(CALLBACK_TYPES, types["описаниеоповещения"]))
+    return Context(methods, values, types, {k: frozenset(v) for k, v in own.items()},
+                   tuple(sorted(methods)), tuple(sorted(types)))
+
+
+def widen_context(available: str, extra) -> str:
+    """Расширяет доступность TWSKX по строкам «a». Пустое поле и «*» уже разрешают все режимы."""
+    if not available or "*" in available:
+        return available
+    return "".join(c for c in "TWSKX" if c in available or c in extra)
+
+
+@lru_cache(maxsize=1)
+def platform_values() -> frozenset[str]:
+    """Имена свойств глобального контекста и системных перечислений из data/bsl_context.txt.
+    Для W100 учитываются русские и английские имена, включая ОбходРезультатаЗапроса.
+    В неизвестном контексте запрет объявления Перем, W201 и операция LdGlb эмулятора
+    опираются на проверенный в 1С набор GLOBAL_CONTEXT_1C."""
+    return frozenset(platform_context().values)
+
+
+@lru_cache(maxsize=1)
+def common_value_modes() -> dict[str, str]:
+    """Статическое чтение в общем модуле. Пустая строка означает запрет во всех пяти проверенных видах."""
+    out = {}
+    for line in (DATA / "common_values.txt").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            modes, names = line.split("\t")
+            out.update(dict.fromkeys(names.split(), "" if modes == "-" else modes))
+    return out
+
+
+@lru_cache(maxsize=1)
+def dynamic_absent_values() -> frozenset[str]:
+    """Недоступные во внешнем соединении имена. RU и EN измерены отдельно."""
+    lines = (DATA / "dynamic_absent.txt").read_text(encoding="utf-8").splitlines()
+    return frozenset(line for line in lines if line and not line.startswith("#"))
+
+
+def available_in(available: str, mode: str) -> bool:
+    """Проверяет режим компиляции по bsl_context.txt. «*» и пустое поле разрешают все режимы.
+    Во внешнем соединении (X) достаточно серверной доступности. В обычном толстом клиенте (K)
+    ограничение не применяем. Для веб-клиента (W) учитываем и тонкий клиент (T), например для Вопрос."""
+    if available in ("*", "") or mode == "K":
+        return True
+    if mode == "W":
+        return "T" in available or "W" in available
+    return mode in available or mode == "X" and "S" in available
+
+
+@lru_cache(maxsize=1)
+def own_properties() -> dict[str, frozenset[str]]:
+    out: dict[str, set[str]] = {}
+    for line in (DATA / "own_properties.txt").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            fam, ru, en = line.split("\t")
+            names = (ru.lower(), en.lower())
+            out.setdefault(fam, set()).update(names)
+            if ":" in fam:
+                out.setdefault(fam.partition(":")[0], set()).update(names)
+    out.setdefault("F", set()).update(("этаформа", "thisform", "режимоткрытияокна", "windowopeningmode"))
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+def platform_value_available(key: str, available: str, mode: str) -> bool:
+    return (key not in ABSENT_VALUES and not (mode == "W" and key in WEB_UNAVAILABLE_MEASURED)
+            and available_in(available, mode))
+
+
+def module_var_conflict(name: str, modes: str | None, attrs: frozenset[str], form: bool,
+                        object_properties_known: bool = False) -> str | None:
+    """Запрет Перем модуля в активной проекции. Локальные имена могут перекрывать свойства."""
+    key = name.lower()
+    if modes is None:
+        return "свойство глобального контекста 1С" if key in GLOBAL_CONTEXT_1C else None
+    if not modes:
+        return None
+    info = platform_context().values.get(key)
+    if (info and any(platform_value_available(key, info[-1], mode) for mode in modes)
+            or not info and key in GLOBAL_CONTEXT_1C):
+        return "свойство глобального контекста 1С"
+    # O объединяет разные виды объектов. Например, у внешней обработки нет Ссылка.
+    own = own_properties()
+    if (form and (key in attrs or key in own["F"])
+            or key in attrs and (object_properties_known or key not in own["O"])):
+        return "собственное имя модуля"
+    return None
+
+
+@lru_cache(maxsize=1)
+def module_events() -> dict[str, frozenset[str]]:
+    out: dict[str, set[str]] = {}
+    for line in (DATA / "bsl_events.txt").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            owner, ru, en = line.split("\t")
+            out.setdefault(owner, set()).update((ru.lower(), en.lower()))
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+GLOBAL_FUNCTION_NAMES_1C = frozenset(
+    """
+    acos addmonth asin atan base64string base64value base64значение base64строка begintransaction begofday begofhour
+    begofminute begofmonth begofquarter begofweek begofyear brieferrordescription committransaction computername cos
+    createdirectory currentdate currentuniversaldate date day dayofyear deletefiles detailerrordescription endofday
+    endofhour endofminute endofmonth endofquarter endofweek endofyear eval exp filecopy fillpropertyvalues find
+    findfiles format getcomobject getform getfromtempstorage gettempfilename hour isblankstring istempstorageurl log
+    log10 minute month nstr numberinwords pow predefinedvalue puttotempstorage readjson rollbacktransaction second
+    sin sqrt strcompare strconcat strendswith strgetline strlinecount stroccurrencecount strsplit strstartswith tan
+    tempfilesdir title transactionactive triml trimr type userfullname username valuefromstringinternal
+    valuetostringinternal weekday weekofyear writejson writelogevent xmlstring xmltype xmltypeof xmlvalue
+    xmlзначение xmlстрока xmlтип xmlтипзнч year вычислить год дата день деньгода деньнедели добавитьмесяц
+    записатьjson записьжурналарегистрации заполнитьзначениясвойств зафиксироватьтранзакцию значениевстрокувнутр
+    значениеизстрокивнутр имякомпьютера имяпользователя каталогвременныхфайлов конецгода конецдня конецквартала
+    конецмесяца конецминуты конецнедели конецчаса копироватьфайл краткоепредставлениеошибки месяц минута найти
+    найтифайлы началогода началодня началоквартала началомесяца началоминуты началонедели началочаса
+    начатьтранзакцию неделягода нстр отменитьтранзакцию подробноепредставлениеошибки полноеимяпользователя
+    получитьcomобъект получитьизвременногохранилища получитьимявременногофайла получитьформу
+    поместитьвовременноехранилище предопределенноезначение прочитатьjson пустаястрока секунда создатькаталог сокрл
+    сокрп стрзаканчиваетсяна стрначинаетсяс стрполучитьстроку стрразделить стрсоединить стрсравнить
+    стрчисловхождений стрчислострок текущаядата текущаяуниверсальнаядата тип транзакцияактивна трег удалитьфайлы
+    формат час числопрописью этоадресвременногохранилища
+    побитовоеи побитовоеили побитовоеине побитовоеисключительноеили побитовоене побитовыйсдвигвлево
+    побитовыйсдвигвправо проверитьбит установитьбит проверитьпобитовоймаске bitwiseand bitwiseor bitwiseandnot
+    bitwisexor bitwisenot bitwiseshiftleft bitwiseshiftright checkbit setbit checkbybitmask
+    продолжитьвызов proceedwithcall
+    """.split()
+)
+
+_GLOBAL_CONTEXT_NAMES = (
+        "Символы Метаданные Справочники Документы Перечисления РегистрыСведений РегистрыНакопления "
+        "РегистрыБухгалтерии РегистрыРасчета ПланыВидовХарактеристик ПланыСчетов ПланыВидовРасчета ПланыОбмена "
+        "БизнесПроцессы Задачи Константы ПараметрыСеанса ЖурналыДокументов Отчеты Обработки ВнешниеОбработки "
+        "ВнешниеОтчеты КритерииОтбора ХранилищаНастроек ХранилищеОбщихНастроек ХранилищеСистемныхНастроек "
+        "ХранилищеВариантовОтчетов ХранилищеНастроекДанныхФорм ПользователиИнформационнойБазы ФоновыеЗадания "
+        "РегламентныеЗадания БиблиотекаКартинок БиблиотекаСтилей ЦветаСтиля ШрифтыСтиля РамкиСтиля ГлавныйСтиль "
+        "ВнешниеИсточникиДанных WSСсылки ПолнотекстовыйПоиск ИсторияРаботыПользователя СредстваКриптографии "
+        "РасширенияКонфигурации ФабрикаXDTO СериализаторXDTO НаправлениеПоиска СтатусСообщения РежимОкругления "
+        "ВидСравнения ТипЗначенияJSON КодировкаТекста ВидДвиженияНакопления ВидДвиженияБухгалтерии ДопустимыйЗнак "
+        "ДопустимаяДлина ЧастиДаты РежимЗаписиДокумента РежимПроведенияДокумента Chars Metadata Catalogs "
+        "Documents Enums InformationRegisters Constants SessionParameters SearchDirection MessageStatus "
+        "ЭтотОбъект ThisObject "
+        "ВидЧисловогоЗначения НаправлениеСортировки ВидГраницы РежимБлокировкиДанных ГоризонтальноеПоложение "
+        "ВертикальноеПоложение ФорматДатыJSON ВариантЗаписиДатыJSON ТипУзлаXML КодировкаИменФайловВZipФайле "
+        "МетодСжатияZIP УровеньСжатияZIP РежимОбработкиПодкаталоговZIP РежимВосстановленияПутейФайловZIP "
+        "РежимУправленияБлокировкойДанных УровеньЖурналаРегистрации ВидСчета ВидСравненияКомпоновкиДанных "
+        "ТипПроверкиXML РежимИзмененияРазмера ТипРазмещенияТекстаТабличногоДокумента "
+        "КлиентскоеПриложение ОбработкаОшибок КатегорияОшибки РежимОтправкиИнформацииОбОшибке "
+        "СтатусОповещенияПользователя ТипПлатформы ОтображениеТаблицы"
+).split()
+_GLOBAL_CONTEXT_EN = {
+    "Chars": "Символы", "Metadata": "Метаданные", "Catalogs": "Справочники", "Documents": "Документы",
+    "Enums": "Перечисления", "InformationRegisters": "РегистрыСведений", "Constants": "Константы",
+    "SessionParameters": "ПараметрыСеанса", "SearchDirection": "НаправлениеПоиска", "MessageStatus": "СтатусСообщения",
+    "ThisObject": "ЭтотОбъект",
+    "AccountType": "ВидСчета", "AccountingRecordType": "ВидДвиженияБухгалтерии",
+    "AccountingRegisters": "РегистрыБухгалтерии", "AccumulationRecordType": "ВидДвиженияНакопления",
+    "AccumulationRegisters": "РегистрыНакопления", "AllowedLength": "ДопустимаяДлина", "AllowedSign": "ДопустимыйЗнак",
+    "BackgroundJobs": "ФоновыеЗадания", "BoundaryType": "ВидГраницы", "BusinessProcesses": "БизнесПроцессы",
+    "CalculationRegisters": "РегистрыРасчета", "ChartsOfAccounts": "ПланыСчетов",
+    "ChartsOfCalculationTypes": "ПланыВидовРасчета", "ChartsOfCharacteristicTypes": "ПланыВидовХарактеристик",
+    "ClientApplication": "КлиентскоеПриложение", "CommonSettingsStorage": "ХранилищеОбщихНастроек",
+    "ComparisonType": "ВидСравнения", "ConfigurationExtensions": "РасширенияКонфигурации",
+    "CryptoTools": "СредстваКриптографии", "DataCompositionComparisonType": "ВидСравненияКомпоновкиДанных",
+    "DataLockControlMode": "РежимУправленияБлокировкойДанных", "DataLockMode": "РежимБлокировкиДанных",
+    "DataProcessors": "Обработки", "DateFractions": "ЧастиДаты", "DocumentJournals": "ЖурналыДокументов",
+    "DocumentPostingMode": "РежимПроведенияДокумента", "DocumentWriteMode": "РежимЗаписиДокумента",
+    "ErrorCategory": "КатегорияОшибки", "ErrorProcessing": "ОбработкаОшибок",
+    "ErrorReportingMode": "РежимОтправкиИнформацииОбОшибке", "EventLogLevel": "УровеньЖурналаРегистрации",
+    "ExchangePlans": "ПланыОбмена", "ExternalDataProcessors": "ВнешниеОбработки",
+    "ExternalDataSources": "ВнешниеИсточникиДанных", "ExternalReports": "ВнешниеОтчеты",
+    "FileNamesEncodingInZipFile": "КодировкаИменФайловВZipФайле", "FilterCriteria": "КритерииОтбора",
+    "FormDataSettingsStorage": "ХранилищеНастроекДанныхФорм", "FullTextSearch": "ПолнотекстовыйПоиск",
+    "HorizontalAlign": "ГоризонтальноеПоложение", "InfoBaseUsers": "ПользователиИнформационнойБазы",
+    "JSONDateFormat": "ФорматДатыJSON", "JSONDateWritingVariant": "ВариантЗаписиДатыJSON",
+    "JSONValueType": "ТипЗначенияJSON", "MainStyle": "ГлавныйСтиль", "NumericValueType": "ВидЧисловогоЗначения",
+    "PictureLib": "БиблиотекаКартинок", "PlatformType": "ТипПлатформы", "Reports": "Отчеты",
+    "ReportsVariantsStorage": "ХранилищеВариантовОтчетов", "RoundMode": "РежимОкругления",
+    "ScheduledJobs": "РегламентныеЗадания", "SettingsStorages": "ХранилищаНастроек",
+    "SizeChangeMode": "РежимИзмененияРазмера", "SortDirection": "НаправлениеСортировки",
+    "SpreadsheetDocumentTextPlacementType": "ТипРазмещенияТекстаТабличногоДокумента", "StyleBorders": "РамкиСтиля",
+    "StyleColors": "ЦветаСтиля", "StyleFonts": "ШрифтыСтиля", "StyleLib": "БиблиотекаСтилей",
+    "SystemSettingsStorage": "ХранилищеСистемныхНастроек", "TableRepresentation": "ОтображениеТаблицы",
+    "Tasks": "Задачи", "TextEncoding": "КодировкаТекста", "UserNotificationStatus": "СтатусОповещенияПользователя",
+    "UserWorkHistory": "ИсторияРаботыПользователя", "VerticalAlign": "ВертикальноеПоложение",
+    "WSReferences": "WSСсылки", "XDTOFactory": "ФабрикаXDTO", "XDTOSerializer": "СериализаторXDTO",
+    "XMLNodeType": "ТипУзлаXML", "XMLValidationType": "ТипПроверкиXML", "ZIPCompressionLevel": "УровеньСжатияZIP",
+    "ZIPCompressionMethod": "МетодСжатияZIP", "ZIPRestoreFilePathsMode": "РежимВосстановленияПутейФайловZIP",
+    "ZIPSubDirProcessingMode": "РежимОбработкиПодкаталоговZIP",
+}
+GLOBAL_CONTEXT_SPELLING = {n.lower(): _GLOBAL_CONTEXT_EN.get(n, n) for n in _GLOBAL_CONTEXT_NAMES} | {
+    en.lower(): ru for en, ru in _GLOBAL_CONTEXT_EN.items()}
+GLOBAL_CONTEXT_1C = frozenset(GLOBAL_CONTEXT_SPELLING)
+
+
+def global_write_error(name: str) -> str:
+    spelled = GLOBAL_CONTEXT_SPELLING.get(name.lower(), name)
+    if spelled == "ГлавныйСтиль":
+        return f"Ошибка при установке значения атрибута контекста ({spelled})"
+    return f"Поле объекта недоступно для записи ({spelled})"
+
+
+CLIENT_CONTEXT_1C = frozenset({"кодвозвратадиалога", "режимдиалогавопрос", "параметрзапуска"})
+
+UNUSED_RESULT_FUNCTIONS = frozenset("""
+стрнайти стрразделить стрсоединить стрначинаетсяс стрзаканчиваетсяна стршаблон стрсравнить нстр значениезаполнено
+числопрописью текущаяуниверсальнаядата имяпользователя полноеимяпользователя имякомпьютера каталогвременныхфайлов
+транзакцияактивна краткоепредставлениеошибки подробноепредставлениеошибки этоадресвременногохранилища xmlстрока xmlтип
+xmlтипзнч base64строка значениевстрокувнутр получитьизвременногохранилища получитьимявременногофайла
+strfind strsplit strconcat strstartswith strendswith strtemplate valueisfilled
+base64string brieferrordescription computername currentuniversaldate detailerrordescription getfromtempstorage
+gettempfilename istempstorageurl nstr numberinwords strcompare tempfilesdir transactionactive userfullname username
+valuetostringinternal xmlstring xmltype xmltypeof
+""".split())
+PURE_DATE_FUNCTIONS = frozenset("""
+год месяц день час минута секунда деньгода деньнедели неделягода началогода началоквартала началомесяца началонедели
+началодня началочаса началоминуты конецгода конецквартала конецмесяца конецнедели конецдня конецчаса конецминуты
+добавитьмесяц дата
+""".split())
+PURE_GLOBAL_FUNCTIONS = UNUSED_RESULT_FUNCTIONS | PURE_DATE_FUNCTIONS | frozenset({
+    "формат", "пустаястрока", "найти", "стрполучитьстроку", "xmlзначение",
+})
+
+
+# Тип результата функции платформы, когда он один при любых аргументах (ошибка выполнения — не результат): вывод типа
+# переменной анализатором (lint.types.infer_types). Макс, Мин, Вычислить, ?(…) — тип зависит от значений: их нет.
+_RESULT_TYPES = {
+    "Строка": """стрзаменить лев прав сред сокрлп сокрл сокрп врег нрег трег символ строка стршаблон стрсоединить формат
+                 нстр xmlстрока стрполучитьстроку описаниеошибки краткоепредставлениеошибки подробноепредставлениеошибки
+                 значениевстрокувнутр""",
+    "Число": """стрдлина стрнайти найти стрчислострок стрчисловхождений кодсимвола цел окр число pow sqrt log log10 exp sin
+                cos tan asin acos atan стрсравнить год месяц день час минута секунда деньгода деньнедели неделягода""",
+    "Дата": """текущаядата currentdate текущаяуниверсальнаядата currentuniversaldate
+               началогода началоквартала началомесяца началонедели началодня началочаса началоминуты
+               конецгода конецквартала конецмесяца конецнедели конецдня конецчаса конецминуты добавитьмесяц дата""",
+    "Булево": "стрначинаетсяс стрзаканчиваетсяна значениезаполнено булево пустаястрока",
+    "Массив": "стрразделить",
+}
+FUNCTION_RESULT_TYPES = {name: t for t, names in _RESULT_TYPES.items() for name in names.split()}
+FUNCTION_RESULT_TYPES.update({name: "Булево" if name in {"проверитьбит", "проверитьпобитовоймаске"} else "Число"
+                              for name in rt.BITWISE_FUNCTIONS})
+FUNCTION_RESULT_TYPES.update({en: FUNCTION_RESULT_TYPES[ru] for en, ru in rt.BUILTIN_ALIASES.items()
+                              if ru in FUNCTION_RESULT_TYPES})
+# Метод значения известного типа -> тип результата (у РезультатЗапроса.Выгрузить() — только без аргумента: с обходом по
+# группировкам это дерево значений, lint.types)
+METHOD_RESULT_TYPES = {
+    ("Запрос", "выполнить"): "РезультатЗапроса", ("РезультатЗапроса", "пустой"): "Булево",
+    ("Массив", "количество"): "Число", ("Массив", "вграница"): "Число", ("Структура", "количество"): "Число",
+    ("Соответствие", "количество"): "Число", ("ФиксированныйМассив", "количество"): "Число",
+    ("ФиксированныйМассив", "вграница"): "Число", ("ФиксированнаяСтруктура", "количество"): "Число",
+    ("ФиксированноеСоответствие", "количество"): "Число", ("ДвоичныеДанные", "размер"): "Число",
+    ("ТаблицаЗначений", "количество"): "Число", ("ТаблицаЗначений", "скопировать"): "ТаблицаЗначений",
+    ("ТаблицаЗначений", "скопироватьколонки"): "ТаблицаЗначений", ("ТаблицаЗначений", "выгрузитьколонку"): "Массив",
+    ("СписокЗначений", "количество"): "Число", ("СписокЗначений", "выгрузитьзначения"): "Массив",
+    ("СписокЗначений", "скопировать"): "СписокЗначений",
+    ("ЭлементСпискаЗначений", "получитьидентификатор"): "Число",
+    ("КоллекцияКолонокТаблицыЗначений", "индекс"): "Число", ("КоллекцияКолонокДереваЗначений", "индекс"): "Число",
+    ("ИндексыКоллекции", "количество"): "Число",
+}
+METHOD_RESULT_TYPES.update({
+    (kind, method): result
+    for kind, methods, result in (
+        ("СписокЗначений", "добавить вставить получить", "ЭлементСпискаЗначений"),
+        ("ТаблицаЗначений", "добавить вставить получить", "СтрокаТаблицыЗначений"),
+        ("КоллекцияСтрокДереваЗначений", "добавить вставить получить", "СтрокаДереваЗначений"),
+    )
+    for method in methods.split()
+})
+
+PROPERTY_RESULT_TYPES = {
+    (kind, name): result
+    for kind, names, result in (
+        ("ТаблицаЗначений", "колонки columns", "КоллекцияКолонокТаблицыЗначений"),
+        ("ТаблицаЗначений", "индексы indexes", "ИндексыКоллекции"),
+        ("ДеревоЗначений", "колонки columns", "КоллекцияКолонокДереваЗначений"),
+        ("ДеревоЗначений", "строки rows", "КоллекцияСтрокДереваЗначений"),
+        ("СтрокаДереваЗначений", "строки rows", "КоллекцияСтрокДереваЗначений"),
+    )
+    for name in names.split()
+}
+
+
+_INTENTIONAL_CHECKS = frozenset({
+    "xmlзначение", "предопределенноезначение", "base64значение", "значениеизстрокивнутр",
+})
+_EXTERNAL_RESULTS = frozenset({
+    "текущаядата", "текущаяуниверсальнаядата", "currentdate", "currentuniversaldate",
+    "получитьизвременногохранилища", "получитьимявременногофайла", "getfromtempstorage", "gettempfilename",
+})
+
+
+def _function_key(name: str) -> str:
+    low = name.lower()
+    alias = rt.BUILTIN_ALIASES.get(low)
+    if alias is not None:
+        return alias
+    signature = platform_signature(low)
+    return signature[0].lower() if signature is not None else low
+
+
+def preserves_args(name: str) -> bool:
+    """Функция не переписывает аргументы по ссылке и не меняет их объекты: встроенная языка или известная чистая
+    функция глобального контекста. Не все функции API чисты. ЗаполнитьЗначенияСвойств и ЗапуститьПриложение —
+    исключения по смыслу, поэтому platform_signatures здесь не используется."""
+    key = _function_key(name)
+    return (rt.builtin_arity(key) is not None or key in rt.BUILTIN_EXPRESSION_ONLY or key in PURE_GLOBAL_FUNCTIONS
+            or key in rt.BITWISE_FUNCTIONS or key in _INTENTIONAL_CHECKS)
+
+
+pure_global_call = preserves_args  # совместимость со старым импортом
+
+
+def discardable_result(name: str) -> bool:
+    """Вызов, результат которого можно считать лишним вне проверки исключений."""
+    low = name.lower()
+    key = _function_key(low)
+    return key not in _INTENTIONAL_CHECKS and (key in UNUSED_RESULT_FUNCTIONS or key in rt.BITWISE_FUNCTIONS
+                                               or low in rt.BUILTIN_EXPRESSION_ONLY)
+
+
+def stable_global_result(name: str) -> bool:
+    """Подтверждённый повторяемый вызов для сравнения условий."""
+    key = _function_key(name)
+    return key not in _EXTERNAL_RESULTS and discardable_result(name)
+
+
+# Для остальных типов справочник даёт сигнатуру, сведений об эффектах аргументов в нём нет.
+_QUERY_METHODS = {
+    "Запрос": frozenset({"установитьпараметр"}),
+    "РезультатЗапроса": frozenset({"выгрузить", "выбрать"}),
+}
+_PROPERTY_OUT = frozenset({1})
+
+
+@lru_cache(maxsize=1)
+def _emulated_methods() -> dict[str, dict]:
+    return rt.emulated_method_tables()
+
+
+def method_argument_outputs(kind: str | None, name: str) -> frozenset[int] | None:
+    """Позиции выходных аргументов. None означает, что возможна запись в любой аргумент."""
+    key = rt.METHOD_ALIASES.get(name.lower(), name.lower())
+    members = platform_members().get(kind or "")
+    if members is not None and (method := members.methods.get(key)):
+        key = method[0].lower()
+    if kind in ("Структура", "ФиксированнаяСтруктура") and key == "свойство":
+        return _PROPERTY_OUT
+    if key in _emulated_methods().get(kind, ()) or key in _QUERY_METHODS.get(kind, ()):
+        return frozenset()
+    return None

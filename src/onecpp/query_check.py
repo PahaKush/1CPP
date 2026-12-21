@@ -1,0 +1,851 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Связь текста запросов с исходными деревьями 1C++ и BSL."""
+
+from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+
+from . import bsl_parser as b
+from . import nodes as c
+from .ast_utils import CALLS, LOOPS, walk
+from .metadata_types import FAMILIES, METADATA_ROOTS
+from .paths import LoopPaths, branch_states, first_iteration
+from .platform_data import QUERY_EXECUTE_METHODS, preserves_args
+from .preproc import exhaustive
+from .query_text import exact_source, inspect_statement, parse_text
+from .runtime import EmulatorLimit, join_limited, template_parts
+
+_NAME = (b.Name, c.VarRef)
+_PROP = (b.Prop, c.PropAccess)
+_METHOD = (b.Method, c.MethodCall)
+_NEW = (b.New, c.NewObj)
+_SET_PARAMETER = ("установитьпараметр", "setparameter")
+_INSERT = ("вставить", "insert")
+_DELETE = ("удалить", "delete")
+_MANAGER = ("менеджервременныхтаблиц", "temptablesmanager")
+_ASSIGN = (b.Assign, c.AssignStmt)
+_MAY_RAISE = (*CALLS, c.PropAccess, c.IndexAccess, c.BinOp, c.UnaryOp, c.Ternary, c.AugAssign, c.ThrowStmt,
+              b.Call, b.Method, b.New, b.Await, b.Prop, b.Index, b.Bin, b.Un, b.Tern, b.Raise, b.Execute)
+
+
+@dataclass
+class Names:
+    """Известные имена и состояние остальных. У внешнего менеджера начальный состав неизвестен."""
+
+    keys: dict[str, bool | None] = field(default_factory=dict)
+    default: bool | None = False
+
+    def reset(self, *, unknown=False):
+        self.keys.clear()
+        self.default = None if unknown else False
+
+    def merge(self, other):
+        """Разногласие по одному имени не отменяет проверку остальных."""
+        default = self.default if self.default == other.default else None
+        merged = {}
+        for key in self.keys.keys() | other.keys.keys():
+            here = self.has(key)
+            there = other.has(key)
+            value = here if here == there else None
+            if value != default:
+                merged[key] = value
+        self.default = default
+        self.keys = merged
+
+    def has(self, key):
+        return self.keys.get(key, self.default)
+
+    def change(self, name, present):
+        if name is None:
+            # Вставка неизвестного ключа сохраняет установленные, удаление — отсутствующие.
+            if present:
+                self.default = None
+                self.keys = {k: True for k, v in self.keys.items() if v}
+            else:
+                for key, value in self.keys.items():
+                    if value:
+                        self.keys[key] = None
+        elif present == self.default:
+            self.keys.pop(name.lower(), None)
+        else:
+            self.keys[name.lower()] = present
+
+
+@dataclass
+class Parameters(Names):
+    """Значение остаётся в коллекции после выполнения, но повторно проверяется только после записи."""
+
+    unused: set[str] = field(default_factory=set)
+
+    def reset(self, *, unknown=False):
+        super().reset(unknown=unknown)
+        self.unused.clear()
+
+    def change(self, name, present):
+        super().change(name, present)
+        if name is not None:
+            if present:
+                self.unused.add(name.lower())
+            else:
+                self.unused.discard(name.lower())
+        elif not present:
+            self.unused.clear()
+
+    def merge(self, other):
+        super().merge(other)
+        self.unused.intersection_update(other.unused)
+
+
+@dataclass
+class TempTables(Names):
+    """Состав таблиц одного менеджера."""
+
+    closed: bool = False
+
+    def merge(self, other):
+        super().merge(other)
+        self.closed = self.closed and other.closed
+
+
+@dataclass
+class ManagerOwner:
+    """Известна связь с менеджером, но объект может быть структурой или результатом функции."""
+    manager: TempTables | None = field(default=None, compare=False)
+
+
+@dataclass
+class Query(ManagerOwner):
+    text: str | None = ""
+    parsed: tuple | None = None
+    inherited_text: bool = field(default=False, compare=False)
+    reported: Counter = field(default_factory=Counter, compare=False)
+    parameters: Parameters = field(default_factory=Parameters, compare=False)
+
+    def forget_text(self):
+        self.text = self.parsed = None
+        self.reported.clear()
+
+
+class Columns(Names):
+    """У каждой выгрузки своя коллекция, общая для всех её строк."""
+
+    def update(self, method, args, env):
+        if method in ("очистить", "clear"):
+            self.reset()
+        elif method in ("добавить", "add", "вставить", "insert", "удалить", "delete"):
+            index = 1 if method in ("вставить", "insert") else 0
+            name = _string(args[index], env) if index < len(args) else None
+            self.change(name, method not in ("удалить", "delete"))
+
+
+@dataclass
+class Result:
+    columns: Columns = field(compare=False)
+    kind: str
+    unload_names: frozenset[str] | None = None
+
+
+def _aliases(env, common):
+    """Сравниваем связи по именам, а не по адресам объектов после копирования."""
+    groups = {}
+    # Имя из одной ветки не меняет связь общих запросов, менеджеров и коллекций.
+    for key in common:
+        value = env[key]
+        if isinstance(value, (ManagerOwner, Names)):
+            groups.setdefault(id(value), set()).add(key)
+        if isinstance(value, Result):
+            groups.setdefault(id(value.columns), set()).add(key)
+        if isinstance(value, Query):
+            groups.setdefault(id(value.parameters), set()).add((key, "parameters"))
+        if isinstance(value, ManagerOwner) and value.manager is not None:
+            groups.setdefault(id(value.manager), set()).add((key, "manager"))
+    return {key: group for group in groups.values() for key in group}
+
+
+def _join(states):
+    """Оставить совпадающие значения и связи на всех путях, доходящих до точки."""
+    live = [s for s in states if s is not None]
+    if len(live) < 2:
+        return live[0] if live else None
+    first = live[0]
+    common = set(first).intersection(*live[1:])
+    groups = _aliases(first, common)
+    keep = common
+    for other in live[1:]:
+        aliases = _aliases(other, common)
+        keep = {key for key in keep if groups.get(key) == aliases.get(key)
+                and (first[key] == other[key] or isinstance(first[key], Names) and type(first[key]) is type(other[key]))
+                and groups.get((key, "parameters")) == aliases.get((key, "parameters"))
+                and groups.get((key, "manager")) == aliases.get((key, "manager"))}
+        for key in keep:
+            value = first[key]
+            if isinstance(value, Query):
+                value.parameters.merge(other[key].parameters)
+            if isinstance(value, ManagerOwner) and value.manager is not None:
+                value.manager.merge(other[key].manager)
+            elif isinstance(value, Names):
+                value.merge(other[key])
+            elif isinstance(value, Result):
+                value.columns.merge(other[key].columns)
+    return {key: first[key] for key in keep}
+
+
+def _member(expr):
+    return (expr.method if isinstance(expr, c.MethodCall) else
+            expr.prop if isinstance(expr, c.PropAccess) else expr.name).lower()
+
+
+def _text_owner(expr, env):
+    if isinstance(expr, _PROP) and _member(expr) in ("текст", "text") and isinstance(expr.obj, _NAME):
+        obj = env.get(expr.obj.name.lower())
+        if isinstance(obj, Query):
+            return obj
+    return None
+
+
+def _string(expr, env, *, prefix=None, values=None):
+    if values and isinstance(value := values.get(id(expr)), str):
+        return value
+    if isinstance(expr, c.StringLit):
+        return expr.value
+    if isinstance(expr, b.Lit) and expr.kind == "str":
+        return expr.text
+    if isinstance(expr, _NAME):
+        value = env.get(expr.name.lower())
+        return value if isinstance(value, str) else None
+    if isinstance(expr, _PROP):
+        query = _text_owner(expr, env)
+        if query is not None:
+            return "" if query is prefix else query.text
+    if isinstance(expr, (b.Bin, c.BinOp)) and expr.op == "+":
+        left = _string(expr.left, env, prefix=prefix, values=values)
+        right = _string(expr.right, env, values=values)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+@dataclass(frozen=True)
+class DynamicTemplate:
+    """Результат подстановки переменной. Предупреждаем только при использовании в запросе."""
+
+
+def _template(args, env, values):
+    text = _string(args[0], env, values=values)
+    if text is None:
+        return DynamicTemplate() if len(args) > 1 else None
+    parts = template_parts(text)
+    if parts is None:
+        return None
+    indices = {p for p in parts if isinstance(p, int)}
+    if len(args) - 1 > max(indices, default=0):
+        return None  # Неверный шаблон проверяет отдельное правило.
+    replacements = {}
+    localized = False
+    for i in indices:
+        if i >= len(args) or isinstance(args[i], (c.SkippedArg, b.Skip)):
+            continue
+        arg = args[i]
+        value = _string(arg, env, values=values)
+        if value is not None:
+            replacements[i] = value
+        elif isinstance(arg, (c.NumberLit, c.BoolLit, c.DateLit, c.NullLit, c.UndefLit, b.Lit)):
+            # Даты, дробные числа, разделитель групп и Булево зависят от настроек сеанса.
+            number = arg.value if isinstance(arg, c.NumberLit) else arg.text if isinstance(arg, b.Lit) and arg.kind == "num" else ""
+            if number.isdigit() and len(number) <= 3:
+                replacements[i] = number.lstrip("0") or "0"
+            else:
+                localized = True
+        else:
+            return DynamicTemplate()
+    if localized:
+        return None
+    try:
+        return join_limited((p if isinstance(p, str) else replacements.get(p, "") for p in parts), "", "СтрШаблон")
+    except EmulatorLimit:
+        return None
+
+
+@dataclass(frozen=True)
+class Availability:
+    folder: str
+    name: str
+    attribute: str = ""
+    positive: bool = True
+
+
+def _metadata_find(call, env):
+    """Метаданные.Справочники.Найти(имя) или Метаданные.Справочники.X.Реквизиты.Найти(имя)."""
+    if not (isinstance(call, _METHOD) and _member(call) in ("найти", "find") and len(call.args) == 1):
+        return None
+    parts = []
+    node = call.obj
+    while isinstance(node, _PROP):
+        parts.append(_member(node))
+        node = node.obj
+    if not isinstance(node, _NAME) or node.name.lower() not in ("метаданные", "metadata") or not parts:
+        return None
+    folder = METADATA_ROOTS.get(parts.pop())
+    key = _string(call.args[0], env)
+    if folder in FAMILIES and key:
+        if not parts:
+            return Availability(folder, key.lower())
+        if len(parts) == 2 and parts[0] in ("реквизиты", "attributes"):
+            return Availability(folder, parts[1], key.lower())
+    return None
+
+
+def _availability_test(expr, env, functions):
+    """Объект или реквизит и ветка, в которой требуется его наличие."""
+    if isinstance(expr, _NAME):
+        value = env.get(expr.name.lower())
+        return value if isinstance(value, Availability) else None
+    if isinstance(expr, (b.Un, c.UnaryOp)) and expr.op.lower() in ("не", "!", "not"):
+        test = _availability_test(expr.operand, env, functions)
+        return replace(test, positive=not test.positive) if test else None
+    if isinstance(expr, (b.Call, c.FuncCall)) and not expr.args and expr.name.lower() in functions:
+        return functions[expr.name.lower()]
+    if isinstance(expr, (b.Bin, c.BinOp)) and expr.op in ("=", "==", "<>", "!="):
+        for arg, other in ((expr.left, expr.right), (expr.right, expr.left)):
+            if isinstance(other, c.UndefLit) or isinstance(other, b.Lit) and other.kind == "undef":
+                found = _metadata_find(arg, env)
+                if found:
+                    return replace(found, positive=expr.op in ("<>", "!="))
+    return None
+
+
+def _local_requirement(method):
+    """На пути к успеху функция без аргументов должна проверить найденный объект метаданных."""
+    if not method.is_func or method.params or not method.body:
+        return None
+    env = {}
+    checked = set()
+    for stmt in method.body:
+        if isinstance(stmt, _ASSIGN) and isinstance(stmt.target, _NAME):
+            expr = stmt.value if isinstance(stmt, b.Assign) else stmt.expr
+            value = _metadata_find(expr, env) or _string(expr, env)
+            if value is None:
+                break
+            env[stmt.target.name.lower()] = value
+        elif isinstance(stmt, (b.If, c.IfStmt)) and len(stmt.branches) == 1 and not stmt.else_body:
+            cond, body = stmt.branches[0][:2]
+            if len(body) != 1 or not isinstance(body[0], (b.Return, c.ReturnStmt)):
+                break
+            result = body[0].expr
+            if not (isinstance(result, c.BoolLit) and not result.value or isinstance(result, b.Lit) and result.kind == "false"):
+                break
+            # Нужны оба свидетельства: проверка полного пути и чтение свойства
+            # результата Найти для того же объекта. Имя функции ничего не доказывает.
+            if isinstance(cond, (b.Un, c.UnaryOp)) and cond.op.lower() in ("не", "!", "not"):
+                call = cond.operand
+                if isinstance(call, (b.Call, c.FuncCall)) and len(call.args) == 1 and not isinstance(call.args[0], _NAME):
+                    path = _string(call.args[0], env)
+                    if path:
+                        checked.add(path.lower())
+                        continue
+            node = cond
+            while isinstance(node, (*_METHOD, *_PROP)):
+                if isinstance(node, _PROP) and isinstance(node.obj, _NAME):
+                    found = env.get(node.obj.name.lower())
+                    if isinstance(found, Availability) and not found.attribute:
+                        family = FAMILIES[found.folder]
+                        if any(f"{root.lower()}.{found.name}" in checked for root in (family.collection, found.folder)):
+                            return found
+                node = node.obj
+            break
+        else:
+            break
+    return None
+
+
+def _execute(query, report, variant):
+    params = query.parameters
+    if not query.parsed:
+        if query.text is None:
+            # Динамический текст мог использовать любой ключ. Состав коллекции известен по-прежнему.
+            params.unused.clear()
+        return None
+    expected, batch = query.parsed
+    for missing in sorted(k for k in expected if params.has(k) is False):
+        report("W801", f"перед выполнением не установлен параметр &{missing}")
+    params.unused.difference_update(expected)
+    for extra in sorted(params.unused):
+        report("W802", f"параметр {extra} отсутствует в тексте запроса")
+    tables = query.manager if query.manager is not None else TempTables()
+    for stmt in batch:
+        if tables.closed and (stmt.create or stmt.drop or stmt.sources):
+            report("W805", "используется закрытый менеджер временных таблиц")
+            break
+        for name in sorted(stmt.sources):
+            if tables.has(name) is False:
+                report("W805", f"временная таблица {name} ещё не создана")
+        if stmt.drop:
+            if tables.has(stmt.drop) is False:
+                report("W805", f"уничтожение неизвестной временной таблицы {stmt.drop}")
+            tables.change(stmt.drop, False)
+        if stmt.create:
+            if query.manager is None and len(batch) == 1:
+                report("W805", f"для помещения в таблицу {stmt.create} требуется менеджер временных таблиц")
+            if tables.has(stmt.create):
+                report("W805", f"повторное помещение в таблицу {stmt.create}")
+            tables.change(stmt.create, True)
+    if batch[-1].columns and not batch[-1].create:
+        # Выборка принимает имена обоих языков, выгрузка — варианта встроенного языка.
+        columns = batch[-1].columns
+        return Result(Columns(dict.fromkeys(columns.names(), True)), "result", columns.names(variant))
+    return None
+
+
+class Queries:
+    def __init__(self, context, style, methods):
+        self.own = {m.name.lower() for m in methods}
+        self.requirements = {}
+        if context and context.query_fields:
+            for method in methods:
+                if found := _local_requirement(method):
+                    self.requirements[method.name.lower()] = found
+        self.script_variant = context.script_variant if context else None
+        self.lookup = context.query_fields if context else None
+        self.style = style
+        self.issues = []
+        self.templates = {}
+        self.partial = None
+        self.syntax_positions = []
+        self.loops: list[LoopPaths] = []
+        self.handlers: list[dict | None] = []
+
+    def possible_failure(self, env):
+        """Обработчик видит только факты, общие для всех достигнутых мест исключения."""
+        if not self.handlers:
+            return
+        previous = self.handlers[-1]
+        # _join меняет первый путь. Рабочее состояние и его связи должны остаться нетронутыми.
+        if previous is None:
+            self.handlers[-1] = deepcopy(env)
+        elif previous:
+            self.handlers[-1] = _join((previous, env))
+
+    def report(self, node):
+        def add(code, message):
+            line, col = getattr(node, "name_position", (0, 0))
+            self.issues.append((line or node.line, col or getattr(node, "col", 0) or 1, code, message))
+        return add
+
+    def replace_source(self, query, expr, env, pending):
+        """Снять только W806 для явно заменённого пути до первого выполнения."""
+        if not (query.text and isinstance(expr, (b.Call, c.FuncCall)) and len(expr.args) == 3
+                and expr.name.lower() in ("стрзаменить", "strreplace") and expr.name.lower() not in self.own
+                and _text_owner(expr.args[0], env) is query):
+            return None
+        name = _string(expr.args[1], env)
+        if not name or not exact_source(query.text, name):
+            return None
+        path = tuple(name.lower().split("."))
+        for table, index in pending:
+            if table == path:
+                query.reported[self.issues[index][2:]] -= 1
+                self.issues[index] = None
+        replacement = _string(expr.args[2], env)
+        if replacement is not None:
+            return query.text.replace(name, replacement)
+        return None
+
+    def set_text(self, query, expr, env, values, *, append=False):
+        # Для З.Текст = З.Текст + А + Б отделяем прежний текст только слева.
+        head = expr
+        while isinstance(head, (b.Bin, c.BinOp)) and head.op == "+":
+            head = head.left
+        extends = append or head is not expr and _text_owner(head, env) is query
+        value = _string(expr, env, prefix=query if extends and not append else None, values=values)
+        substitution = isinstance(values.get(id(expr)), DynamicTemplate)
+        if self.style and value is None and (append or head is not expr or substitution or isinstance(expr, c.InterpString)):
+            self.report(expr)("W906", "текст запроса составлен из переменных. Для значений используйте параметры")
+        if extends:
+            # При накоплении в цикле префикс мог измениться на предыдущей итерации.
+            known = query.text is not None and not (self.loops and query.inherited_text)
+            value = query.text + value if known and value is not None else None
+        pending = self.templates.pop(id(query), None)
+        replacement = self.replace_source(query, expr, env, pending) if pending and not append else None
+        if replacement is not None:
+            value = replacement
+        query.inherited_text = False
+        query.text = value
+        query.parsed = None
+        previous = query.reported if extends or replacement is not None else Counter()
+        query.reported = Counter()
+        if value is None:
+            return
+
+        # Незаконченная проекция или открытая скобка может продолжиться в следующей строке.
+        if extends and self.partial is query:
+            for index in reversed(self.syntax_positions):
+                previous[self.issues[index][2:]] -= 1
+                self.issues[index] = None
+        self.partial = None
+        self.syntax_positions = []
+
+        def report(code, message, *, source=None):
+            key = code, message
+            query.reported[key] += 1
+            if query.reported[key] > previous[key]:
+                self.report(expr)(code, message)
+                if source is not None:
+                    self.templates.setdefault(id(query), []).append((source, len(self.issues) - 1))
+                if code == "W804":
+                    self.partial = query
+                    self.syntax_positions.append(len(self.issues) - 1)
+
+        query.parsed = parsed = parse_text(value, report)
+        if parsed and (self.lookup or self.style):
+            def lookup(table):
+                schema = self.lookup(table)
+                if table in env or (schema is False and env.get(table[:2]) == "object"):
+                    return None
+                return schema
+
+            for statement in parsed[1]:
+                inspect_statement(statement, lookup if self.lookup else None, self.style, report)
+
+    def resolve(self, expr, env, values):
+        if isinstance(expr, _NAME):
+            return env.get(expr.name.lower())
+        if isinstance(expr, (c.FuncCall, b.Call)) and expr.args:
+            name = expr.name.lower()
+            if name in ("стршаблон", "strtemplate") and name not in self.own:
+                return _template(expr.args, env, values)
+        if isinstance(expr, _NEW):
+            name = (expr.type_name or "").lower()
+            if name in ("запрос", "query"):
+                query = Query()
+                if expr.args:
+                    self.set_text(query, expr.args[0], env, values)
+                return query
+            if name in _MANAGER:
+                return TempTables()
+        if isinstance(expr, (b.Index, c.IndexAccess)):
+            obj = values.get(id(expr.obj))
+            if isinstance(obj, Result) and obj.kind == "table":
+                return Result(obj.columns, "row")
+        if not isinstance(expr, (*_METHOD, *_PROP)):
+            return None
+        obj = values.get(id(expr.obj))
+        key = _member(expr)
+        if isinstance(expr, _PROP):
+            if key in _MANAGER:
+                if obj is None and isinstance(expr.obj, _NAME):
+                    obj = env[expr.obj.name.lower()] = ManagerOwner(TempTables(default=None))
+                if isinstance(obj, ManagerOwner):
+                    return obj.manager
+            if isinstance(obj, Query) and key in ("параметры", "parameters"):
+                return obj.parameters
+            if isinstance(obj, Result) and obj.kind == "table" and key in ("колонки", "columns"):
+                return obj.columns
+            if isinstance(obj, Result) and obj.kind in ("row", "selection") and obj.columns.has(key) is False:
+                self.report(expr)("W803", f"в результате запроса нет поля {key}")
+            return None
+        if isinstance(obj, Columns):
+            obj.update(key, expr.args, env)
+        if isinstance(obj, TempTables) and key in ("закрыть", "close"):
+            obj.reset()
+            obj.closed = True
+        if isinstance(obj, Parameters):
+            if key in ("очистить", "clear"):
+                obj.reset()
+            elif key in (*_INSERT, *_DELETE) and expr.args:
+                obj.change(_string(expr.args[0], env), key in _INSERT)
+        if isinstance(obj, Query):
+            if key in _SET_PARAMETER and expr.args:
+                obj.parameters.change(_string(expr.args[0], env), True)
+        if isinstance(obj, ManagerOwner) and key in QUERY_EXECUTE_METHODS:
+            self.templates.pop(id(obj), None)
+            self.partial = None
+            if (not isinstance(obj, Query) or obj.text is None) and obj.manager is not None:
+                obj.manager.reset(unknown=True)
+            if isinstance(obj, Query):
+                if self.handlers and obj.manager is not None and obj.parsed and len(obj.parsed[1]) > 1:
+                    # Пакет может прерваться между ПОМЕСТИТЬ и УНИЧТОЖИТЬ.
+                    # Для всех промежуточных состояний достаточно одной копии с общим менеджером.
+                    partial, tables = deepcopy((env, obj.manager))
+                    for stmt in obj.parsed[1][:-1]:
+                        if stmt.create or stmt.drop:
+                            tables.keys[stmt.create or stmt.drop] = None
+                    self.possible_failure(partial)
+                result = _execute(obj, self.report(expr), self.script_variant)
+                return result if key in ("выполнить", "execute") else None
+        if isinstance(obj, Result):
+            if key in ("выбрать", "select", "choose"):
+                return Result(obj.columns, "selection")
+            if key in ("выгрузить", "unload"):
+                if obj.unload_names is not None:
+                    return Result(Columns(dict.fromkeys(obj.unload_names, True)), "table")
+                return Result(deepcopy(obj.columns), "table")
+            if key in ("получить", "get") and obj.kind == "table":
+                return Result(obj.columns, "row")
+        return None
+
+    def assign(self, target, expr, env, values):
+        if isinstance(target, _NAME):
+            value = values.get(id(expr))
+            if value is None:
+                value = _string(expr, env)
+            if value is None:
+                env.pop(target.name.lower(), None)
+            else:
+                env[target.name.lower()] = value
+            return
+        if not isinstance(target, (*_PROP, b.Index, c.IndexAccess)):
+            return
+        # Присваивание свойству структуры меняет лишь существующий параметр.
+        receiver = target.obj
+        if isinstance(receiver, _NAME):
+            obj = env.get(receiver.name.lower())
+        elif (isinstance(receiver, _PROP) and isinstance(receiver.obj, _NAME)
+              and _member(receiver) in ("параметры", "parameters")):
+            query = env.get(receiver.obj.name.lower())
+            obj = query.parameters if isinstance(query, Query) else None
+        else:
+            return
+        if isinstance(obj, Parameters):
+            key = _member(target) if isinstance(target, _PROP) else _string(target.index, env)
+            if key is not None and obj.has(key.lower()):
+                obj.change(key, True)
+            return
+        if isinstance(target, _PROP) and isinstance(receiver, _NAME):
+            owner = receiver.name.lower()
+            query = obj
+            key = _member(target)
+            if key in _MANAGER:
+                manager = values.get(id(expr))
+                if not isinstance(manager, TempTables):
+                    manager = TempTables(default=None)
+                    # Два запроса могут использовать один входной параметр.
+                    if isinstance(expr, _NAME):
+                        env.setdefault(expr.name.lower(), manager)
+                if query is None:
+                    # Запрос мог прийти из функции. Состав таблиц изменится только при выполнении.
+                    query = env[owner] = ManagerOwner()
+                if isinstance(query, ManagerOwner):
+                    query.manager = manager
+            elif isinstance(query, Query) and key in ("текст", "text"):
+                self.set_text(query, expr, env, values)
+
+    def argument(self, arg, env, values, keeps_keys):
+        if isinstance(arg, (b.Tern, c.Ternary)):
+            self.argument(arg.then, env, values, keeps_keys)
+            self.argument(arg.other, env, values, keeps_keys)
+            return
+        value = values.get(id(arg))
+        if isinstance(value, TempTables):
+            # Вызов мог пересоздать таблицы. Связь между пользователями менеджера сохраняется.
+            value.reset(unknown=True)
+            return
+        if (query := _text_owner(arg, env)) is not None:
+            query.forget_text()
+        if isinstance(value, Result) and value.kind == "table" and not keeps_keys:
+            value.columns.reset(unknown=True)
+        if isinstance(value, (Parameters, Columns)):
+            if keeps_keys:
+                return
+            value.reset(unknown=True)
+        if isinstance(arg, _NAME):
+            self.forget(arg, env)
+
+    def expression(self, expr, env, *, convert=False):
+        nodes = b.nodes if isinstance(expr, b.Node) else walk
+        values = {}
+        parts = list(nodes(expr))
+        if self.handlers and (convert or any(isinstance(n, _MAY_RAISE) for n in parts)):
+            self.possible_failure(env)
+        for n in reversed(parts):
+            values[id(n)] = self.resolve(n, env, values)
+            if isinstance(n, (b.Call, c.FuncCall, *_METHOD)):
+                global_call = isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() not in self.own
+                if global_call and preserves_args(n.name):
+                    continue
+                # ЗаполнитьЗначенияСвойств меняет значения существующих свойств, не добавляя ключей.
+                keeps_keys = global_call and n.name.lower() in ("заполнитьзначениясвойств", "fillpropertyvalues")
+                args = n.args
+                if isinstance(n, _METHOD):
+                    obj = values.get(id(n.obj))
+                    key = _member(n)
+                    if (isinstance(obj, Query) and key in _SET_PARAMETER
+                            or isinstance(obj, Parameters) and key in _INSERT):
+                        args = args[2:]  # Имя и значение — входные аргументы.
+                    elif isinstance(obj, Parameters) and key in (*_DELETE, "свойство", "property"):
+                        args = args[1:]  # У Свойство второй аргумент выходной.
+                for arg in args:
+                    self.argument(arg, env, values, keeps_keys)
+                if isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() in ("выполнить", "execute", "вычислить", "eval"):
+                    env.clear()
+                # Вызов мог использовать параметры или изменить переданный объект до ошибки.
+                self.possible_failure(env)
+        return values
+
+    def condition(self, cond, env):
+        found = _availability_test(cond, env, self.requirements) if self.lookup else None
+        # Даже чтение переменной в заголовке может потребовать преобразования типа.
+        literal = isinstance(cond, c.BoolLit) or isinstance(cond, b.Lit) and cond.kind in ("true", "false")
+        self.expression(cond, env, convert=cond is not None and not literal)
+        yes = deepcopy(env)
+        if found:
+            family = FAMILIES[found.folder]
+            schema = self.lookup((family.ru.lower(), found.name))
+            if schema is False or (schema and found.attribute and found.attribute not in schema[0]):
+                branch = yes if found.positive else env
+                for prefix in (family.ru, family.en):
+                    branch[prefix.lower(), found.name] = "object" if schema is False else "attribute"
+        return yes, env
+
+    def loop(self, stmt, env):
+        first = first_iteration(stmt) if isinstance(stmt, c.Node) else None
+        forever = False
+        if isinstance(stmt, (c.RangeForStmt, c.CForStmt)) and stmt.init is not None:
+            env = self.statement(stmt.init, env)
+        if isinstance(stmt, (b.ForEach, c.ForEachStmt)):
+            source = stmt.coll if isinstance(stmt, b.ForEach) else stmt.iterable
+            rows = self.expression(source, env, convert=True).get(id(source))
+            inside, rows = deepcopy((env, rows))
+            key = stmt.var.lower()
+            inside.pop(key, None)
+            if isinstance(rows, Result) and rows.kind == "table":
+                inside[key] = Result(rows.columns, "row")
+        elif isinstance(stmt, (b.ForTo, c.RangeForStmt)):
+            if isinstance(stmt, b.ForTo):
+                self.expression(stmt.start, env, convert=True)
+                env.pop(stmt.var.lower(), None)
+            self.expression(stmt.stop, env, convert=True)
+            inside = deepcopy(env)
+        else:
+            cond = stmt.cond
+            if isinstance(cond, b.Lit) and cond.kind in ("true", "false"):
+                first = cond.kind == "true"
+            forever = (cond is None or isinstance(cond, c.BoolLit) and cond.value
+                       or isinstance(cond, b.Lit) and cond.kind == "true")
+            inside, env = self.condition(cond, env)
+
+        for value in inside.values():
+            if isinstance(value, Query):
+                value.inherited_text = True
+        paths = LoopPaths()
+        self.loops.append(paths)
+        end = self.block(stmt.body, inside)
+        self.loops.pop()
+        after = _join([end, *paths.continues])
+        if after is not None and isinstance(stmt, c.CForStmt) and stmt.step is not None:
+            after = self.statement(stmt.step, after)
+        return _join(paths.exits(env, after, first=first, forever=forever))
+
+    def block(self, body, env):
+        # Доказанная подстановка должна лежать на одном прямом пути с присваиванием.
+        self.templates.clear()
+        for stmt in body or ():
+            if env is None:
+                if not isinstance(stmt, b.Label):
+                    continue
+                env = {}
+            env = self.statement(stmt, env)
+        self.templates.clear()
+        return env
+
+    def statement(self, stmt, env):
+        if not isinstance(stmt, (*_ASSIGN, c.AugAssign)):
+            self.partial = None
+        if isinstance(stmt, (b.If, c.IfStmt)):
+            return _join(branch_states(stmt, env, self.condition, self.block))
+        if isinstance(stmt, c.PreprocIf):
+            branches = [self.block(body, deepcopy(env)) for _, body in stmt.branches]
+            if stmt.else_body is not None or not exhaustive([cond for cond, _ in stmt.branches]):
+                branches.append(self.block(stmt.else_body, env))
+            return _join(branches)
+        if isinstance(stmt, (b.Try, c.TryStmt)):
+            self.handlers.append(None)
+            end = self.block(stmt.body, env)
+            failed = self.handlers.pop()
+            # Повторный выброс уже относится к внешней Попытке.
+            if failed is None:
+                return end
+            return _join([end, self.block(stmt.handler, failed)])
+        if isinstance(stmt, c.SwitchStmt):
+            self.expression(stmt.expr, env)
+            outs = []
+            for labels, body in stmt.cases:
+                prefixes = []
+                for label in labels:
+                    self.expression(label, env)
+                    prefixes.append(deepcopy(env))
+                outs.append(self.block(body, _join(prefixes)))
+            return _join([*outs, self.block(stmt.default_body, env)])
+        if isinstance(stmt, (*LOOPS, b.ForEach, b.ForTo, b.While)):
+            return self.loop(stmt, env)
+        if isinstance(stmt, (b.Break, c.BreakStmt, b.Continue, c.ContinueStmt)):
+            if self.loops:
+                paths = self.loops[-1]
+                (paths.breaks if isinstance(stmt, (b.Break, c.BreakStmt)) else paths.continues).append(env)
+            return None
+        expr = stmt.value if isinstance(stmt, b.Assign) else stmt.expr if isinstance(stmt, c.AssignStmt) else stmt
+        assignment = isinstance(stmt, _ASSIGN)
+        test = _availability_test(expr, env, self.requirements) if assignment and self.lookup else None
+        values = self.expression(expr, env)
+        if assignment:
+            if test:
+                values[id(expr)] = test
+            if not isinstance(stmt.target, _NAME):
+                self.possible_failure(env)
+            self.assign(stmt.target, expr, env, values)
+        elif isinstance(stmt, c.AugAssign):
+            query = _text_owner(stmt.target, env)
+            if stmt.op == "+" and query is not None:
+                self.set_text(query, stmt.expr, env, values, append=True)
+            elif (stmt.op == "+" and isinstance(stmt.target, c.VarRef)
+                  and isinstance(env.get(stmt.target.name.lower()), str)):
+                key = stmt.target.name.lower()
+                suffix = _string(stmt.expr, env)
+                if suffix is None:
+                    del env[key]
+                else:
+                    env[key] += suffix
+            else:
+                target = stmt.target.obj if isinstance(stmt.target, c.PropAccess) else stmt.target
+                if isinstance(target, _NAME):
+                    self.forget(target, env)
+        elif isinstance(stmt, (b.Return, c.ReturnStmt, b.Raise, c.ThrowStmt)):
+            return None
+        elif isinstance(stmt, (b.Execute, b.Pre, b.Goto, b.Label)):
+            env.clear()
+            if isinstance(stmt, b.Execute):
+                self.possible_failure(env)
+        return env
+
+    @staticmethod
+    def forget(node, env):
+        value = env.pop(node.name.lower(), None)
+        if isinstance(value, Query):
+            value.forget_text()
+            value.parameters.reset(unknown=True)
+        if isinstance(value, ManagerOwner):
+            value = value.manager
+        if isinstance(value, TempTables):
+            # Все пользователи менеджера видят изменения его таблиц.
+            value.reset(unknown=True)
+
+
+def query_issues(module, context=None, style=False):
+    if isinstance(module, c.Module):
+        methods, body = module.methods, module.body
+    else:
+        methods = [n for n in module if isinstance(n, b.MethodDecl)]
+        body = [n for n in module if not isinstance(n, b.MethodDecl)]
+    checks = Queries(context, style, methods)
+    for method in methods:
+        checks.block(method.body, {})
+    checks.block(body, {})
+    return [issue for issue in checks.issues if issue is not None]
+
+
+def bsl_queries(toks, pre=(), *, context=None, style=False):
+    try:
+        return query_issues(b.parse_projected(toks, pre), context, style)
+    except (b.BslError, RecursionError):
+        return []

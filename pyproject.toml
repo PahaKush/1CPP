@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onecpp"
+authors = [{name = "PahaKush", email = "pmp4uq8.03g@gmail.com"}]
+dynamic = ["version"]
+description = "1C++ (BSL-Next): компиляция в BSL, статический анализ и эмулятор"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MPL-2.0"
+license-files = ["LICENSE", "LICENSE-EXCEPTION.txt"]
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Topic :: Software Development :: Compilers",
+]
+
+[project.urls]
+Homepage = "https://github.com/PahaKush/1CPP"
+Repository = "https://github.com/PahaKush/1CPP"
+Issues = "https://github.com/PahaKush/1CPP/issues"
+
+[project.scripts]
+onecpp = "onecpp.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "onecpp.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+onecpp = ["data/*.txt"]

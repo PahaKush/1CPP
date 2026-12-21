@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 PahaKush
+
+"""Общие ошибки и символы для преобразований значений 1С."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+NBSP = chr(0xA0)  # неразрывный пробел: разделитель групп разрядов в 1С
+
+
+WHITESPACE_1C = "".join(chr(c) for c in range(0x10000) if chr(c).isspace()) + "᠎"
+
+
+_UNKNOWN_CAUSE = object()
+
+
+class OneCError(Exception):
+    """Ошибка времени выполнения 1С — её перехватывает Попытка."""
+
+    def __init__(self, message: str, line: int = 0, *, code="", details="", cause=_UNKNOWN_CAUSE):
+        self.message = message
+        self.line = line  # строка исходника 1C++ (LineNum), 0 — неизвестна
+        self.code, self.details, self.cause = code, details, cause
+        super().__init__(message)
+
+    def info(self) -> ErrorInfo:
+        return ErrorInfo(self.message, self.line, self.code, self.details, self.cause)
+
+
+class EmulatorLimit(Exception):
+    """Предел эмулятора, а не ошибка программы: функции или типа нет в эмуляторе, превышен лимит шагов.
+    Попытка его не перехватывает: как OneCError «Процедура или функция с именем Формат не определена» увела
+    бы программу в Исключение, хотя в 1С Формат есть."""
+
+    def __init__(self, message: str, line: int = 0):
+        self.message = message
+        self.line = line
+        super().__init__(message)
+
+
+@dataclass(eq=False)
+class ErrorInfo:
+    description: str
+    line: int = 0
+    code: str = ""
+    details: str = ""
+    cause: object = None
+
+    def error(self) -> OneCError:
+        return OneCError(self.description, self.line, code=self.code, details=self.details, cause=self.cause)
