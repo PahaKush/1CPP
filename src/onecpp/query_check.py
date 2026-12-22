@@ -6,12 +6,22 @@
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from enum import Enum, auto
 
 from . import bsl_parser as b
 from . import nodes as c
 from .ast_utils import CALLS, LOOPS, walk
 from .metadata_types import FAMILIES, METADATA_ROOTS
-from .paths import LoopPaths, branch_states, first_iteration
+from .paths import (
+    LoopPaths,
+    branch_states,
+    first_iteration,
+    literal_iterations,
+    literal_number,
+    loop_variable,
+    numeric_iterations,
+)
 from .platform_data import QUERY_EXECUTE_METHODS, preserves_args
 from .preproc import exhaustive
 from .query_text import exact_source, inspect_statement, parse_text
@@ -164,24 +174,51 @@ def _aliases(env, common):
     return {key: group for group in groups.values() for key in group}
 
 
+def _shared_values(live):
+    """Сначала сверяем связи на всех путях, пока содержимое объектов не менялось."""
+    first = live[0]
+    common = set(first).intersection(*live[1:])
+    groups, *others = [_aliases(env, common) for env in live]
+
+    def linked(key):
+        return all(groups.get(key) == aliases.get(key) for aliases in others)
+
+    owners = {}
+    shared = {}
+    for key in common:
+        if not linked(key) or not linked((key, "manager")):
+            continue
+        value = first[key]
+        if isinstance(value, ManagerOwner):
+            if not all(isinstance(env[key], ManagerOwner) for env in live):
+                continue
+            if all(isinstance(env[key], Query) for env in live):
+                if not linked((key, "parameters")):
+                    continue
+            else:
+                # Один объект для всех псевдонимов. О тексте и параметрах судить нельзя.
+                value = owners.setdefault(id(value), ManagerOwner(value.manager))
+        elif isinstance(value, Names):
+            if not all(type(env[key]) is type(value) for env in live):
+                continue
+        elif not all(env[key] == value for env in live):
+            continue
+        shared[key] = value
+    return shared
+
+
 def _join(states):
     """Оставить совпадающие значения и связи на всех путях, доходящих до точки."""
     live = [s for s in states if s is not None]
     if len(live) < 2:
         return live[0] if live else None
-    first = live[0]
-    common = set(first).intersection(*live[1:])
-    groups = _aliases(first, common)
-    keep = common
+    shared = _shared_values(live)
     for other in live[1:]:
-        aliases = _aliases(other, common)
-        keep = {key for key in keep if groups.get(key) == aliases.get(key)
-                and (first[key] == other[key] or isinstance(first[key], Names) and type(first[key]) is type(other[key]))
-                and groups.get((key, "parameters")) == aliases.get((key, "parameters"))
-                and groups.get((key, "manager")) == aliases.get((key, "manager"))}
-        for key in keep:
-            value = first[key]
+        for key, value in shared.items():
             if isinstance(value, Query):
+                # Текст мог различаться при том же менеджере. Таблицы изменит только выполнение.
+                if value.text != other[key].text:
+                    value.forget_text()
                 value.parameters.merge(other[key].parameters)
             if isinstance(value, ManagerOwner) and value.manager is not None:
                 value.manager.merge(other[key].manager)
@@ -189,7 +226,12 @@ def _join(states):
                 value.merge(other[key])
             elif isinstance(value, Result):
                 value.columns.merge(other[key].columns)
-    return {key: first[key] for key in keep}
+    return shared
+
+
+def _known_text(env):
+    return {key for key, value in env.items()
+            if isinstance(value, str) or isinstance(value, Query) and value.text is not None}
 
 
 def _member(expr):
@@ -205,8 +247,27 @@ def _text_owner(expr, env):
     return None
 
 
-def _string(expr, env, *, prefix=None, values=None):
-    if values and isinstance(value := values.get(id(expr)), str):
+def _addition(expr):
+    if isinstance(expr, c.AugAssign) and expr.op == "+":
+        return expr.target, expr.expr
+    if isinstance(expr, (b.Bin, c.BinOp)) and expr.op == "+":
+        return expr.left, expr.right
+    return None
+
+
+class _Template(Enum):
+    DYNAMIC = auto()
+    LOCALIZED = auto()
+
+
+def _string(expr, env):
+    value = _text_value(expr, env)
+    return value if isinstance(value, str) else None
+
+
+def _text_value(expr, env, *, prefix=None, values=None) -> str | _Template | None:
+    """Точный текст, подстановка переменной или константа в формате сеанса."""
+    if values and isinstance(value := values.get(id(expr)), (str, _Template)):
         return value
     if isinstance(expr, c.StringLit):
         return expr.value
@@ -219,23 +280,22 @@ def _string(expr, env, *, prefix=None, values=None):
         query = _text_owner(expr, env)
         if query is not None:
             return "" if query is prefix else query.text
-    if isinstance(expr, (b.Bin, c.BinOp)) and expr.op == "+":
-        left = _string(expr.left, env, prefix=prefix, values=values)
-        right = _string(expr.right, env, values=values)
+    if parts := _addition(expr):
+        left = _text_value(parts[0], env, prefix=prefix, values=values)
+        right = _text_value(parts[1], env, values=values)
+        if _Template.DYNAMIC in (left, right):
+            return _Template.DYNAMIC
         if left is not None and right is not None:
+            if _Template.LOCALIZED in (left, right):
+                return _Template.LOCALIZED
             return left + right
     return None
 
 
-@dataclass(frozen=True)
-class DynamicTemplate:
-    """Результат подстановки переменной. Предупреждаем только при использовании в запросе."""
-
-
 def _template(args, env, values):
-    text = _string(args[0], env, values=values)
-    if text is None:
-        return DynamicTemplate() if len(args) > 1 else None
+    text = _text_value(args[0], env, values=values)
+    if not isinstance(text, str):
+        return _Template.DYNAMIC if len(args) > 1 else text
     parts = template_parts(text)
     if parts is None:
         return None
@@ -248,20 +308,23 @@ def _template(args, env, values):
         if i >= len(args) or isinstance(args[i], (c.SkippedArg, b.Skip)):
             continue
         arg = args[i]
-        value = _string(arg, env, values=values)
-        if value is not None:
+        value = _text_value(arg, env, values=values)
+        if value is _Template.LOCALIZED:
+            localized = True
+            continue
+        if isinstance(value, str):
             replacements[i] = value
-        elif isinstance(arg, (c.NumberLit, c.BoolLit, c.DateLit, c.NullLit, c.UndefLit, b.Lit)):
+            continue
+        number = _bsl_number(arg) if isinstance(arg, b.Node) else literal_number(arg)
+        if number is not None and number.as_tuple().exponent == 0 and -999 <= number <= 999:
+            replacements[i] = str(int(number))
+        elif number is not None or isinstance(arg, (c.BoolLit, c.DateLit, c.NullLit, c.UndefLit, b.Lit)):
             # Даты, дробные числа, разделитель групп и Булево зависят от настроек сеанса.
-            number = arg.value if isinstance(arg, c.NumberLit) else arg.text if isinstance(arg, b.Lit) and arg.kind == "num" else ""
-            if number.isdigit() and len(number) <= 3:
-                replacements[i] = number.lstrip("0") or "0"
-            else:
-                localized = True
+            localized = True
         else:
-            return DynamicTemplate()
+            return _Template.DYNAMIC
     if localized:
-        return None
+        return _Template.LOCALIZED
     try:
         return join_limited((p if isinstance(p, str) else replacements.get(p, "") for p in parts), "", "СтрШаблон")
     except EmulatorLimit:
@@ -398,6 +461,15 @@ def _execute(query, report, variant):
     return None
 
 
+def _bsl_number(node):
+    sign = isinstance(node, b.Un) and node.op in ("+", "-")
+    literal = node.operand if sign else node
+    if isinstance(literal, b.Lit) and literal.kind == "num":
+        value = Decimal(literal.text)
+        return value.copy_negate() if sign and node.op == "-" else value
+    return None
+
+
 class Queries:
     def __init__(self, context, style, methods):
         self.own = {m.name.lower() for m in methods}
@@ -414,6 +486,8 @@ class Queries:
         self.partial = None
         self.syntax_positions = []
         self.loops: list[LoopPaths] = []
+        self.repeating = False
+        self.unstable_text: dict[int, set] = {}
         self.handlers: list[dict | None] = []
 
     def possible_failure(self, env):
@@ -455,13 +529,14 @@ class Queries:
     def set_text(self, query, expr, env, values, *, append=False):
         # Для З.Текст = З.Текст + А + Б отделяем прежний текст только слева.
         head = expr
-        while isinstance(head, (b.Bin, c.BinOp)) and head.op == "+":
-            head = head.left
+        while parts := _addition(head):
+            head = parts[0]
         extends = append or head is not expr and _text_owner(head, env) is query
-        value = _string(expr, env, prefix=query if extends and not append else None, values=values)
-        substitution = isinstance(values.get(id(expr)), DynamicTemplate)
-        if self.style and value is None and (append or head is not expr or substitution or isinstance(expr, c.InterpString)):
+        text = _text_value(expr, env, prefix=query if extends and not append else None, values=values)
+        computed = append or head is not expr or isinstance(expr, c.InterpString)
+        if self.style and (text is _Template.DYNAMIC or text is None and computed):
             self.report(expr)("W906", "текст запроса составлен из переменных. Для значений используйте параметры")
+        value = text if isinstance(text, str) else None
         if extends:
             # При накоплении в цикле префикс мог измениться на предыдущей итерации.
             known = query.text is not None and not (self.loops and query.inherited_text)
@@ -589,7 +664,7 @@ class Queries:
         if isinstance(target, _NAME):
             value = values.get(id(expr))
             if value is None:
-                value = _string(expr, env)
+                value = _text_value(expr, env, values=values)
             if value is None:
                 env.pop(target.name.lower(), None)
             else:
@@ -700,6 +775,7 @@ class Queries:
 
     def loop(self, stmt, env):
         first = first_iteration(stmt) if isinstance(stmt, c.Node) else None
+        count = literal_iterations(stmt)
         forever = False
         if isinstance(stmt, (c.RangeForStmt, c.CForStmt)) and stmt.init is not None:
             env = self.statement(stmt.init, env)
@@ -715,6 +791,10 @@ class Queries:
             if isinstance(stmt, b.ForTo):
                 self.expression(stmt.start, env, convert=True)
                 env.pop(stmt.var.lower(), None)
+                start, stop = _bsl_number(stmt.start), _bsl_number(stmt.stop)
+                if start is not None and stop is not None:
+                    first = start <= stop
+                    count = numeric_iterations(start, stop)
             self.expression(stmt.stop, env, convert=True)
             inside = deepcopy(env)
         else:
@@ -725,17 +805,67 @@ class Queries:
                        or isinstance(cond, b.Lit) and cond.kind == "true")
             inside, env = self.condition(cond, env)
 
-        for value in inside.values():
-            if isinstance(value, Query):
-                value.inherited_text = True
+        if first is False:
+            return env
+        start = len(self.issues)
+        paths, after, count = self.loop_pass(stmt, inside, count)
+        if after is not None and self.repeating:
+            # Вложенный цикл уже проверяли дважды. Один проход не доказывает
+            # итог накопления строки, даже когда вход в тело гарантирован.
+            for key in self.unstable_text.get(id(stmt), ()):
+                value = after.get(key)
+                if isinstance(value, Query):
+                    value.forget_text()
+                elif isinstance(value, str):
+                    del after[key]
+        elif after is not None and (forever or first and count != 1):
+            # Один дополнительный проход независимо от границ и глубины вложенности.
+            mark = len(self.issues)
+            self.repeating = True
+            repeat = deepcopy(after)
+            if isinstance(stmt, c.ForEachStmt):
+                repeat.pop(stmt.var.lower(), None)
+            more, second, _ = self.loop_pass(stmt, repeat, count)
+            self.repeating = False
+            paths.breaks.extend(more.breaks)
+            known = _known_text(after) if self.loops else set()
+            after = _join([after, second])
+            if known:
+                self.unstable_text[id(stmt)] = known - _known_text(after)
+            seen = set(self.issues[start:mark])
+            for i in range(mark, len(self.issues)):
+                if self.issues[i] in seen or count is None and not forever:
+                    self.issues[i] = None
+        if not self.loops:
+            self.unstable_text.clear()
+        return _join(paths.exits(env, after, first=first, forever=forever))
+
+    def loop_pass(self, stmt, inside, count):
+        self.partial = None
+        # Метка переживает копирование веток. Запись или передача по ссылке
+        # снимет её теми же правилами, что и у обычной переменной.
+        counter = None
+        if count and not isinstance(stmt, c.ForEachStmt):
+            counter = (stmt.var if isinstance(stmt, b.ForTo) else loop_variable(stmt)).lower()
+            inside[counter] = id(stmt)
+        if count is None:
+            for value in inside.values():
+                if isinstance(value, Query):
+                    value.inherited_text = True
         paths = LoopPaths()
         self.loops.append(paths)
         end = self.block(stmt.body, inside)
         self.loops.pop()
         after = _join([end, *paths.continues])
+        if counter:
+            if after is not None and after.get(counter) != id(stmt):
+                count = None
+            for state in [after, *paths.breaks]:
+                if state is not None and state.get(counter) == id(stmt):
+                    del state[counter]
         if after is not None and isinstance(stmt, c.CForStmt) and stmt.step is not None:
             after = self.statement(stmt.step, after)
-        return _join(paths.exits(env, after, first=first, forever=forever))
+        return paths, after, count
 
     def block(self, body, env):
         # Доказанная подстановка должна лежать на одном прямом пути с присваиванием.
@@ -798,14 +928,8 @@ class Queries:
             query = _text_owner(stmt.target, env)
             if stmt.op == "+" and query is not None:
                 self.set_text(query, stmt.expr, env, values, append=True)
-            elif (stmt.op == "+" and isinstance(stmt.target, c.VarRef)
-                  and isinstance(env.get(stmt.target.name.lower()), str)):
-                key = stmt.target.name.lower()
-                suffix = _string(stmt.expr, env)
-                if suffix is None:
-                    del env[key]
-                else:
-                    env[key] += suffix
+            elif stmt.op == "+" and isinstance(stmt.target, c.VarRef):
+                self.assign(stmt.target, stmt, env, values)
             else:
                 target = stmt.target.obj if isinstance(stmt.target, c.PropAccess) else stmt.target
                 if isinstance(target, _NAME):
