@@ -22,7 +22,6 @@ from ..context import (
     ALL_VIEWS,
     BSL_CONTEXTS,
     DEFAULT_METHOD_DIRECTIVES,
-    FORM_SERVER_VIEWS,
     NO_CONTEXT_DIRECTIVES,
     ModuleContext,
     ModuleKind,
@@ -80,9 +79,6 @@ RETURN_WORDS = {"возврат", "return"}
 RETHROW_MESSAGE = ("ВызватьИсключение без выражения не в обработчике Исключение — 1С: «Оператор "
                    "ВызватьИсключение (Raise) без аргументов может употребляться только при обработке "
                    "исключения»; в теле Попытка нельзя и внутри обработчика")
-ASYNC_FORM_OK = {"наклиенте", "наклиентенасервере"}
-ASYNC_SERVER_BAD = {None, "насервере"}
-
 KEYWORDS = frozenset("""
 если тогда иначеесли иначе конецесли для каждого из по пока цикл конеццикла процедура функция конецпроцедуры
 конецфункции перем экспорт знач возврат прервать продолжить попытка исключение вызватьисключение конецпопытки
@@ -689,11 +685,8 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
             # Асинх Процедура — заголовок метода начинается с Процедура: иначе метод не узнать, его имя и параметры
             # не стали бы своими (ложные B005 и B006 на них), а переменные — переменными модуля
             expect_start = True
-            server_views = FORM_SERVER_VIEWS if kind.directives else "SX"
             async_views = header_views if kind.directives else facts.eff[i]
-            if any(k in server_views and (pending_directives.get(k) not in ASYNC_FORM_OK if kind.directives
-                                          else pending_directives.get(k) in ASYNC_SERVER_BAD)
-                   for k in async_views or ()):
+            if any(kind.forbids_async(k, pending_directives.get(k)) for k in async_views or ()):
                 facts.async_bad.append(i)
         elif t.text == "(":
             prev = toks[i - 1] if i else None
@@ -727,8 +720,8 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
 
 def _module_rules(add, toks, kind, views, pre_at, facts: _TokenFacts):
     for i in facts.async_bad:
-        add(toks[i], "B007", "Асинх в методе, который компилируется на сервере — 1С: «Недопустимое объявление "
-                             "асинхронной процедуры или функции»; Асинх — только клиентский код (&НаКлиенте)")
+        add(toks[i], "B007", "Недопустимое объявление асинхронной процедуры или функции "
+                             "в серверном коде или внешнем соединении")
     for i in _rethrow_outside_handler(toks, facts.stmt_start, pre_at):
         add(toks[i], "B008", RETHROW_MESSAGE)
     for i in facts.misplaced_var:

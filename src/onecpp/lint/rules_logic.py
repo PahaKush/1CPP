@@ -3,7 +3,7 @@
 
 """Логические правила: общая ячейка (W301), использование переменных (W304, W305, W307), бесконечный цикл (W306),
 элемент в параметр по ссылке (W310), переменная вложенного цикла (W317), повторы (W318, W321), условия по значениям
-(W325), перезапись без чтения (W322), результат отдельным оператором (W316), async с серверной директивой (W319),
+(W325), перезапись без чтения (W322), результат отдельным оператором (W316), async на сервере (W319),
 устаревший метод (W314), регистр имени (W309), ИнформацияОбОшибке вне обработчика (W335) и переносимость в OneScript
 (I403–I406) — примесь Analyzer."""
 
@@ -15,7 +15,7 @@ from functools import partial
 
 from .. import runtime as rt
 from ..ast_utils import CALLS, LOOPS, byref_cells, directive_key, eval_touched, walk
-from ..context import NO_CONTEXT_DIRECTIVES, VIEW_SYMBOLS
+from ..context import CONTEXT_OPTIONS, NO_CONTEXT_DIRECTIVES, VIEW_SYMBOLS
 from ..lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from ..nodes import (
     ACCESSES,
@@ -61,9 +61,9 @@ from ..platform_data import (
     preserves_args,
     stable_global_result,
 )
+from ..preproc import guard_active
 from ..semantic import method_callable_modes, method_modes, sees_var, site_active
 from .common import (
-    ASYNC_SERVER_DIRECTIVES,
     COLLECTIONS,
     MUTATORS,
     Scope,
@@ -844,22 +844,25 @@ class LogicRules:
                     self.add("W336", call, f"для {call.name} обработчик «{wrong_size[id(arg)]}» должен принимать "
                                            "ровно два параметра, включая необязательные")
 
-    # ----- W319: async fn с серверной директивой -----
+    # ----- W319: асинхронные методы на сервере -----
 
     def async_rules(self) -> None:
         for m in self.module.methods:
             if not m.is_async:
                 continue
-            if self.context is not None and self.context.form:
-                # В форме объявление без директивы серверное. Заголовок под #Если Клиент
-                # может быть виден на клиенте, хотя сервер вообще не компилирует этот метод.
-                if m.directive and directive_key(m.directive) not in ASYNC_SERVER_DIRECTIVES:
-                    continue
-                if any(k == "S" for k, _ in method_modes(self.module, m, self.context, True)):
+            ctx = self.context_of(m)
+            side = directive_key(m.directive) if m.directive else None
+            if ctx is not None:
+                kind = ctx.module_kind()
+                symbols = ctx.view_symbols(m)
+                mode = next((k for k in kind.modes or () if kind.forbids_async(k, side)
+                             and guard_active(m.preproc, symbols[k])), None)
+                if mode:
                     label = f"с &{m.directive}" if m.directive else "без директивы"
-                    self.add("W319", m, f"асинхронный метод {label} в форме компилируется на сервере, "
+                    where = "во внешнем соединении" if mode == "X" else "на сервере"
+                    self.add("W319", m, f"асинхронный метод {label} компилируется {where}, "
                                         "где 1С отклоняет такое объявление")
-            elif m.directive and directive_key(m.directive) in ASYNC_SERVER_DIRECTIVES:
+            elif side and CONTEXT_OPTIONS["form"].forbids_async("S", side):
                 self.add("W319", m, f"async fn с &{m.directive}: в модуле формы 1С не компилирует («Недопустимое "
                                     f"объявление асинхронной процедуры или функции»), в общем модуле с &НаСервере — "
                                     f"тоже, на сервере и во внешнем соединении (с «…БезКонтекста» метода там нет ни в "

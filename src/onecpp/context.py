@@ -82,6 +82,16 @@ class ModuleKind:
     def methods_only(self) -> bool:
         return self.common or self.command or self.manager_methods_only
 
+    def forbids_async(self, mode: str, side: str | None) -> bool:
+        """Проверка заголовка Асинх в одном активном виде (W319 и B007)."""
+        if not self.directives:
+            return mode in ("S", "X") and side in (None, "насервере")
+        if mode not in FORM_SERVER_VIEWS:
+            return False
+        if self.command:
+            return side in (None, "насервере", "наклиентенасервере")
+        return side not in ("наклиенте", "наклиентенасервере")
+
     def view_symbols(self, annotations=()):
         return view_symbols(self.directives, self.command, compile_side(annotations))
 
