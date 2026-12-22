@@ -231,15 +231,14 @@ class Types:
             ctx = self.context_of(scope.method)
             if not ctx or not ctx.common_result:
                 continue
-            hidden = (self.vars_of(scope.method) | self.outer_of(scope.method) | scope.shadow
-                      | self.direct_writes(scope.body) | linked)
+            shadow = scope.module_vars | scope.shadow
+            hidden = shadow | scope.outer | self.direct_writes(scope.body) | linked
             # Эффекты методов вычисляются позже, пока исключаем возможные записи по ссылке.
             hidden.update(cell.name.lower() for call in scope.nodes if isinstance(call, (FuncCall, MethodCall))
                           for arg in call.args for cell in byref_cells(arg) if isinstance(cell, VarRef))
             modes = method_modes(self.module, scope.method, ctx, ctx.form, for_checks=False)
-            self.external_types.update(metadata_results(scope.body, scope.nodes, ctx,
-                                                        self.vars_of(scope.method) | scope.shadow,
-                                                        "".join(k for k, _ in modes), self.variants))
+            self.external_types.update(metadata_results(scope.body, scope.nodes, ctx, shadow,
+                                                        "".join(k for k, _ in modes), self.variants, local=scope.declared))
             for n in scope.nodes:
                 if isinstance(n, MethodCall) and isinstance(n.obj, VarRef):
                     mod = n.obj.name.lower()

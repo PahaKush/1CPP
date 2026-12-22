@@ -237,7 +237,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
             shadow = {p.name.lower() for p in method.params} if method else set()
             shadow.update(module_vars)
             shadow.update(local)
-            external.update(metadata_results(body, nodes, config, shadow, checked, own))
+            external.update(metadata_results(body, nodes, config, shadow, checked, own, local=local))
             hidden = params | shadow
             hidden.update(n.target.name.lower() for n in nodes
                           if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name))

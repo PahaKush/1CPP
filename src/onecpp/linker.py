@@ -29,7 +29,6 @@ from .nodes import (
     MethodCall,
     Module,
     Node,
-    UndefLit,
     VarRef,
 )
 from .parser import parse
@@ -42,11 +41,11 @@ from .semantic import (
     check_methods_only,
     coexists,
     is_suppressed,
+    method_call_error,
     method_modes,
     method_table,
     method_variants,
     prepare,
-    required_args,
     resolve_calls,
     site_active,
 )
@@ -272,6 +271,9 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                     return replace(node, name=f"{name}{SEPARATOR}{call.own[0].name}", platform_name=call.platform_name)
                 if isinstance(node, MethodCall) and isinstance(node.obj, VarRef) \
                         and node.obj.name.lower() in calls_modules and id(node.obj) in visible:
+                    # Этот узел — получатель вызова, даже если его не удалось
+                    # связать с экспортом. Ниже запрещаем только модуль как значение.
+                    visible.discard(id(node.obj))
                     target = _key(names, node.obj.name)
                     # варианты метода из веток #Если: экспортный может быть не в каждой (Экспорт — у варианта); в счёт —
                     # те, с которыми вызов может оказаться в одном виде компиляции
@@ -285,7 +287,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                         modes = _target_modes(active, ctx, target, dest)
                         if not modes:
                             # Ветка выключена либо модуль недоступен (E100 по исходнику).
-                            return _at(MethodCall(_at(UndefLit(), node), node.method, node.args), node)
+                            return node
                         found = [v for v in every if any(k in modes for k, _ in method_modes(
                             parsed[target], v, dest, dest.directives_split, for_checks=False))]
                     exported = [m for m in found if m.export]
@@ -330,17 +332,17 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                     if missing or (for_check and contexts):
                         # После склейки виды исходных модулей теряются. Проверяем каждый доступный экспорт
                         # здесь, пока известны обе стороны вызова, а также перед подменой отсутствующего метода.
+                        statement = (node.line, node.col, node.method.lower()) in stmt_calls
                         for v in exported:
-                            if not v.is_func and (node.line, node.col, node.method.lower()) not in stmt_calls:
-                                raise LinkError(name, f"Обращение к процедуре {target}.{node.method} как к функции",
-                                                node.line, node.col)
-                            if not required_args(v) <= len(node.args) <= len(v.params):
-                                many = len(node.args) > len(v.params)
-                                raise LinkError(name, f"{'Слишком много' if many else 'Недостаточно'} фактических "
-                                                      f"параметров в вызове {target}.{node.method}", node.line, node.col)
+                            error = method_call_error(v, len(node.args), statement=statement,
+                                                      qualified=f"{target}.{node.method}")
+                            if error:
+                                raise LinkError(name, error, node.line, node.col)
                     if missing:
                         if for_check:
-                            return _at(MethodCall(_at(UndefLit(), node), node.method, node.args), node)
+                            # Вызов уже проверен при склейке. Сохраняем имя модуля
+                            # и аргументы, не подставляя фиктивное значение получателя.
+                            return node
                         return _at(MethodCall(_at(FuncCall("ИнформацияОбОшибке", []), node), node.method, node.args),
                                    node)
                     return _at(FuncCall(f"{target}{SEPARATOR}{exported[0].name}", node.args, exported_only=True), node)

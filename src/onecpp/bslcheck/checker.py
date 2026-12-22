@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections.abc import Container
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise
@@ -38,6 +39,7 @@ from ..platform_data import (
     CATALOG_MANAGER_SIGNATURES,
     EXTENSION_ANNOTATIONS,
     MANY_ARGS,
+    available_in,
     common_value_modes,
     module_var_conflict,
     platform_context,
@@ -425,6 +427,17 @@ def _brackets(toks: list[Tok], pre_at: dict[int, list[str]]) -> tuple[dict[int, 
     return groups, opening
 
 
+@dataclass(frozen=True, slots=True)
+class _LocalMethod:
+    modes: str
+    shared: str
+    signature: tuple[str, int, int, bool]
+
+    def uncovered(self, current: str, without_context: Container[str]) -> str:
+        """Виды вызова, где остаётся поиск в глобальном контексте."""
+        return "".join(k for k in current if k not in (self.shared if k in without_context else self.modes))
+
+
 @dataclass(slots=True)
 class _TokenFacts:
     """Объявления, видимость и границы выражений одной проекции BSL."""
@@ -443,8 +456,8 @@ class _TokenFacts:
     new_close: set[int] = field(default_factory=set)
     parenthesized_targets: set[int] = field(default_factory=set)
     invalid_targets: set[int] = field(default_factory=set)
-    defined: set[str] = field(default_factory=set)
-    signatures: dict[str, tuple[str, str, tuple[str, int, int, bool] | None]] = field(default_factory=dict)
+    # None — своё имя, но однозначной сигнатуры нет.
+    methods: dict[str, _LocalMethod | None] = field(default_factory=dict)
     module_vars: dict[str, tuple[set[str], set[str]]] = field(default_factory=dict)
     conflicts: set[int] = field(default_factory=set)
     without_module_vars: dict[int, set[str]] = field(default_factory=dict)
@@ -606,24 +619,25 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                         if k in "TWS":
                             reports.sides.append((token.low, k, sides[k], token))
                 facts.name_pos[name] = True
-                if hidden:
-                    reports.hidden_form_methods.setdefault(token.low, set()).update(active)
-                else:
-                    facts.defined.add(token.low)
                 # Заголовок проверяется до выбора стороны тела метода.
                 header = _method_header(toks, views, name, views[i], module_views, bool(pre_at))
                 header.scopes = header_scopes({k: sides[k] for k in facts.declaration_modes[i] or ""}, kind.directives)
                 facts.headers[i] = header
                 # Полная проекция уже отобрала ветви заголовка и вызова. При неопределённом
                 # условии или конфликте одноимённых методов не выбираем сигнатуру наугад.
-                if not pre_at and not hidden:
+                if hidden:
+                    reports.hidden_form_methods.setdefault(token.low, set()).update(active)
+                elif pre_at:
+                    facts.methods[token.low] = None
+                else:
                     callable_here = body_views
                     if kind.directives and not kind.command and "S" in active:
                         callable_here += "".join(k for k in active if k in "TW" and
                                                  sides[k] in ("насервере", "насерверебезконтекста"))
                     sig = header.signature(toks, t.low in ("function", "функция"))
                     shared = "".join(k for k in callable_here if sides[k] in NO_CONTEXT_DIRECTIVES)
-                    facts.signatures[token.low] = callable_here, shared, None if token.low in facts.signatures else sig
+                    local = _LocalMethod(callable_here, shared, sig) if sig else None
+                    facts.methods[token.low] = None if token.low in facts.methods else local
                     if (kind.directives and not kind.command and "S" in active
                             and server_header_visible(sides["S"], command=False)):
                         reports.remote[token.low] = (None if token.low in reports.remote else sig, "S" in shared)
@@ -826,7 +840,7 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
                 toks, i, branch_next(i + 1, n, pre_at)):
             add(t, "B010", f"нет «;» после «{t.text}» перед оператором — 1С: «Ожидается символ ';'»; без «;» — "
                            "только перед концом блока")
-        if t.kind == "ident" and nx is not None and nx.text == "(" and not after_dot and t.low not in facts.defined:
+        if t.kind == "ident" and nx is not None and nx.text == "(" and not after_dot and t.low not in facts.methods:
             first = i + 2 < n and toks[i + 2].text == ","
             group = facts.groups[i + 1]
             if group.skip and not group.branches and builtin_rejects_skip(t.low, first=first, count=group.commas + 1):
@@ -932,13 +946,18 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
         sig = CATALOG_MANAGER_SIGNATURES.get(t.low) if kind.catalog_manager or kind.contexts is None else None
         current = facts.declaration_modes[i]
         shared = facts.without_module_vars.get(facts.method_of[i], ())
-        if t.low in facts.defined:
-            active, visible_shared, local = facts.signatures.get(t.low, ("", "", None))
-            if not local or not current or facts.method_of[i] in facts.with_both_sides:
+        if t.low in facts.methods:
+            local = facts.methods[t.low]
+            if local is None or not current or facts.method_of[i] in facts.with_both_sides:
                 return
-            if any(k in (visible_shared if k in shared else active) for k in current):
-                _signature_rule(add, t, i, local, facts.stmt_start[i], toks, facts.groups[i + 1])
+            uncovered = local.uncovered(current, shared)
+            if uncovered != current:
+                _signature_rule(add, t, i, local.signature, facts.stmt_start[i], toks, facts.groups[i + 1])
+            if not uncovered:
                 return
+            current = uncovered
+            if where:
+                where = _declaration_modes(where, current)
             # Одноимённый метод другой стороны не скрывает вызов платформы здесь.
             if t.low not in ctx_data.methods and sig is None and (not kind.directives or kind.command):
                 return
@@ -947,10 +966,12 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
         info = ctx_data.methods.get(t.low) if sig is None else None
         if info is not None:
             _context_rule(add, t, where, info[1], "m")
+            if t.low in facts.methods and not any(available_in(info[1], k) for k in current):
+                return
         sig = sig or platform_signatures().get(t.low)
         if t.low in ("дата", "date"):
             sig = ("Дата", DATE_ARITIES[0], DATE_ARITIES[-1], True)
-        compiled = facts.declaration_modes[i] != ""
+        compiled = current != ""
         if sig is not None and (compiled or t.low in BUILTIN_EXPRESSION_ONLY):
             _signature_rule(add, t, i, sig, facts.stmt_start[i], toks, facts.groups[i + 1])
         elif sig is None and info is None and compiled and (near := _nearest(t.low, "m")):

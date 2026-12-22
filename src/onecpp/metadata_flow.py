@@ -17,7 +17,7 @@ _PROPS = (b.Prop, c.PropAccess)
 _ASSIGN = (b.Assign, c.AssignStmt)
 
 
-def metadata_results(body, nodes, ctx, shadow, active, own):
+def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
     """Однократные прямые присваивания. Имена с возможной заменой исключаем целиком."""
     if not ctx.metadata_member or not active:
         return {}
@@ -51,8 +51,11 @@ def metadata_results(body, nodes, ctx, shadow, active, own):
                 elif isinstance(arg, (b.Tern, c.Ternary)):
                     args.extend((arg.then, arg.other))
 
+    # Локальная Перем скрывает одноимённый реквизит или коллекцию менеджеров,
+    # но её собственный тип можно установить по единственной прямой записи.
     hidden = shadow | writes | blocked
     known = {key: t for key, t in roots.items() if key not in hidden}
+    blocked.update((shadow | ctx.outer_names) - local)
     cache = {}
     results = {}
 
@@ -74,7 +77,7 @@ def metadata_results(body, nodes, ctx, shadow, active, own):
     for n in nodes:
         if isinstance(n, _ASSIGN) and isinstance(n.target, _NAMES):
             name = n.target.name.lower()
-            if name not in blocked and name not in shadow and name not in ctx.outer_names:
+            if name not in blocked:
                 value = n.value if isinstance(n, b.Assign) else n.expr
                 if t := infer(value):
                     known[name] = t

@@ -108,6 +108,22 @@ def required_args(m: FuncDecl) -> int:
     return max((i + 1 for i, p in enumerate(m.params) if p.default is None), default=0)
 
 
+def _arity_error(name: str, count: int, required: int, total: int) -> str | None:
+    if required <= count <= total:
+        return None
+    reason = "Недостаточно" if count < required else "Слишком много"
+    return f"{reason} фактических параметров в вызове {name}"
+
+
+def method_call_error(method: FuncDecl, count: int, *, statement: bool, qualified: str | None = None) -> str | None:
+    """Проверка одного выбранного метода. Место вызова и ветку знает вызывающий проход."""
+    if not method.is_func and not statement:
+        if qualified is not None:
+            return f"Обращение к процедуре {qualified} как к функции"
+        return f"Процедура {method.name} не может быть вызвана как функция"
+    return _arity_error(qualified or method.name, count, required_args(method), len(method.params))
+
+
 def check_methods_only(module: Module, context: ModuleContext | None = None) -> None:
     """B015. Состав модуля с учётом активных веток."""
     kind = context.module_kind() if context is not None else None
@@ -377,18 +393,12 @@ def check_calls(module: Module, table: dict[str, FuncDecl], context: ModuleConte
             if n.name.lower() in ("дата", "date") and len(n.args) not in DATE_ARITIES:
                 raise CompileError(f"{n.name} — 1, 3 или 6 аргументов: строка или дата; год, месяц, день; и час, минута, "
                                    f"секунда (в 1С — «Ожидается символ ','»)", n.line, n.col)
-            if sig is not None and len(n.args) > sig[2]:
-                raise CompileError(f"Слишком много фактических параметров в вызове {n.name}", n.line, n.col)
-            if sig is not None and len(n.args) < sig[1]:
-                raise CompileError(f"Недостаточно фактических параметров в вызове {n.name}", n.line, n.col)
+            if sig is not None and (error := _arity_error(n.name, len(n.args), sig[1], sig[2])):
+                raise CompileError(error, n.line, n.col)
         for v in vs:
-            where = f" (вариант под {guard_text(v.preproc)})" if len(vs) > 1 else ""
-            if not v.is_func and id(n) not in stmt_calls:
-                raise CompileError(f"Процедура {v.name} не может быть вызвана как функция{where}", n.line, n.col)
-            if len(n.args) > len(v.params):
-                raise CompileError(f"Слишком много фактических параметров в вызове {v.name}{where}", n.line, n.col)
-            if len(n.args) < required_args(v):
-                raise CompileError(f"Недостаточно фактических параметров в вызове {v.name}{where}", n.line, n.col)
+            if error := method_call_error(v, len(n.args), statement=id(n) in stmt_calls):
+                where = f" (вариант под {guard_text(v.preproc)})" if len(vs) > 1 else ""
+                raise CompileError(error + where, n.line, n.col)
 
 
 W100_TEXT = (
