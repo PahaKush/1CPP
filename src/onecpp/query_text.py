@@ -84,12 +84,8 @@ def _projection_sources(tokens):
     for start in starts:
         if start >= len(tokens):
             continue
-        if tokens[start] == "()" or tokens[start].startswith("&"):
-            path = ()
-            alias = _source_alias(tokens, start + 1, "")
-        else:
-            path, alias, _ = _source(tokens, start, {})
-        names = {path, (alias,)} if alias else set()
+        path, prefix, _ = _source(tokens, start, {})
+        names = {prefix} if prefix else set()
         if len(starts) == 1:
             names.add(())
         folder = QUERY_FOLDERS.get(path[0]) if len(path) >= 2 else None
@@ -103,8 +99,13 @@ def _projection_sources(tokens):
     return prefixes
 
 
+def _field_prefix(path, prefixes):
+    """Имя источника занимает начало пути. Хотя бы один сегмент остаётся полем."""
+    return max((p for p in prefixes if len(p) < len(path) and path[:len(p)] == p), key=len, default=())
+
+
 def _field_names(path, prefixes):
-    prefix = max((p for p in prefixes if len(p) < len(path) and path[:len(p)] == p), key=len, default=())
+    prefix = _field_prefix(path, prefixes)
     fields = QUERY_STANDARD.get(prefixes.get(prefix), {})
     pairs = [fields.get(t, (t, t)) for t in path[len(prefix):]]
     return "".join(p[0] for p in pairs), "".join(p[1] for p in pairs)
@@ -274,24 +275,36 @@ def parse_text(text, report):
     return (params, statements) if statements else None
 
 
-def _source(tokens, start, groups):
-    if start >= len(tokens) or not tokens[start].isidentifier():
-        return (), "", None
+def _read_path(tokens, start):
     path = [tokens[start]]
     i = start + 1
     while i + 1 < len(tokens) and tokens[i] == "." and tokens[i + 1].isidentifier():
         path.append(tokens[i + 1])
         i += 2
-    args = groups.get(i)
-    i += int(tokens[i:i + 1] == ["()"])
-    return tuple(path), _source_alias(tokens, i, path[-1]), args
+    return tuple(path), i
 
 
-def _source_alias(tokens, i, default):
+def _source(tokens, start, groups):
+    """Путь к схеме, видимое имя источника и аргументы виртуальной таблицы."""
+    if start >= len(tokens):
+        return (), (), None
+    if tokens[start] == "()" or tokens[start].startswith("&"):
+        path, i, args = (), start + 1, None
+    elif tokens[start].isidentifier():
+        path, i = _read_path(tokens, start)
+        args = groups.get(i)
+        i += int(tokens[i:i + 1] == ["()"])
+    else:
+        return (), (), None
+    alias = _source_alias(tokens, i)
+    return path, (alias,) if alias else path, args
+
+
+def _source_alias(tokens, i):
     if tokens[i:i + 1] == ["как"]:
-        return tokens[i + 1] if i + 1 < len(tokens) else default
+        return tokens[i + 1] if i + 1 < len(tokens) else ""
     stops = _END | _JOIN | {"по"}
-    return tokens[i] if i < len(tokens) and tokens[i].isidentifier() and tokens[i] not in stops else default
+    return tokens[i] if i < len(tokens) and tokens[i].isidentifier() and tokens[i] not in stops else ""
 
 
 def exact_source(text, name):
@@ -374,28 +387,36 @@ def _turnover_fields(args):
     return _AUTO_FIELDS | _PERIOD | _RECORDER | _LINE
 
 
-def _field_head(tokens, i, alias):
-    return (tokens[i] == alias and tokens[i + 1] == "."
-            and (not i or _keyword(tokens, i - 1) not in (".", "ссылка", "refs")))
+def _qualified_fields(tokens, prefixes, starts=()):
+    """Источник, первое поле и следующий токен. Пропускаем объявления и имена типов."""
+    for i in range(len(tokens) - 2):
+        if tokens[i + 1] != "." or i in starts or not tokens[i].isidentifier():
+            continue
+        if i and _keyword(tokens, i - 1) in (".", "ссылка", "refs"):
+            continue
+        path, _ = _read_path(tokens, i)
+        prefix = _field_prefix(path, prefixes)
+        if prefix:
+            j = i + 2 * len(prefix)
+            yield prefix, tokens[j], tokens[j + 1] if j + 1 < len(tokens) else ""
 
 
 def _filter_names(tokens):
     for i, t in enumerate(tokens[:-1]):
-        if (i and tokens[i - 1] in {"где", "и", "или", "and", "or", ","}
+        if (i and tokens[i - 1] in {"где", "имеющие", "и", "или", "and", "or", ","}
                 and t.isidentifier() and t not in _LITERALS and tokens[i + 1] in {"=", "<", ">"}):
             yield t
 
 
-def _unknown_fields(tokens, starts, alias, fields, args, report):
-    used = {tokens[i + 2] for i in range(len(tokens) - 2)
-            if i not in starts and _field_head(tokens, i, alias) and tokens[i + 2].isidentifier()}
-    if len(starts) == 1:
+def _unknown_fields(tokens, single, prefix, references, fields, args, report):
+    used = set(references.get(prefix, ()))
+    if single:
         used.update(_projection_names(tokens))
         used.update(_filter_names(tokens))
     if args:
         used.update(_filter_names(list(top_level(args))))
     for name in sorted(used - fields):
-        report("W807", f"поля {name} нет в XML источника {alias}")
+        report("W807", f"поля {name} нет в XML источника {'.'.join(prefix)}")
 
 
 def inspect_statement(stmt, lookup, style, report):
@@ -403,9 +424,15 @@ def inspect_statement(stmt, lookup, style, report):
     ts = list(top_level(stmt.tokens, groups))
     if ts[0] != "выбрать" or _position(ts, "объединить") < len(ts):
         return
-    sources = list(_source_starts(ts))
+    sources = {i: _source(ts, i, groups) for i in _source_starts(ts)}
+    prefixes = {prefix for _, prefix, _ in sources.values() if prefix}
+    references = {}
+    if lookup:
+        for prefix, name, _ in _qualified_fields(ts, prefixes, sources):
+            references.setdefault(prefix, set()).add(name)
     where = _clause(ts, "где")
     if style:
+        filters = list(_qualified_fields(where, prefixes))
         projection = _clause(ts, "выбрать")
         if any(t == "*" and (not i or projection[i - 1] in (",", ".", "различные", "разрешенные"))
                for i, t in enumerate(projection)):
@@ -419,20 +446,22 @@ def inspect_statement(stmt, lookup, style, report):
                 on = False
             elif joined and token == "по":
                 on = True
-            if on and token == "." and i >= 2 and ts[i - 2] == ".":
-                report("W904", "в условии соединения ПО есть разыменование ссылки")
-                break
-    for start in sources:
-        table, alias, args = _source(ts, start, groups)
+            if on and token == "." and i and (i < 2 or ts[i - 2] != "."):
+                # Идём от первой точки. У источника без псевдонима имя само может содержать точки.
+                path, _ = _read_path(ts, i - 1)
+                if len(path) > 2 and path[:-1] not in prefixes:
+                    report("W904", "в условии соединения ПО есть разыменование ссылки")
+                    break
+    single = len(sources) == 1
+    for start, (table, prefix, args) in sources.items():
         if style and ts[start - 1] == "соединение":
             if args is not None or ts[start:start + 1] == ["()"]:
                 report("W903", "соединение с подзапросом или виртуальной таблицей")
             left = "левое" in ts[max(0, start - 3):start - 1]
             if left and not set(where) & {"или", "or"} and any(
-                _field_head(where, i, alias) and where[i + 3] in ("=", ">", "<", "в", "in")
-                for i in range(len(where) - 3)
+                source == prefix and op in ("=", ">", "<", "в", "in") for source, _, op in filters
             ):
-                report("W901", f"отбор по {alias} в ГДЕ может исключить строки без пары после левого соединения")
+                report("W901", f"отбор по {'.'.join(prefix)} в ГДЕ может исключить строки без пары после левого соединения")
         if not lookup or len(table) < 2:
             continue
         schema = lookup(table)
@@ -443,12 +472,11 @@ def inspect_statement(stmt, lookup, style, report):
             if (len(table) == 3 and table[0] in ("регистрнакопления", "accumulationregister")
                     and table[2] in ("обороты", "turnovers", "остаткииобороты", "balanceandturnovers")):
                 fields = fields | _turnover_fields(args)
-            single = len(sources) == 1
-            _unknown_fields(ts, sources, alias, fields, args, report)
+            _unknown_fields(ts, single, prefix, references, fields, args, report)
             if single and table[-1] in ("остатки", "balance"):
                 _balance_check(stmt, where, dims, balances, report)
-            if style and args is not None and any(
-                t in dims and (single or i >= 2 and _field_head(where, i - 2, alias))
-                for i, t in enumerate(where)
+            if style and args is not None and (
+                any(source == prefix and name in dims for source, name, _ in filters)
+                or single and any(t in dims and not _name_position(where, i) for i, t in enumerate(where))
             ):
                 report("W902", "проверьте перенос отбора по измерению в параметры виртуальной таблицы")

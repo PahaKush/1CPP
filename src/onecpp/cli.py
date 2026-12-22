@@ -18,7 +18,7 @@ check принимает --style, --audit и --performance. Для провер�
 выберите --queries или --query-style с дополнительными рекомендациями.
 --config ВЫГРУЗКА задаёт каталог XML для bsl, check, bslcheck и run в эмуляторе.
 bsl и check проверяют имена и вызовы по данным конфигурации (E100, E101).
-Для check и run укажите --metadata-extension ВЫГРУЗКА для каждого расширения.
+Для check, bslcheck и run укажите --metadata-extension ВЫГРУЗКА для каждого расширения.
 
 --extern ФАЙЛ — имена глобального контекста конфигурации, которых нет среди
 проверяемых модулей: общие модули на BSL (МойОбщийМодуль), Перем … Экспорт
@@ -311,14 +311,14 @@ def _module_tree(root: Path, suffix: str) -> list[Path]:
     return sorted(files)
 
 
-def _bslcheck(paths: list[str], context: str, config: str | None = None, *,
+def _bslcheck(paths: list[str], context: str, config: str | None = None, *, extensions=(),
               queries: bool = False, query_style: bool = False) -> int:
     """Проверка файлов BSL и вложенных каталогов."""
     from .bslcheck import check_file
     from .configuration import bsl_module_context, context_kind, read_configuration
 
     try:
-        cfg = read_configuration(config) if config else None
+        cfg = read_configuration(config, extensions=extensions) if config else None
     except (OSError, ValueError) as e:
         _error(f"--config: {e}")
         return 2
@@ -462,14 +462,14 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--config", metavar="ВЫГРУЗКА",
                        help="выгрузка конфигурации: неизвестные имена и вызовы — ошибки E100/E101 "
                             "(модуль — по имени файла, Имя, Documents.Имя.ObjectModule…)")
-    for parser in (p_run, p_chk):
-        parser.add_argument("--metadata-extension", action="append", default=[], metavar="ВЫГРУЗКА",
-                            help="добавить имена объектов расширения к --config (можно повторить)")
     p_bslchk = sub.add_parser("bslcheck", help="проверить синтаксис, имена и обращения к известным типам в BSL")
     p_bslchk.add_argument("paths", nargs="+", metavar="ПУТЬ", help="модуль .bsl или каталог выгрузки")
     p_bslchk.add_argument("--context", choices=["auto", "server", "client", "extconn", "form", "object"], default="auto",
                           help="контекст модуля; auto — по пути в выгрузке (модуль формы, объекта, общий модуль…)")
     p_bslchk.add_argument("--config", metavar="ВЫГРУЗКА", help="XML для проверки типов, запросов и текста расширений (W338)")
+    for parser in (p_run, p_chk, p_bslchk):
+        parser.add_argument("--metadata-extension", action="append", default=[], metavar="ВЫГРУЗКА",
+                            help="добавить метаданные расширения к --config (можно повторить)")
     p_bslchk.add_argument("--query-style", action="store_true", help="проверить запросы и их стиль (W8xx, W9xx)")
     p_bslchk.add_argument("--queries", action="store_true", help="проверить постоянные тексты запросов (W8xx)")
     p_from = sub.add_parser("frombsl", help="перевести модуль 1С (.bsl) на 1C++")
@@ -499,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         a = ap.parse_args(argv)
-    if a.command in ("run", "check") and a.metadata_extension and not a.config:
+    if a.command in ("run", "check", "bslcheck") and a.metadata_extension and not a.config:
         _error("Для --metadata-extension нужна основная конфигурация --config")
         return 2
     if a.command == "run" and a.args and not a.entry:
@@ -507,7 +507,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if a.command == "bslcheck":
-        return _bslcheck(a.paths, a.context, a.config, queries=a.queries, query_style=a.query_style)
+        return _bslcheck(a.paths, a.context, a.config, extensions=a.metadata_extension,
+                         queries=a.queries, query_style=a.query_style)
     if a.command == "frombsl":
         return _frombsl(a.file, a.output)
     path = a.file

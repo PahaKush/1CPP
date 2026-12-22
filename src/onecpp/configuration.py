@@ -274,6 +274,15 @@ class Configuration:
         """Только виды с полным перечнем объектов во всех подключённых выгрузках."""
         return _type_inventory(self.path, self.extensions)
 
+    def query_fields(self, table):
+        if self.extensions and len(table) in (2, 3) and (folder := QUERY_FOLDERS.get(table[0])):
+            names = self.type_inventory.get(folder)
+            if names is None:
+                return None
+            if table[1] not in names:
+                return False
+        return _query_fields(self.path, table, self.extensions)
+
     @cached_property
     def server_calls(self):
         """Серверные общие модули, видимые клиенту только за счёт ВызовСервера."""
@@ -753,29 +762,44 @@ def _resource_suffixes(part, register_type):
 
 
 @lru_cache(maxsize=2048)
-def _query_fields(root, table):
-    """False — нет в списке основной конфигурации, None — неизвестная схема или неполная выгрузка."""
+def _query_fields(root, table, extensions=()):
+    """False — отсутствие доказано, None — неизвестная схема или неполная выгрузка."""
     folder = QUERY_FOLDERS.get(table[0])
     if not folder or len(table) not in (2, 3):
         return None
-    names, _ = _metadata_objects(root, folder)
-    name = names.get(table[1])
-    if not name:
-        listed = _query_index(root, folder[:-1])
+    roots = (root, *extensions)
+    objects = []
+    children = []
+    for path in roots:
+        name = _metadata_objects(path, folder)[0].get(table[1])
+        if not name:
+            continue
+        xml = _xml_root(path / folder / f"{name}.xml")
+        if xml is None or not len(xml):
+            return None
+        items = _child(xml[0], "ChildObjects")
+        if items is None:
+            return None
+        objects.append(xml[0])
+        children.extend(items)
+    family = FAMILIES[folder].en
+    if not objects:
+        listed = _query_index(root, family)
         return False if listed and table[1] not in listed else None
-    xml = _xml_root(root / folder / f"{name}.xml")
-    if xml is None or not len(xml):
-        return None
-    children = _child(xml[0], "ChildObjects")
-    if children is None:
-        return None
-    qualified = f"{FAMILIES[folder].en}.{name}".lower()
+
+    def property_value(key):
+        # У заимствованного регистра расширение может не повторять свойства основы.
+        values = {obj.findtext(f"./{{*}}Properties/{{*}}{key}", "").strip() for obj in objects}
+        values.discard("")
+        return values.pop() if len(values) == 1 else None
+
+    qualified = f"{family}.{table[1]}".lower()
     part = table[2] if len(table) == 3 else None
     suffixes = ()
     if part and folder == "AccumulationRegisters":
         if part not in _ACCUMULATION:
             return False if part in _SLICES else None
-        register_type = xml[0].findtext("./{*}Properties/{*}RegisterType", "").strip()
+        register_type = property_value("RegisterType")
         if register_type not in ("Balance", "Turnovers"):
             return None
         if part not in _TURNOVERS and register_type == "Turnovers":
@@ -784,27 +808,31 @@ def _query_fields(root, table):
     elif part and folder == "InformationRegisters":
         if part not in _SLICES:
             return False if part in _ACCUMULATION else None
-        period = xml[0].findtext("./{*}Properties/{*}InformationRegisterPeriodicity", "").strip()
+        period = property_value("InformationRegisterPeriodicity")
         if not period:
             return None
         if period == "Nonperiodical":
             return False
     if part and folder in ("Catalogs", "Documents"):
-        section = next((el for el in children if _local(el) == "TabularSection"
-                        and el.findtext("./{*}Properties/{*}Name", "").strip().lower() == table[2]), None)
-        if section is None:
-            if table[2] in ("изменения", "changes"):
-                objects = _exchange_objects(root)
-                if objects is None or qualified in objects:
-                    return None
+        sections = [el for el in children if _local(el) == "TabularSection"
+                    and el.findtext("./{*}Properties/{*}Name", "").strip().lower() == part]
+        if not sections:
+            if part in ("изменения", "changes"):
+                for path in roots:
+                    exchanged = _exchange_objects(path)
+                    if exchanged is None or qualified in exchanged:
+                        return None
             return False
-        children = _child(section, "ChildObjects")
-        if children is None:
-            return None
+        children = []
+        for section in sections:
+            columns = _child(section, "ChildObjects")
+            if columns is None:
+                return None
+            children.extend(columns)
         fields = set(QUERY_STANDARD["TabularSection"])
     else:
         fields = set() if suffixes else set(QUERY_STANDARD[folder])
-        fields.update(key for key, (default, content) in _query_common_attributes(root).items()
+        fields.update(key for path in roots for key, (default, content) in _query_common_attributes(path).items()
                       if content.get(qualified, default))
         fields.update({"представление", "presentation"})
     dims = set()
@@ -814,6 +842,9 @@ def _query_fields(root, table):
         if not key:
             continue
         tag = _local(item)
+        if tag == "Attribute" and suffixes:
+            # Собственные реквизиты регистра накопления доступны только в записях.
+            continue
         if tag == "Resource" and suffixes:
             derived = {key + suffix for suffix in suffixes}
             fields.update(derived)
@@ -1218,7 +1249,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     return ModuleContext(kind_modes, names, form, title, callable_names, base, functions, config_names, directed, kind,
                          own, frozenset(app_modes), handlers, app_var_modes=app_modes,
                          script_variant=cfg.script_variant,
-                         query_fields=partial(_query_fields, cfg.path),
+                         query_fields=cfg.query_fields,
                          server_calls=cfg.server_calls,
                          attribute_types=attributes, metadata_member=partial(metadata_member, cfg),
                          common_result=partial(common_result, cfg),
