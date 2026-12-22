@@ -414,8 +414,8 @@ class Printer:
         elif isinstance(s, Continue):
             self.out.append(pad + "Продолжить;")
         elif isinstance(s, Raise):
-            if s.args is not None:
-                self.emit(pad + f"ВызватьИсключение({self.call_args(s.args, s.lp, level)});")
+            if (args := s.args_with_message()) is not None:
+                self.emit(pad + f"ВызватьИсключение({self.call_args(args, s.lp, level)});")
             elif s.expr is not None:
                 self.emit(pad + "ВызватьИсключение " + self.ex(s.expr, P_TERN, level) + ";")
             else:

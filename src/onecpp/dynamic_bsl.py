@@ -222,11 +222,9 @@ def _stmt(node: bsl.Node) -> ast.Node:
             return ast.ContinueStmt(line=line)
         case bsl.Try(body, handler):
             return ast.TryStmt(_body(body), _body(handler), line=line)
-        case bsl.Raise(expr, args):
+        case bsl.Raise(expr):
+            args = node.args_with_message()
             values = _args(args) if args is not None else None
-            if values and isinstance(values[0], ast.SkippedArg):
-                # В Выполнить пропуск текста даёт пустое описание. Raise требует здесь значение.
-                values[0] = ast.StringLit("", line=values[0].line)
             return ast.ThrowStmt(_expr(expr) if expr is not None else None, values, line=line)
         case bsl.Goto(label):
             return Goto(label.lower(), line=line)

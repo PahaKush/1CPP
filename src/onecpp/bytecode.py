@@ -986,19 +986,20 @@ def compile_expression(text: str, program: Program, method: MethodInfo | None, *
                     raise EmulatorLimit(f"{operation}: общий модуль {node.name} вне вызова метода")
             elif isinstance(node, ForEachStmt) and node.var.lower() in compiler.exports:
                 raise EmulatorLimit(f"{operation}: общий модуль {node.var} вне вызова метода")
-            elif isinstance(node, FuncCall) and node.name.lower() in compiler.meth_index:
-                target = program.methods[compiler.meth_index[node.name.lower()]]
-                if ((not target.is_func and id(node) not in statements)
-                        or not target.required <= len(node.args) <= len(target.params)):
-                    raise CompileError("Неверный вызов метода модуля")
-            elif (isinstance(node, FuncCall) and node.name.lower() not in GLOBAL_FUNCTION_NAMES_1C
-                  and node.name.lower() not in EXECUTE_WORDS
-                  and builtin_arity(node.name) is None and node.name.lower() not in platform_context().methods):
-                if node.name.lower() in absent_functions:
+            elif isinstance(node, FuncCall):
+                key = node.name.lower()
+                if (index := compiler.meth_index.get(key)) is not None:
+                    target = program.methods[index]
+                    if ((not target.is_func and id(node) not in statements)
+                            or not target.required <= len(node.args) <= len(target.params)):
+                        raise CompileError("Неверный вызов метода модуля")
+                elif key in absent_functions:
                     raise CompileError("Неизвестная функция")
-                # Сначала проверить оставшуюся часть выражения. Другое имя
-                # может быть заведомо ошибочным даже в пропускаемой ветке.
-                unknown = unknown or node.name
+                elif (key not in GLOBAL_FUNCTION_NAMES_1C and key not in EXECUTE_WORDS
+                      and builtin_arity(key) is None and key not in platform_context().methods):
+                    # Сначала проверить оставшуюся часть выражения. Другое имя
+                    # может быть заведомо ошибочным даже в пропускаемой ветке.
+                    unknown = unknown or node.name
         if unsupported:
             raise EmulatorLimit(f"{operation}: значение платформы {unsupported} не поддерживается")
         if unknown:

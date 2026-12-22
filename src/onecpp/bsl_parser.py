@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from .bsl_lexer import Tok as SourceTok
 from .bsl_lexer import annotation_span, scan_label, scan_string
-from .bsl_views import PreprocLine, TokenViews, branch_next, mark_tokens, next_live
+from .bsl_views import PreprocLine, TokenViews, mark_tokens, next_live
 from .errors import CompileError, too_deep
 from .lexer import ASYNC_WORDS, AWAIT_WORDS, normalize_source
 
@@ -351,6 +351,13 @@ class Raise(Node):
     args: list | None = None  # ВызватьИсключение(Текст, Категория, …) — форма с аргументами
     lp: int = 0
 
+    def args_with_message(self) -> list[Node] | None:
+        """Пропуск описания в BSL равен пустой строке. Остальные пропуски сохраняют свои позиции."""
+        if self.args and isinstance(self.args[0], Skip):
+            first = self.args[0]
+            return [Lit("str", "", line=first.line, end=first.end), *self.args[1:]]
+        return self.args
+
 
 @dataclass
 class Execute(Node):
@@ -665,15 +672,19 @@ class Parser:
                 # У парсера директивы идут как токены. Сохраняем их для дерева, при поиске продолжения пропускаем.
                 pre = [(i, t.text if t.line == t.end else "", t.line, t.col)
                        for i, t in enumerate(self.toks) if t.kind == "pre"]
-                self._continuations = mark_tokens(len(self.toks), pre, modes="")
+                self._continuations = mark_tokens(len(self.toks), pre)
                 for j, *_ in pre:
                     self._continuations.dead[j] = True
             marks = self._continuations
-            k = branch_next(self.i, len(self.toks) - 1, marks.branches, marks.dead)
-            if k is None:  # дальше — свой #Если: какой оператор возьмётся, зависит от вида компиляции
-                k = min(next_live(marks.dead, marks.possible, self.i), len(self.toks) - 1)
-            t = self.toks[k]
-            if not (t.kind == "eof" or t.kind == "op" and t.text == ";" or t.kind == "name" and t.kw in BLOCK_END):
+            # После вырезания директив у каждого вида компиляции своё продолжение.
+            positions = {next_live(marks.dead, marks.possible, self.i, mode)
+                         for mode in marks.possible[self.i - 1]}
+            for k in sorted(positions):
+                if k >= len(self.toks):
+                    continue
+                t = self.toks[k]
+                if t.kind == "eof" or t.kind == "op" and t.text == ";" or t.kind == "name" and t.kw in BLOCK_END:
+                    continue
                 raise self.error(f"{word.text} без «;» перед директивой {self.cur().text.split()[0]}: 1С директиву "
                                  f"вырежет и возьмёт выражением следующий оператор (строка {t.line}) — поставьте «;»",
                                  word)
