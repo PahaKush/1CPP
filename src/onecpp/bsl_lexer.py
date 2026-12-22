@@ -12,6 +12,10 @@ from dataclasses import dataclass
 
 from .lexer import normalize_source
 
+METHOD_WORDS = {"процедура", "функция", "procedure", "function"}
+ASYNC_WORDS = {"асинх", "async"}  # перед Процедура / Функция; в остальных местах — обычное имя
+END_METHOD = {"конецпроцедуры", "конецфункции", "endprocedure", "endfunction"}
+
 LINE_BLANKS = " \t\r\f\v" + chr(0xFEFF) + chr(0xA0)
 TOKEN_RE = re.compile(r"""
     (?P<ws>[ \t\r\n\f\N{ZERO WIDTH NO-BREAK SPACE}\xa0]+)

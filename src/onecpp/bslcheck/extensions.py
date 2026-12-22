@@ -8,7 +8,7 @@ import re
 from .. import bsl_parser
 from ..ast_utils import compile_side, directive_name
 from ..bsl_lexer import EXTENSION_MARKS
-from ..bsl_views import project_views
+from ..bsl_views import module_projections
 from ..context import ModuleContext, method_views
 from ..parser import suppressions
 from ..platform_data import EDIT_ANNOTATIONS
@@ -57,7 +57,7 @@ def control_diagnostics(text, tokens, pre, comments, config: ModuleContext):
     lines = text.split("\n")
     spans = {line for t in annotations for line in range(t.line, t.line + t.text.count("\n") + 1)}
     ignored, _ = suppressions(comments, text, spans, {p[2] for p in pre})
-    for view in project_views(tokens, pre, config.modes) or ():
+    for view in module_projections(tokens, pre, config.modes, config.module_kind()) or ():
         try:
             items = bsl_parser.parse_projected(view.toks)
         except bsl_parser.BslError:
@@ -76,7 +76,7 @@ def control_diagnostics(text, tokens, pre, comments, config: ModuleContext):
                 original = original_body(lines, m)
                 if original is None:
                     continue
-                for mode in method_views(side, view.modes, config.directives_split, command=config.kind == "CommandModule"):
+                for mode in method_views(side, view.modes, config.directives_split, command=config.is_command):
                     base = headers.get(mode, {}).get(target.lower())
                     if base is not None and base.body is not None and base.body != original:
                         col = lines[line - 1].find(d.split("\n")[0]) + 1

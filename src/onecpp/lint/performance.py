@@ -3,10 +3,12 @@
 
 """Опциональные проверки дорогих операций и контекста 1С."""
 
-from ..ast_utils import LOOPS, directive_key, eval_touched, walk
+from ..ast_utils import LOOPS, eval_touched, walk
+from ..context import NO_CONTEXT_DIRECTIVES
 from ..nodes import AugAssign, BinOp, CForStmt, FuncCall, MethodCall, VarRef, WhileStmt
 from ..paths import first_iteration
 from ..platform_data import FUNCTION_RESULT_TYPES, QUERY_EXECUTE_METHODS
+from ..semantic import form_side
 from .common import literal_number
 
 _SERVER = {"насервере", "насерверебезконтекста"}
@@ -51,8 +53,7 @@ def _needs_context(a, scope, ctx):
             if eval_touched(node) != frozenset():
                 return True
             if a.user_method(node):
-                if any(directive_key(m.directive or "") not in {"насерверебезконтекста", "наклиентенасерверебезконтекста"}
-                       for m in a.bound[id(node)]):
+                if any(form_side(m) not in NO_CONTEXT_DIRECTIVES for m in a.bound[id(node)]):
                     return True
             else:
                 if node.name.lower() not in FUNCTION_RESULT_TYPES and node.name.lower() not in {"сообщить", "message"}:
@@ -84,12 +85,14 @@ def performance_rules(a, scope, types, flow):
             return True
         owner = a.context_of(callee)
         split = owner.directives_split if owner else a.form
-        return split and directive_key(callee.directive or "НаСервере") in _SERVER
+        return split and form_side(callee) in _SERVER
 
     m = scope.method
     ctx = a.context_of(m)
     form = ctx.form if ctx else a.form
-    side = directive_key(m.directive or "") if m else None
+    side = None
+    if m and (form or m.directive):
+        side = form_side(m)
     client = side == "наклиенте" or (not side and ctx and ctx.modes and set(ctx.modes) <= set("TW"))
     if m and form:
         _form_rules(a, scope, ctx, side)

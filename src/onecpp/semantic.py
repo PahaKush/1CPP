@@ -26,8 +26,11 @@ from .context import (
     directive_compiled,
     directives_split,
     header_conflicts,
+    header_scopes,
     method_views,
     module_var_views,
+    remote_symbols,
+    server_header_visible,
 )
 from .errors import CompileError, too_deep
 from .lexer import AWAIT_WORDS, EXECUTE_WORDS, EXPRESSION_ONLY_CALLS
@@ -76,15 +79,22 @@ from .symbols import local_names as local_names
 
 def method_table(module: Module, context: ModuleContext | None = None) -> dict[str, FuncDecl]:
     """Имя -> первый вариант по тексту. Проверка повторов по видам компиляции заголовков."""
-    views = tuple(VIEW_SYMBOLS[k] for k in context.modes) if context else CONTEXTS.values()
+    def scopes(m):
+        return header_scopes({k: form_side(m) for k, _ in context.active_views(m)}, context.directives_split)
+
+    def overlap(a, b):
+        if context is None:
+            return not exclusive(a.preproc, b.preproc)
+        return not scopes(a).isdisjoint(scopes(b))
+
     table: dict[str, FuncDecl] = {}
     variants: dict[tuple[str, bool], list[FuncDecl]] = {}
     for m in module.methods:
         key = m.name.lower()
         # Отдельная группа заголовков команды. Тела БезКонтекста в команде не компилируются.
-        hidden = context is not None and context.kind == "CommandModule" and _side(m) in NO_CONTEXT_DIRECTIVES
+        hidden = context is not None and context.is_command and form_side(m) in NO_CONTEXT_DIRECTIVES
         seen = variants.setdefault((key, hidden), [])
-        if any(not exclusive(m.preproc, prev.preproc, views) for prev in seen):
+        if any(overlap(m, prev) for prev in seen):
             hint = " (одно имя в двух ветках, которые могут компилироваться вместе)" if m.preproc else ""
             raise CompileError(f"Метод {m.name} уже объявлен{hint}", m.line, m.col)
         seen.append(m)
@@ -127,11 +137,23 @@ def check_methods_only(module: Module, context: ModuleContext | None = None) -> 
                                "исходного текста модуля»)", s.line, s.col)
 
 
-def check_client_headers(module: Module, *, clients: str = "TW", command: bool = False) -> None:
-    """B020. Клиенту доступно серверное имя даже при разных ветках заголовков."""
-    headers = [(m.name.lower(), k, directive_key(m.directive) if m.directive else None, m)
-               for k in "S" + clients for m in module.methods if guard_active(m.preproc, VIEW_SYMBOLS[k])]
-    for m, k, _ in header_conflicts(headers, command=command):
+def check_client_headers(module: Module, context: ModuleContext) -> None:
+    """B020. При автоопределении конфликт должен быть доказан и для формы, и для команды."""
+    def conflicts(command):
+        headers = []
+        for m in module.methods:
+            side = form_side(m)
+            if guard_active(m.preproc, remote_symbols(command)):
+                headers.append((m.name.lower(), "S", side, m))
+            for k, _ in context.active_views(m):
+                if k in "TW":
+                    headers.append((m.name.lower(), k, side, m))
+        return header_conflicts(headers, command=command)
+
+    possible = {(id(m), k) for m, k, _ in conflicts(True)} if context.inferred_form else None
+    for m, k, _ in conflicts(context.is_command):
+        if possible is not None and (id(m), k) not in possible:
+            continue
         at = m.name_position if m.name_position[0] else (m.line, m.col)
         raise CompileError(f"Метод {m.name} уже объявлен на сервере ({CHECK_MODES[k][1]})", *at)
 
@@ -146,8 +168,7 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
         if context.module_kind().methods_only:
             check_methods_only(module, context)
         if (context.form or context.kind in ("Form", "CommandModule")) and "S" in context.modes:
-            clients = "".join(k for k in "TW" if k in context.modes)
-            check_client_headers(module, clients=clients, command=context.kind == "CommandModule")
+            check_client_headers(module, context)
 
     def check(decls, seen: set[str]) -> None:
         for d in decls:
@@ -173,8 +194,7 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
         if context is not None:
             modes = "".join(k for k, symbols in kinds if guard_active(d.preproc, symbols))
             if form:
-                modes = module_var_views({"наклиенте": "T", "насервере": "S"}.get(side(d)), modes,
-                                         form_declaration=True)
+                modes = module_var_views(side(d), modes, form_declaration=True)
             else:
                 modes = method_views(side(d), modes, False)
             for name, _ in d.names:
@@ -218,12 +238,12 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
         key = m.name.lower()
         if builtin_arity(key) is not None or key in GLOBAL_PROCEDURES or key in GLOBAL_FUNCTION_NAMES_1C:
             if context is not None:
-                if not any(guard_active(m.preproc, s) for _, s in kinds):
+                if not context.active_views(m):
                     continue
                 if key not in EXPRESSION_ONLY_CALLS:
                     info = platform_context().methods.get(key)
                     if not any(info is None or available_in(info[1], k)
-                               for k, _ in method_modes(module, m, context, form, for_checks=False)):
+                               for k, _ in method_modes(module, m, context, form)):
                         continue
             raise CompileError(
                 f"{m.name} — функция глобального контекста 1С, свой метод так назвать нельзя (в 1С — «Ожидается "
@@ -267,9 +287,9 @@ def method_variants(module: Module) -> dict[str, list[FuncDecl]]:
 
 def analyzed_module(module: Module, context: ModuleContext | None) -> Module:
     """Исключить из анализа методы команды, которые 1С не компилирует ни в одном виде."""
-    if context is None or context.kind != "CommandModule":
+    if context is None or not context.is_command:
         return module
-    methods = [m for m in module.methods if _side(m) not in NO_CONTEXT_DIRECTIVES]
+    methods = [m for m in module.methods if form_side(m) not in NO_CONTEXT_DIRECTIVES]
     return replace(module, methods=methods) if len(methods) != len(module.methods) else module
 
 
@@ -522,15 +542,15 @@ def first_reads(stmts: list[Node], declared: set[str], *, platform: bool = True,
     return found
 
 
+def _visible_on_side(v: VarDecl, side: str) -> bool:
+    return side not in NO_CONTEXT_DIRECTIVES and (side == "наклиентенасервере" or form_side(v) == side)
+
+
 def sees_var(v: VarDecl, m: FuncDecl | None, form: bool) -> bool:
     if m is None:
         return not v.preproc or any(guard_active(v.preproc, s) for s in CONTEXTS.values())
-    if form:
-        side = _side(m)
-        if side.endswith("безконтекста"):
-            return False
-        if side != "наклиентенасервере" and _side(v) != side:
-            return False
+    if form and not _visible_on_side(v, form_side(m)):
+        return False
     kinds = [s for _, s in method_modes(None, m, None, form)]
     return bool(kinds) and (not v.preproc or any(guard_active(v.preproc, s) for s in kinds))
 
@@ -571,52 +591,53 @@ class UndefinedRead:
 class UndefinedCall:
     node: FuncCall
     modes: tuple[str, ...]  # виды CHECK_MODES, где процедуры или функции с таким именем нет
+    hidden_modes: tuple[str, ...] = ()
 
-    def where(self) -> str:
-        return ", ".join(CHECK_MODES[k][1] if k in CHECK_MODES else k for k in self.modes)
+    @property
+    def hidden_form_method(self) -> bool:
+        return bool(self.hidden_modes) and self.hidden_modes == self.modes
+
+    def where(self, modes=None) -> str:
+        return ", ".join(CHECK_MODES[k][1] if k in CHECK_MODES else k for k in (modes or self.modes))
 
 
-def _side(d) -> str:
+def form_side(d) -> str:
     """Сторона метода или Перем модуля формы: без директивы — сервер."""
     return directive_key(d.directive) if d.directive else "насервере"
 
 
 def method_modes(module: Module | None, m: FuncDecl | None, context: ModuleContext | None,
                  form: bool, *, for_checks: bool = True) -> list[tuple[str, frozenset[str]]]:
-    if context is None:
-        kinds = list(CONTEXTS.items())
+    if context is not None:
+        kinds = context.active_views(m)
     else:
-        kinds = [(k, VIEW_SYMBOLS[k]) for k in context.modes]
-    if m is not None and m.preproc:
-        kinds = [(k, s) for k, s in kinds if guard_active(m.preproc, s)]
+        kinds = [(k, s) for k, s in CONTEXTS.items() if not m or not m.preproc or guard_active(m.preproc, s)]
     if m is None:
         return kinds
     side = directive_key(m.directive) if m.directive else None
-    if context is not None and context.kind == "CommandModule":
-        active = method_views(side, "".join(k for k, _ in kinds), True, command=True)
+    if context is not None and (form or context.is_command):
+        command = context.is_command
+        if for_checks and not command and side == "наклиентенасервере":
+            return []
+        active = method_views(side, "".join(k for k, _ in kinds), True, command=command)
         return [(k, s) for k, s in kinds if k in active]
-    if for_checks and form and side == "наклиентенасервере" and context is not None:
-        return []
     return [(k, s) for k, s in kinds if directive_compiled(side, "НаКлиенте" in s, "НаСервере" in s, form)]
 
 
-def vars_in_mode(module: Module, m: FuncDecl | None, symbols: frozenset[str], form: bool) -> set[str]:
-    if m is None and form:
-        side = "наклиенте" if "НаКлиенте" in symbols else "насервере"
-        return {name.lower() for d in module.variables if _side(d) == side
-                and (not d.preproc or guard_active(d.preproc, symbols))
-                for name, _ in d.names}
-    out: set[str] = set()
+def visible_declarations(module: Module, m: FuncDecl | None, symbols: frozenset[str], form: bool):
+    """Объявления Перем для одного вида компиляции метода либо тела модуля."""
+    side = None
+    if form:
+        side = form_side(m) if m is not None else "наклиенте" if "НаКлиенте" in symbols else "насервере"
     for d in module.variables:
-        if m is not None and form:
-            side = _side(m)
-            if side.endswith("безконтекста") or side != "наклиентенасервере" and _side(d) != side:
-                continue
-        guard = d.preproc
-        if guard and not guard_active(guard, symbols):
+        if side and not _visible_on_side(d, side):
             continue
-        out.update(name.lower() for name, _ in d.names)
-    return out
+        if not d.preproc or guard_active(d.preproc, symbols):
+            yield d
+
+
+def vars_in_mode(module: Module, m: FuncDecl | None, symbols: frozenset[str], form: bool) -> set[str]:
+    return {name.lower() for d in visible_declarations(module, m, symbols, form) for name, _ in d.names}
 
 
 def _has_preproc(stmts) -> bool:
@@ -630,7 +651,7 @@ def _declared_by_mode(module, m, context, form, kinds, names):
     external = {}
     if context is not None:
         external = context.names
-        if m is not None and form and _side(m).endswith("безконтекста") and context.shared_names is not None:
+        if m is not None and form and form_side(m) in NO_CONTEXT_DIRECTIVES and context.shared_names is not None:
             external = context.shared_names
     return {key: vars_in_mode(module, m, symbols, form) | names | external.get(key, frozenset())
             for key, symbols in kinds}
@@ -707,16 +728,16 @@ def read_analysis(module: Module, extern=frozenset(), context: ModuleContext | N
 
 
 def method_callable_modes(m: FuncDecl, context: ModuleContext, split: bool) -> set[str]:
-    if split and context.kind != "CommandModule" and _side(m) == "наклиентенасервере":
-        # Тело метода формы на имена не проверяется, но объявление существует в активных #Если.
-        modes = {k for k in context.modes if guard_active(m.preproc, VIEW_SYMBOLS[k])}
+    if context.inferred_form and form_side(m) == "наклиентенасервере":
+        # По одним директивам нельзя исключить команду, где метод доступен для вызова.
+        modes = {k for k, _ in context.active_views(m)}
     else:
         modes = {k for k, _ in method_modes(None, m, context, split)}
-    if split and _side(m) != "наклиенте" and "S" in modes:
-        # У формы серверный вызов виден тонкому и веб-клиенту даже из отдельной ветки #Если Сервер.
-        modes |= {k for k in context.modes if k in "TWK" and (
-            context.form and k in "TW" and _side(m) in ("насервере", "насерверебезконтекста")
-            or guard_active(m.preproc, VIEW_SYMBOLS[k]))}
+    if split and "S" in context.modes:
+        kinds = (False, True) if context.inferred_form else (context.is_command,)
+        if any(server_header_visible(form_side(m), command=command) and guard_active(m.preproc, remote_symbols(command))
+               for command in kinds):
+            modes.update(k for k in context.modes if k in "TW")
     return modes
 
 
@@ -724,8 +745,8 @@ def _callable_variants(variants: list[FuncDecl], context: ModuleContext, split: 
     hidden_client_modes: set[str] = set()
     for m in variants:
         modes = method_callable_modes(m, context, split)
-        if context.kind == "CommandModule":
-            side = _side(m)
+        if context.is_command:
+            side = form_side(m)
             if side in NO_CONTEXT_DIRECTIVES:
                 # Первое объявление в ветке команды может скрыть серверный вызов из клиента.
                 hidden_client_modes.update(k for k in context.modes
@@ -766,12 +787,12 @@ def resolve_calls(module: Module, context: ModuleContext | None, *, for_checks: 
             yield ResolvedCall(n, True, own, ())
             continue
         active = [k for k, s in views[id(caller)] if site_active(conds, s)]
-        shared = split and caller is not None and _side(caller) in NO_CONTEXT_DIRECTIVES
+        shared = split and caller is not None and form_side(caller) in NO_CONTEXT_DIRECTIVES
         functions = context.shared_functions if shared and context.shared_functions is not None else context.functions
         uncovered = set(active)
         own = []
         for v, modes in declared.get(key, ()):
-            if shared and _side(v) not in NO_CONTEXT_DIRECTIVES or n.exported_only and not v.export:
+            if shared and form_side(v) not in NO_CONTEXT_DIRECTIVES or n.exported_only and not v.export:
                 continue
             if not modes.isdisjoint(active):
                 own.append(v)
@@ -793,12 +814,33 @@ def undefined_calls(module: Module, context: ModuleContext, extern=frozenset()) 
 
 def _undefined_calls(module, context, extern):
     known = frozenset(n.lower() for n in extern) | EXECUTE_WORDS
-    out = [UndefinedCall(c.node, c.missing) for c in resolve_calls(module, context)
-           if c.missing and c.node.name.lower() not in known]
+    hidden: dict[str, set[str]] = {}
+    if context.confirmed_form:
+        for m in module.methods:
+            if form_side(m) == "наклиентенасервере":
+                hidden.setdefault(m.name.lower(), set()).update(
+                    k for k, _ in method_modes(module, m, context, True, for_checks=False))
+    if not context.complete and not hidden:
+        return []
+    out = []
+    for call in resolve_calls(module, context):
+        key = call.node.name.lower()
+        if not call.missing or key in known:
+            continue
+        blocked = tuple(k for k in call.missing if k in hidden.get(key, ()))
+        if context.complete or blocked:
+            out.append(UndefinedCall(call.node, call.missing if context.complete else blocked, blocked))
     return sorted(out, key=lambda u: (u.node.line, u.node.col))
 
 
 def undefined_call_text(u: UndefinedCall) -> str:
+    if u.hidden_form_method:
+        return (f"метод формы с &НаКлиентеНаСервере недоступен для прямого вызова "
+                f"(в 1С — «Процедура или функция с указанным именем не определена ({u.node.name})»: {u.where()})")
+    if u.hidden_modes:
+        absent = tuple(k for k in u.modes if k not in u.hidden_modes)
+        return (f"процедура или функция {u.node.name} не определена ({u.where(absent)}), "
+                f"метод формы с &НаКлиентеНаСервере недоступен для прямого вызова ({u.where(u.hidden_modes)})")
     return (f"процедура или функция {u.node.name} не определена (в 1С — «Процедура или функция с указанным именем "
             f"не определена ({u.node.name})»: {u.where()})")
 
@@ -818,10 +860,9 @@ def undeclared_read_nodes(module: Module, extern=frozenset()) -> list[VarRef]:
 def undefined_error(module: Module, context: ModuleContext, extern=frozenset()) -> CompileError | None:
     """С известной конфигурацией чтение неизвестного имени и вызов несуществующей функции — ошибка компиляции,
     как в 1С: первое из таких мест по тексту."""
-    if not context.complete:
-        return None
     found: list[tuple[int, int, str]] = []
-    found += [(u.node.line, u.node.col, undefined_text(u)) for u in undefined_reads(module, extern, context)]
+    if context.complete:
+        found += [(u.node.line, u.node.col, undefined_text(u)) for u in undefined_reads(module, extern, context)]
     found += [(u.node.line, u.node.col, undefined_call_text(u)) for u in undefined_calls(module, context, extern)]
     if not found:
         return None
@@ -850,7 +891,7 @@ def analyze(module: Module, context: ModuleContext | None = None, extern=frozens
     (undeclared_reads). context — модуль в известной конфигурации: тогда чтение до присваивания и неизвестный вызов —
     ошибки E100/E101 (undefined_error), а не W100."""
     compile_checks(module, context, extern=extern)
-    if context is not None and context.complete:
+    if context is not None:
         err = undefined_error(module, context, extern)
         if err is not None:
             raise err

@@ -154,18 +154,34 @@ def _bsl_byref_names(arg):
             stack.extend((node.other, node.then))
 
 
+_LITERAL_TYPES = {"str": "Строка", "num": "Число", "true": "Булево", "false": "Булево", "date": "Дата"}
+
+
+def _literal_type(value):
+    if isinstance(value, bsl_parser.Lit):
+        return _LITERAL_TYPES.get(value.kind)
+    if (isinstance(value, bsl_parser.Un) and value.op in ("+", "-")
+            and isinstance(value.operand, bsl_parser.Lit) and value.operand.kind == "num"):
+        return "Число"
+    return None
+
+
 def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None, pre: tuple[PreprocLine, ...] = ()
                   ) -> list[Diagnostic]:
     type_names = platform_type_names()
-    constructors = [t.line for t, name in pairwise(toks)
-                    if t.low in ("новый", "new") and name.low in type_names or t.low in ("типзнч", "typeof")]
+    # Не разбираем каждый модуль с литералами. Достаточно совпадения имени
+    # слева от «=» и перед точкой, область и правую часть проверим на дереве.
+    receivers = {t.low for t, dot in pairwise(toks) if dot.text == "." and t.kind == "ident"}
+    candidates = [t.line for t, name in pairwise(toks)
+                  if t.low in ("новый", "new") and name.low in type_names or t.low in ("типзнч", "typeof")
+                  or name.text == "=" and t.low in receivers]
     qualified = config is not None and config.common_result is not None and not pre
     if qualified:
-        constructors.extend(t.line for t, dot in pairwise(toks)
-                            if t.low in config.attribute_types or dot.text == "."
-                            and (t.low in config.config_names or t.low in METADATA_ROOTS))
-        constructors.sort()
-    if not constructors:
+        candidates.extend(t.line for t, dot in pairwise(toks)
+                          if t.low in config.attribute_types or dot.text == "."
+                          and (t.low in config.config_names or t.low in METADATA_ROOTS))
+        candidates.sort()
+    if not candidates:
         return []
     try:
         items = bsl_parser.parse_projected(toks, pre)
@@ -179,7 +195,9 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
     for item in items:
         if isinstance(item, bsl_parser.Var):
             side = compile_side(item.directives, default) if kind.directives else None
-            scopes = module_var_views({"наклиенте": "T", "насервере": "S"}.get(side), modes)
+            scopes = module_var_views(side, modes, form_declaration=kind.directives and not kind.command)
+            if not scopes:
+                continue
             for name, _ in item.names:
                 module_vars.setdefault(name.lower(), set()).update(scopes)
 
@@ -194,8 +212,8 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
         side, active = None, modes
         params = set()
         if method is not None:
-            i = bisect_left(constructors, method.line)
-            if not returns and (i == len(constructors) or constructors[i] > method.end):
+            i = bisect_left(candidates, method.line)
+            if not returns and (i == len(candidates) or candidates[i] > method.end):
                 continue
             params = {p.name.lower() for p in method.params}
             if kind.directives or kind.contexts is not None or kind.modes is not None:
@@ -240,7 +258,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
             if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name):
                 key = n.target.name.lower()
                 if key not in params:
-                    t = member_type(n.value, {}, returns, active, external)
+                    t = _literal_type(n.value) or member_type(n.value, {}, returns, active, external)
                     types[key] = t if types.get(key, t) == t else None
             elif isinstance(n, (bsl_parser.ForEach, bsl_parser.ForTo)):
                 types[n.var.lower()] = None

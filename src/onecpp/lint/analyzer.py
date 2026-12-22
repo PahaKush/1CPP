@@ -149,7 +149,7 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
                 self.add("W100", u.node, W100_TEXT.format(name=u.node.name))
         for n in own:
             self.add("W323", n, W323_TEXT.format(name=n.name) + external_name_hint(self.context))
-        if known:
+        if self.context is not None:
             for u in undefined_calls(self.source_module, self.context, self.extern):
                 self.add("E101", u.node, undefined_call_text(u))
         if self.audit:

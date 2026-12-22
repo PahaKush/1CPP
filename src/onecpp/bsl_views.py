@@ -9,8 +9,8 @@ import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
-from .bsl_lexer import EXTENSION_MARKS, Tok
-from .context import ALL_VIEWS, BSL_CONTEXTS, VIEW_SYMBOLS
+from .bsl_lexer import ASYNC_WORDS, END_METHOD, EXTENSION_MARKS, METHOD_WORDS, Tok
+from .context import ALL_VIEWS, BSL_CONTEXTS, VIEW_SYMBOLS, ModuleKind
 from .errors import CompileError
 from .preproc import BSL_DIRECTIVES, evaluate, parse_bsl_directive
 
@@ -89,7 +89,7 @@ class _Branch:
     had_else: bool = False
 
 
-def mark_tokens(n: int, pre: list[PreprocLine], modes: str = ALL_VIEWS) -> TokenViews:
+def mark_tokens(n: int, pre: list[PreprocLine], modes: str = ALL_VIEWS, *, symbols=VIEW_SYMBOLS) -> TokenViews:
     """Метки удаления и виды, возможные и достоверно активные на каждом токене.
 
     Неизвестный символ ложен по правилам 1С. Если само условие не разобрано, обе ветки возможны только там,
@@ -98,7 +98,7 @@ def mark_tokens(n: int, pre: list[PreprocLine], modes: str = ALL_VIEWS) -> Token
     dead, possible, certain = [False] * n, [modes] * n, [modes] * n
     if not pre:
         return TokenViews(dead, possible, certain, {}, [], [], [])
-    intervals, branch_lines, conditions, errors = _token_intervals(n, pre, modes)
+    intervals, branch_lines, conditions, errors = _token_intervals(n, pre, modes, symbols)
     branches: dict[int, list[str]] = {}
     for i, body, _, _ in branch_lines:
         branches.setdefault(i, []).append(BSL_DIRECTIVES[_directive_word(body)])
@@ -111,14 +111,64 @@ def mark_tokens(n: int, pre: list[PreprocLine], modes: str = ALL_VIEWS) -> Token
     return TokenViews(dead, possible, certain, branches, conditions, errors, branch_lines)
 
 
-def project_views(toks: list[Tok], pre: list[PreprocLine], modes: str = ALL_VIEWS) -> list[TokenSlice] | None:
+def mark_module(toks: list[Tok], pre: list[PreprocLine], modes: str, kind: ModuleKind) -> TokenViews:
+    """У формы условия вокруг и внутри бесконтекстного метода проверяются с его символами."""
+    default = kind.view_symbols()
+    marks = mark_tokens(len(toks), pre, modes, symbols=default)
+    if not pre or not kind.directives or kind.command:
+        return marks
+
+    shared = None
+    start = body_symbols = None
+    annotations = []
+    previous = None
+    for i, t in enumerate(toks):
+        if marks.dead[i]:
+            continue
+        # Директива, выбранная отдельной веткой перед общим заголовком, неоднозначна.
+        if start is not None and body_symbols is None and i in marks.branches:
+            start = None
+            annotations.clear()
+        if body_symbols is not None:
+            if t.low in END_METHOD and previous != ".":
+                if shared is None:
+                    shared = mark_tokens(len(toks), pre, modes, symbols=body_symbols)
+                span = slice(start, i + 1)
+                marks.possible[span] = shared.possible[span]
+                marks.certain[span] = shared.certain[span]
+                start = body_symbols = None
+        elif t.kind == "directive":
+            if start is None:
+                start = i
+            annotations.append((t.text, t.line))
+        elif start is not None and t.low not in ASYNC_WORDS:
+            symbols = kind.view_symbols(annotations)
+            if t.low in METHOD_WORDS and symbols != default:
+                body_symbols = symbols
+            else:
+                start = None
+            annotations.clear()
+        previous = t.text
+    return marks
+
+
+def module_projections(toks: list[Tok], pre: list[PreprocLine], modes: str, kind: ModuleKind):
+    """Те же виды для основы и для расширения. Неизвестные условия не дают надёжной сигнатуры."""
+    if not kind.directives or not pre:
+        return project_views(toks, pre, modes)
+    marks = mark_module(toks, pre, modes, kind)
+    return list(possible_views(toks, marks, modes)) if marks.possible == marks.certain else None
+
+
+def project_views(toks: list[Tok], pre: list[PreprocLine], modes: str = ALL_VIEWS, *,
+                  symbols=VIEW_SYMBOLS) -> list[TokenSlice] | None:
     """Группирует виды с одинаковыми живыми токенами. None — возможны разные потоки в одном виде."""
     if not modes:
         return []
     if not pre:
         return [TokenSlice(modes, toks, range(len(toks)))]
 
-    intervals, _, _, _ = _token_intervals(len(toks), pre, modes)
+    intervals, _, _, _ = _token_intervals(len(toks), pre, modes, symbols)
     live = [interval for interval in intervals if not interval.deleted]
     if any(interval.possible != interval.certain for interval in live):
         return None
@@ -135,7 +185,7 @@ def project_views(toks: list[Tok], pre: list[PreprocLine], modes: str = ALL_VIEW
     return out
 
 
-def _token_intervals(n: int, pre: list[PreprocLine], modes: str
+def _token_intervals(n: int, pre: list[PreprocLine], modes: str, symbols=VIEW_SYMBOLS
                      ) -> tuple[list[_Interval], list[PreprocLine], list[PreprocLine], list[CompileError]]:
     intervals: list[_Interval] = []
     branch_lines: list[PreprocLine] = []
@@ -203,7 +253,7 @@ def _token_intervals(n: int, pre: list[PreprocLine], modes: str
         elif kind == "else":
             yes = maybe = modes
         else:
-            yes = maybe = "".join(k for k in branch.remaining_possible if evaluate(directive.cond, VIEW_SYMBOLS[k]))
+            yes = maybe = "".join(k for k in branch.remaining_possible if evaluate(directive.cond, symbols[k]))
 
         may = "".join(k for k in branch.remaining_possible if k in maybe)
         must = "".join(k for k in branch.remaining_certain if k in yes)

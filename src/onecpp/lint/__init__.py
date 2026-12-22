@@ -179,11 +179,11 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
 def config_errors(module: Module, context: ModuleContext, extern=frozenset()) -> list[Diagnostic]:
     """E100 и E101 модуля в известной конфигурации без остальных правил анализатора — у каталога (check_modules) их
     даёт анализатор склеенного модуля. module — после lower (Prepared.module)."""
-    if not context.complete:
-        return []
     try:
-        out = [Diagnostic("E100", undefined_text(u), u.node.line, u.node.col)
-               for u in undefined_reads(module, extern, context)]
+        out = []
+        if context.complete:
+            out.extend(Diagnostic("E100", undefined_text(u), u.node.line, u.node.col)
+                       for u in undefined_reads(module, extern, context))
         out.extend(Diagnostic("E101", undefined_call_text(u), u.node.line, u.node.col)
                    for u in undefined_calls(module, context, extern))
     except RecursionError:

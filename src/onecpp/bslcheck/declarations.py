@@ -6,17 +6,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from ..bsl_lexer import Tok
+from ..bsl_lexer import ASYNC_WORDS, END_METHOD, METHOD_WORDS, Tok
 from ..bsl_views import uniform_views
 from ..context import ModuleKind
 
 VAR_WORDS = {"перем", "var"}
 NEW_WORDS = {"новый", "new"}
-METHOD_WORDS = {"процедура", "функция", "procedure", "function"}
-ASYNC_WORDS = {"асинх", "async"}  # перед Процедура / Функция; в остальных местах — обычное имя
-END_METHOD = {"конецпроцедуры", "конецфункции", "endprocedure", "endfunction"}
 TRY_WORDS = {"попытка", "try"}
 CATCH_WORDS = {"исключение", "except"}
 END_TRY = {"конецпопытки", "endtry"}
@@ -151,6 +148,7 @@ class _Header:
     params: dict[int, str]
     defaults: list[tuple[Tok, str]]
     missing_params: list[int]
+    scopes: set[tuple[str, bool]] = field(default_factory=set)
 
     def signature(self, toks: list[Tok], is_function: bool) -> tuple[str, int, int, bool] | None:
         """Для однозначной проекции заголовка. Обязательны все позиции до последней без умолчания."""
@@ -254,7 +252,7 @@ def _declaration_rules(toks: list[Tok], stmt_start: list[bool], views: list[str]
                        kind: ModuleKind, conditional: bool, conflicts: set[int]) -> list[tuple[Tok, str, str]]:
     out: list[tuple[Tok, str, str]] = []
     n = len(toks)
-    methods: dict[str, list[str | None]] = {}
+    methods: dict[str, set[tuple[str, bool]]] = {}
     declared: dict[int, dict[str, list[str | None]]] = {}  # метод -> имя -> маски объявлений
 
     def args_count(j: int, mode: str) -> tuple[int, int]:
@@ -296,11 +294,12 @@ def _declaration_rules(toks: list[Tok], stmt_start: list[bool], views: list[str]
     while i < n:
         t = toks[i]
         if (header := headers.get(i)) is not None:
-            u, mask = toks[header.name], modes[i]
-            if any(_masks_meet(mask, m) for m in methods.get(u.low, [])):
+            u = toks[header.name]
+            occupied = methods.setdefault(u.low, set())
+            if not occupied.isdisjoint(header.scopes):
                 out.append((u, "B020", (f"метод {u.text} уже объявлен — 1С: «Процедура или функция с "
                                         f"указанным именем уже определена ({u.text})»")))
-            methods.setdefault(u.low, []).append(mask)
+            occupied.update(header.scopes)
             names = declared.setdefault(method_of[header.name], {})
             for j, mask in header.params.items():
                 u = toks[j]

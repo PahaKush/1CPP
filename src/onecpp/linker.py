@@ -477,6 +477,9 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
         raise link_error(linked, e) from None
     out = [ModuleDiagnostic(w.module, w.line, w.col, w.code, w.message) for w in linked.warnings] + platform
     for d in diags:
+        if d.code == "E101":
+            # Вызовы проверены до склейки. При частичной видимости имя меняется лишь у части вариантов.
+            continue
         module, line = linked.origin(d.line)
         if d.code == "W100" and contexts and module in contexts and contexts[module].complete:
             continue  # имена модуля знает описатель: чтение неизвестного имени — E100

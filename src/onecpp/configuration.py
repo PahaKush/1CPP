@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .ast_utils import COMPILE_DIRECTIVES, compile_side, directive_key, directive_name
 from .bsl_lexer import Tok, tokenize
-from .bsl_views import PreprocLine, TokenSlice, live_tokens, mark_tokens, project_views
+from .bsl_views import PreprocLine, TokenSlice, live_tokens, mark_tokens, module_projections, project_views
 from .context import (
     ALL_MODES,
     ALL_VIEWS,
@@ -1149,7 +1149,8 @@ def _extension_headers(path: Path, modes: str, kind: str) -> dict:
     lines = text.split("\n")
     toks, pre = tokenize(text)
     result = {}
-    for view in project_views(toks, pre, modes) or ():
+    module = ModuleKind.for_module(modes, kind, (), frozenset(), split=kind in DIRECTED_KINDS)
+    for view in module_projections(toks, pre, modes, module) or ():
         try:
             items = bsl_parser.parse_projected(view.toks)
         except bsl_parser.BslError:
