@@ -47,9 +47,9 @@ from .common import (
     diagnostic_number,
     literal_number,
     literal_type,
+    non_numeric_type,
     not_a_boolean,
     not_a_number,
-    platform_method_table,
     reference_type,
 )
 from .diagnostics import RULES
@@ -355,8 +355,7 @@ class RuntimeRules:
             self.add("W204", (n.left, n.right)[side], rt.NUMBER_ERR)
         elif n.op in ("-", "*", "/", "%"):
             for side, t in ((n.left, tl), (n.right, tr)):
-                if not_a_number(side) or text(side) or ((t in COLLECTIONS or platform_method_table(t) is not None)
-                        and not isinstance(side, (ArrayLit, StructLit, NewObj))):
+                if not_a_number(side) or text(side) or non_numeric_type(t):
                     self.add("W204", side, rt.NUMBER_ERR)
                     failed = True
                     break
@@ -365,14 +364,9 @@ class RuntimeRules:
         elif not failed and n.op == "+":
             # слева Неопределено, NULL, коллекция — ошибка при любом правом; слева число или Булево —
             # справа нужно число («1 + "а"», «1 + Неопределено»); строка слева — сцепка с чем угодно
-            if tl == "Дата" and (not_a_number(n.right) or text(n.right) or tr in COLLECTIONS
-                                 or platform_method_table(tr) is not None):
-                self.add("W204", n.right, rt.NUMBER_ERR)
-            elif ((not_a_number(n.left) and not isinstance(n.left, StringLit)) or tl in COLLECTIONS
-                  or platform_method_table(tl) is not None):
+            if non_numeric_type(tl):
                 self.add("W204", n.left, rt.NUMBER_ERR)
-            elif tl in ("Число", "Булево") and (not_a_number(n.right) or text(n.right) or tr in COLLECTIONS
-                                                  or platform_method_table(tr) is not None):
+            elif tl in ("Число", "Булево", "Дата") and (not_a_number(n.right) or text(n.right) or non_numeric_type(tr)):
                 self.add("W204", n.right, rt.NUMBER_ERR)
         if n.op in ("<", ">", "<=", ">="):
             if tl and tr and (tl not in ORDERABLE or tr not in ORDERABLE or (tl != tr and {tl, tr} != {"Число", "Булево"})):

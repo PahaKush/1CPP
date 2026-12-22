@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from ..ast_utils import CALLS, walk
 from ..context import ModuleContext, directives_split
-from ..nodes import FuncDecl, Module, Node
+from ..nodes import FuncDecl, Module, Node, StringLit, VarRef
 from ..platform_data import GLOBAL_CONTEXT_1C
 from ..semantic import (
     W100_TEXT,
@@ -93,9 +93,10 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
         self.work_params = self.working_params()
 
     def call_guard(self, node: Node) -> tuple:
-        """Ветки #Если вокруг вызова, включая условия объявления метода."""
+        """Ветки #Если вокруг вызова или чтения, включая условия объявления метода."""
         if self._sites is None:
-            self._sites = {id(n): guards for n, guards, _ in call_sites(self.module, CALLS) if guards}
+            kinds = (*CALLS, VarRef, StringLit) if self.audit else CALLS
+            self._sites = {id(n): guards for n, guards, _ in call_sites(self.module, kinds) if guards}
         return self._sites.get(id(node), ())
 
     def add(self, code: str, node: Node, message: str) -> None:
@@ -178,7 +179,7 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
             end = flow.block(body, start)
             if self.audit:
                 audit_scope(self, scope, flow, end)
-            self.type_rules(scope, inferred, flow.zero_reads, flow.read_types if self.audit else {})
+            self.type_rules(scope, inferred, flow)
             if self.performance:
                 performance_rules(self, scope, types, flow)
             self.configuration_rules(scope)

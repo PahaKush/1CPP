@@ -29,7 +29,8 @@ from ..nodes import (
     UnaryOp,
     VarRef,
 )
-from ..platform_data import method_argument_outputs, platform_type_names
+from ..platform_data import method_argument_outputs
+from ..semantic import method_modes, site_active, visible_declarations
 from .common import expr_key
 
 # Факты о значении должны быть верны на всех путях. Для транзакции достаточно
@@ -60,27 +61,15 @@ def known_kinds(state, name):
     return next((x[2] for x in state if isinstance(x, tuple) and x[:2] == (KIND, name)), frozenset())
 
 
-def narrow(a, e, name, yes, no):
-    eq, ne = (yes, no) if e.op == "==" else (no, yes)
-    calls = [v for v in (e.left, e.right) if isinstance(v, FuncCall)]
-    kind = UNDEF
-    if calls:
-        if any(a.user_method(v) for v in calls) or len(calls) != 2:
-            return yes, no
-        label = next(v for v in calls if v.name.lower() in ("тип", "type")).args[0].value.lower()
-        basic = {v.lower(): v for v in ("Число", "Строка", "Дата", "Булево", UNDEF)}
-        kind = platform_type_names().get(label) or basic.get(label) or {
-            "number": "Число", "string": "Строка", "date": "Дата", "boolean": "Булево", "undefined": UNDEF
-        }.get(label)
-    if kind:
-        old = known_kinds(eq, name)
-        remove = {(KIND, name, old)}
-        eq = (eq - remove) | {(KIND, name, frozenset({kind}))}
-        if kind in old:
-            ne -= remove
-            if len(old) > 1:
-                ne |= {(KIND, name, old - {kind})}
-    return (eq, ne) if e.op == "==" else (ne, eq)
+def narrow(name, kind, eq, ne):
+    old = known_kinds(eq, name)
+    remove = {(KIND, name, old)}
+    eq = (eq - remove) | {(KIND, name, frozenset({kind}))}
+    if kind in old:
+        ne -= remove
+        if len(old) > 1:
+            ne |= {(KIND, name, old - {kind})}
+    return eq, ne
 
 
 def depths(state):
@@ -93,6 +82,7 @@ class Audit:
         self.a = analyzer
         self.types = types
         self.property_results = {}
+        self.empty_receivers = set()
         self.counters = []
         self.handlers = []
 
@@ -175,6 +165,7 @@ class Audit:
             name = e.obj.name.lower()
             if (EMPTY, name) in state:
                 self.a.add("W604", e.obj, f"обращение к {e.obj.name} в ветке, где значение равно Неопределено")
+                self.empty_receivers.add(id(e.obj))
             return state | {(USED, name)}
         return state
 
@@ -252,43 +243,72 @@ def _unknown_execution(call):
     return any(t.low in _DYNAMIC and (i == 0 or tokens[i - 1].text != ".") for i, t in enumerate(tokens))
 
 
+def _active_references(a, scope, views):
+    """Исключённые ветки не содержат ни вызовов, ни строковых ссылок."""
+    if not views:
+        return
+    for node in scope.nodes:
+        if isinstance(node, VarRef):
+            if node.name.lower() not in scope.visible_module or id(node) in scope.assignment_targets:
+                continue
+        elif not isinstance(node, (StringLit, FuncCall)):
+            continue
+        guard = a.call_guard(node)
+        active = [s for s in views if site_active(guard, s)] if guard else views
+        if active:
+            yield node, active
+
+
 def audit_private(a):
     """Только статическая оценка. Строковые ссылки, события и неизвестное выполнение сохраняют имена."""
     def owner(m):
         # В склейке каждый исходный модуль имеет свою область закрытых имён.
         return m.origin[0] if m and m.origin else None
 
-    calls = set(a.handlers)
+    views = {id(m): [s for _, s in method_modes(a.module, m, a.context_of(m), a.form, for_checks=False)]
+             for m in (*a.module.methods, None)}
+    calls = set()
     reads = set()
     words = defaultdict(set)
     unknown = set()
     for scope in a.scopes():
         module = owner(scope.method)
-        for n in scope.nodes:
+        uses = defaultdict(set)
+        for n, active in _active_references(a, scope, views[id(scope.method)]):
             if isinstance(n, StringLit):
-                words[module].update(re.findall(r"\w+", n.value.lower()))
-            if isinstance(n, VarRef) and id(n) not in scope.assignment_targets:
-                reads.add(n.name.lower())
-            if isinstance(n, FuncCall):
-                if _unknown_execution(n):
-                    unknown.add(module)
-                calls.update(m.name.lower() for m in a.bound.get(id(n), ()) if m is not scope.method)
+                keys = re.findall(r"\w+", n.value.lower())
+                words[module].update(keys)
+                names = scope.visible_module.intersection(keys)
+            elif isinstance(n, VarRef):
+                names = (n.name.lower(),)
+            else:
+                calls.update(id(m) for m in a.bound.get(id(n), ()) if m is not scope.method)
+                if not _unknown_execution(n):
+                    continue
+                unknown.add(module)
+                names = scope.visible_module
+            if names:
+                for symbols in active:
+                    uses[symbols].update(names)
+        for symbols, names in uses.items():
+            for decl in visible_declarations(a.module, scope.method, symbols, a.form):
+                reads.update((id(decl), key) for name, _ in decl.names if (key := name.lower()) in names)
     for m in a.module.methods:
         module = owner(m)
-        if module in unknown:
+        if not views[id(m)] or module in unknown:
             continue
         name = m.origin[1] if m.origin else m.name
         if name.lower().startswith("тест_") or name.lower() in {
             "лаб", "обработкапроведения", "обработкаудаленияпроведения", "posting", "undoposting"
         }:
             continue
-        if not (m.export or m.extension or m.name.lower() in calls or name.lower() in words[module]):
+        if not (m.export or m.name.lower() in a.handlers or id(m) in calls or name.lower() in words[module]):
             a.add("W608", m, f"у закрытого метода {name} нет статических вызовов из других методов")
-    if None in unknown:
-        return
-    used = reads | words[None]
+    visible = {id(d) for s in views[id(None)] for d in visible_declarations(a.module, None, s, a.form)}
     for decl in a.module.variables:
+        if id(decl) not in visible:
+            continue
         for i, (name, export) in enumerate(decl.names):
-            if not export and name.lower() not in used:
+            if not export and (id(decl), name.lower()) not in reads:
                 line, col = decl.name_positions[i] if i < len(decl.name_positions) else (decl.line, decl.col)
                 a.add("W609", Node(line=line, col=col), f"закрытая переменная модуля {name} нигде не читается")

@@ -60,6 +60,7 @@ from .common import (
     BOOL_ERR,
     COLLECTIONS,
     NON_ITERABLE,
+    NON_OBJECTS,
     PRIMITIVES,
     UNUSED_RESULT_METHODS,
     Scope,
@@ -70,6 +71,7 @@ from .common import (
     literal_number,
     literal_type,
     method_deprecation,
+    non_numeric_type,
     not_a_number,
     outcomes,
     path_key,
@@ -329,7 +331,7 @@ class Types:
                 if missing is not None:
                     waiting[missing].append((name, expr))
                 continue
-            if kind in ("Неопределено", "NULL", "Объект") or candidates.setdefault(name, kind) != kind:
+            if kind == "Объект" or candidates.setdefault(name, kind) != kind:
                 continue
             if methods or subtractions:
                 for dep in deps:
@@ -435,15 +437,18 @@ class Types:
                         f"Свою переменную объявите через Перем {name}{external_name_hint(self.context)}",
                     )
 
-    def type_rules(self, scope: Scope, inferred: tuple[dict[str, str], set[str], set[str]], zero_reads: set[int],
-                   read_types: dict[int, str]) -> None:
+    def type_rules(self, scope: Scope, inferred: tuple[dict[str, str], set[str], set[str]], flow) -> None:
         types, texts, fresh = inferred
+        read_types = flow.read_types if flow.audit else {}
+        zero_reads = flow.zero_reads
         local_types = {name: kind for name, kind in types.items() if name not in scope.params}
         texts = texts - scope.params.keys()
         statements = {id(s.expr) for s in scope.nodes if isinstance(s, ExprStmt)}
         guarded = self.in_try(scope.body)  # W316 в Попытка молчит: вызов ради его ошибки
 
         def type_of(obj: Node) -> str | None:
+            if id(obj) in flow.excluded_reads or flow.audit and id(obj) in flow.audit.empty_receivers:
+                return None  # Защищённое чтение или уже выдан W604.
             return read_types.get(id(obj)) or self.expr_type(obj, local_types)
 
         def text(side: Node) -> bool:
@@ -451,7 +456,10 @@ class Types:
 
         for n in scope.nodes:
             if isinstance(n, ForEachStmt):
-                self.own_loop_rules(n, type_of(n.iterable))
+                t = type_of(n.iterable)
+                self.own_loop_rules(n, t)
+                if t in NON_OBJECTS or t in NON_ITERABLE:
+                    self.add("W201", n.iterable, f"Итератор для значения не определен: обход значения типа {t}")
             if isinstance(n, FuncCall) and self.user_method(n) is None:
                 self.format_string_rules(n, type_of)
             if isinstance(n, MethodCall):
@@ -476,11 +484,11 @@ class Types:
                         self.add("W316", n, f"результат {n.method}(…) не используется: метод только читает {t} — "
                                             f"нужно присвоить или проверить")
                     self.method_arg_rules(n, t, key)
-                elif t in PRIMITIVES:
+                elif t in NON_OBJECTS:
                     self.add("W201", n, f"Значение не является значением объектного типа ({n.method}): здесь {t}")
             elif isinstance(n, PropAccess):
                 t = type_of(n.obj)
-                if t in PRIMITIVES:
+                if t in NON_OBJECTS:
                     self.add("W201", n, f"Значение не является значением объектного типа ({n.prop}): здесь {t}")
                 elif t in ("Массив", "Соответствие"):
                     self.add("W201", n, f"Поле объекта не обнаружено ({n.prop}): у значения типа {t} свойств нет")
@@ -491,8 +499,6 @@ class Types:
                                             "свойства нет")
             elif isinstance(n, IndexAccess):
                 self.index_rules(n, type_of(n.obj), type_of)
-            elif isinstance(n, ForEachStmt) and (type_of(n.iterable) in PRIMITIVES or type_of(n.iterable) in NON_ITERABLE):
-                self.add("W201", n.iterable, f"Итератор для значения не определен: обход значения типа {type_of(n.iterable)}")
             elif isinstance(n, BinOp):
                 # для литералов type_of — их литеральный тип, так что одна проверка покрывает и литералы
                 self.binop_rules(n, type_of, text, zero_reads, fresh)
@@ -504,14 +510,13 @@ class Types:
             elif isinstance(n, UnaryOp) and literal_type(n.operand) is None:
                 # -М, !М у коллекции, -С у строки не с числом — как у литералов
                 t = type_of(n.operand)
-                if n.op in "-+" and (t in COLLECTIONS or platform_method_table(t) is not None or t == "Дата"
-                                     or text(n.operand)):
+                if n.op in "-+" and (non_numeric_type(t) or t == "Дата" or text(n.operand)):
                     self.add("W204", n, rt.NUMBER_ERR)
-                elif n.op == "!" and (t in COLLECTIONS or platform_method_table(t) is not None or t == "Дата"):
+                elif n.op == "!" and (non_numeric_type(t) or t == "Дата"):
                     self.add("W204", n, BOOL_ERR)
         for c, _ in conditions(scope.nodes):
             t = type_of(c) if literal_type(c) is None else None
-            if t in COLLECTIONS or platform_method_table(t) is not None or t == "Дата":
+            if non_numeric_type(t) or t == "Дата":
                 self.add("W204", c, BOOL_ERR)
         self.table_rules(scope, type_of, types)
 
@@ -712,7 +717,7 @@ class Types:
     def index_rules(self, n: IndexAccess, t: str | None, type_of=literal_type) -> None:
         index = literal_number(n.index)
         index_type = type_of(n.index)
-        if t in PRIMITIVES or t in NON_ITERABLE:
+        if t in NON_OBJECTS or t in NON_ITERABLE:
             self.add("W201", n, f"Получение элемента по индексу для значения не определено: здесь {t}")
         elif t in ("Структура", "ФиксированнаяСтруктура") and (
                 index is not None or index_type not in (None, "Строка")):

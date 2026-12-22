@@ -49,7 +49,7 @@ from ..nodes import (
     VarRef,
     WhileStmt,
 )
-from ..paths import cfor_bounds, first_iteration
+from ..paths import cfor_bounds, cfor_delta, first_iteration
 from ..platform_data import (
     BEFORE_AFTER_ANNOTATIONS,
     CALLBACK_RUNNERS,
@@ -419,7 +419,7 @@ class LogicRules:
         if not first_iteration(n):
             self.add("W327", n, f"условие ложно уже в начале ({head}): тело не выполнится ни разу")
             return
-        delta = self.cfor_delta(n.step, var)
+        delta = cfor_delta(n.step, var)
         if delta is None:
             return
         writes, everything, _, _ = flow.writes(n.body)
@@ -428,18 +428,6 @@ class LogicRules:
         if (delta <= 0 and op in ("<", "<=") or delta >= 0 and op in (">", ">=")) and not exits(n.body):
             self.add("W327", n, f"шаг {diagnostic_number(delta)} не ведёт к границе ({head}): условие не станет ложным — "
                                 f"цикл не кончится")
-
-    @staticmethod
-    def cfor_delta(step, var: str):
-        """Шаг Для (;;) числом: i++, i += 2, i = i - 1 (i-- — AugAssign «-» 1); иначе None."""
-        if isinstance(step, AugAssign) and isinstance(step.target, VarRef) and step.target.name.lower() == var \
-                and step.op in "+-" and (k := literal_number(step.expr)) is not None:
-            return k if step.op == "+" else k.copy_negate()
-        if isinstance(step, AssignStmt) and isinstance(step.target, VarRef) and step.target.name.lower() == var \
-                and isinstance(step.expr, BinOp) and step.expr.op in "+-" and isinstance(step.expr.left, VarRef) \
-                and step.expr.left.name.lower() == var and (k := literal_number(step.expr.right)) is not None:
-            return k if step.expr.op == "+" else k.copy_negate()
-        return None
 
     # ----- W310: элемент или свойство — в переприсваиваемый параметр по ссылке -----
 

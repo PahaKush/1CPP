@@ -58,6 +58,8 @@ from ..platform_data import GLOBAL_CONTEXT_1C, platform_members, platform_type_n
 from ..symbols import declared_names, scope_symbols
 
 PRIMITIVES = {"Число", "Строка", "Булево", "Дата"}
+EMPTY_TYPES = {"Неопределено", "NULL"}
+NON_OBJECTS = PRIMITIVES | EMPTY_TYPES
 # больше-меньше 1С сравнивает у совпадающих примитивных типов — «(Булево, Число, Строка, Дата)» в самом тексте ошибки:
 # дата с датой — можно («ДатаПубликации <= '20140101'»)
 ORDERABLE = {"Число", "Строка", "Булево", "Дата"}
@@ -158,6 +160,11 @@ def reference_type(t: str | None) -> bool:
     return t in COLLECTIONS or t not in BY_VALUE and platform_method_table(t) is not None
 
 
+def non_numeric_type(t: str | None) -> bool:
+    """Тип исключает приведение к числу. None означает, что тип неизвестен."""
+    return t in EMPTY_TYPES or t == "Объект" or t in COLLECTIONS or platform_method_table(t) is not None
+
+
 def not_a_number(node: Node) -> bool:
     if isinstance(node, StringLit):
         try:
@@ -167,8 +174,7 @@ def not_a_number(node: Node) -> bool:
         except rt.EmulatorLimit:
             return False  # Предел эмулятора не доказывает ошибку в 1С.
         return False
-    t = literal_type(node)
-    return t in ("Неопределено", "NULL", "Объект") or t in COLLECTIONS or platform_method_table(t) is not None
+    return non_numeric_type(literal_type(node))
 
 
 def not_a_boolean(node: Node) -> bool:
@@ -176,7 +182,7 @@ def not_a_boolean(node: Node) -> bool:
         # пробельные символы по краям — те же, что срезает эмулятор (runtime.to_bool): "Да" + U+3000 — Истина
         return node.value.strip(rt.WHITESPACE_1C).lower() not in rt.BOOL_WORDS
     t = literal_type(node)
-    return t in ("Неопределено", "NULL", "Объект", "Дата") or t in COLLECTIONS or platform_method_table(t) is not None
+    return t == "Дата" or non_numeric_type(t)
 
 
 def date_arithmetic_error(op: str, tl: str | None, tr: str | None) -> int | None:
@@ -252,7 +258,7 @@ def augmented_type(t: str | None, op: str) -> str | None:
     """Тип после Х op= …: коллекция остаётся (операция на ней падает, нового значения нет), число —
     число, строка после + — строка, после - * / % — число («5» - 1 = 4) или ошибка: строка, оставшаяся
     строкой и после -=, дала бы ложный W204 на С < 5."""
-    if t in COLLECTIONS or platform_method_table(t) is not None or t == "Число" or t == "Дата" and op in ("+", "-"):
+    if non_numeric_type(t) or t == "Число" or t == "Дата" and op in ("+", "-"):
         return t
     if t == "Строка":
         return "Строка" if op == "+" else "Число"

@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from sys import maxsize
 from typing import TYPE_CHECKING
 
 from ..ast_utils import CALLS, LOOPS, byref_cells, eval_touched, walk
@@ -14,7 +13,6 @@ from ..lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from ..nodes import (
     ACCESSES,
     ASSIGNMENTS,
-    ArrayLit,
     AssignStmt,
     AugAssign,
     AwaitExpr,
@@ -30,12 +28,12 @@ from ..nodes import (
     NewDynamic,
     NewObj,
     Node,
+    NullLit,
     PreprocIf,
     RangeForStmt,
     RegionMark,
     ReturnStmt,
     StringLit,
-    StructLit,
     SwitchStmt,
     Ternary,
     ThrowStmt,
@@ -45,8 +43,8 @@ from ..nodes import (
     VarRef,
     WhileStmt,
 )
-from ..paths import LoopPaths, branch_states, cfor_bounds, first_iteration
-from ..platform_data import method_argument_outputs, preserves_args
+from ..paths import LoopPaths, branch_states, first_iteration, literal_iterations
+from ..platform_data import method_argument_outputs, platform_type_names, preserves_args
 from ..preproc import evaluate, exhaustive
 from ..semantic import method_modes
 from .audit import (
@@ -55,6 +53,7 @@ from .audit import (
     EXTERNAL,
     KIND,
     TX,
+    UNDEF,
     UNREACHABLE,
     USED,
     Audit,
@@ -65,6 +64,7 @@ from .audit import (
     narrow,
 )
 from .common import (
+    EMPTY_TYPES,
     FILLED,
     TYPEOF,
     UNDEF_CHECKS,
@@ -91,6 +91,7 @@ if TYPE_CHECKING:
 FACT = "?"
 # (ZERO, имя) — локальная переменная равна числовому нулю на всех путях до этой точки.
 ZERO = "ноль"
+EXCLUDED = "исключённый тип"
 # Исход условия несовместим с известным нулём. Путь исключён только для W204.
 ZERO_UNREACHABLE = ("невозможный исход для W204",)
 # Возможный выходной параметр снимает W302, но не гарантирует запись.
@@ -145,22 +146,21 @@ def undef_check_var(e: Node) -> VarRef | None:
     return one_var_call(e, UNDEF_CHECKS)
 
 
-def guard(e: Node) -> tuple[str, bool] | None:
-    """(переменная, при каком исходе условия она точно не Неопределено) — для сужения в Flow.cond."""
-    v = one_var_call(e, FILLED)
-    if v is not None:
-        return v.name.lower(), True
-    if isinstance(e, BinOp) and e.op in ("==", "!="):
-        eq = e.op == "=="
-        for a, b in ((e.left, e.right), (e.right, e.left)):
-            if isinstance(a, VarRef) and isinstance(b, UndefLit):
-                return a.name.lower(), not eq
-            v, t = one_var_call(a, TYPEOF), b
-            if v is not None and isinstance(t, FuncCall) and t.name.lower() in ("тип", "type") and len(t.args) == 1 and (
-                isinstance(t.args[0], StringLit)
-            ):
-                undef = t.args[0].value.strip().lower() in ("неопределено", "undefined")
-                return v.name.lower(), (not eq) if undef else eq
+_BASIC_TYPES = {v.lower(): v for v in ("Число", "Строка", "Дата", "Булево", UNDEF, "NULL")}
+_BASIC_TYPES.update(number="Число", string="Строка", date="Дата", boolean="Булево", undefined=UNDEF)
+
+
+def comparison_guard(analyzer, e: BinOp) -> tuple[VarRef, str | None, bool] | None:
+    """Переменная, проверяемый тип и признак прямого сравнения с пустым значением."""
+    for left, right in ((e.left, e.right), (e.right, e.left)):
+        if isinstance(left, VarRef) and isinstance(right, (UndefLit, NullLit)):
+            return left, UNDEF if isinstance(right, UndefLit) else "NULL", True
+        var = one_var_call(left, TYPEOF)
+        if (var is not None and isinstance(right, FuncCall) and right.name.lower() in ("тип", "type")
+                and len(right.args) == 1 and isinstance(right.args[0], StringLit)
+                and not analyzer.user_method(left) and not analyzer.user_method(right)):
+            label = right.args[0].value.strip().lower()
+            return var, _BASIC_TYPES.get(label) or platform_type_names().get(label), False
     return None
 
 
@@ -205,6 +205,7 @@ class Flow:
         self.types = types if types is not None else {}
         self.track_types = not isinstance(analyzer, Probe) and (analyzer.audit or analyzer.performance)
         self.read_types: dict[int, str] = {}
+        self.excluded_reads: set[int] = set()
         self.audit = Audit(analyzer, self.types) if not isinstance(analyzer, Probe) and analyzer.audit else None
         self.track_zeros = not isinstance(analyzer, Probe) and any(
             isinstance(n, (BinOp, AugAssign)) and n.op in ("/", "%") for n in scope.nodes)
@@ -336,7 +337,7 @@ class Flow:
         def valid(x):
             if isinstance(x, str):
                 return True
-            if x[0] in (ZERO, USED, EMPTY, KIND, EXTERNAL, CONSTANT):
+            if x[0] in (ZERO, USED, EMPTY, KIND, EXTERNAL, CONSTANT, EXCLUDED):
                 names, everything, _, _ = self.writes(s)
                 return not everything and x[1] not in names
             return x[0] != FACT or not self.spoils(x[1], s)
@@ -422,6 +423,12 @@ class Flow:
             self.check(e, state)
             if self.track_types and len(kinds := known_kinds(state, e.name.lower())) == 1:
                 self.read_types[id(e)] = next(iter(kinds))
+            key = e.name.lower()
+            kind = self.types.get(key)
+            if self.audit and kind not in EMPTY_TYPES:
+                kind = self.read_types.get(id(e))
+            if kind in EMPTY_TYPES and (EXCLUDED, key, kind) in state:
+                self.excluded_reads.add(id(e))
             return state
         checked = undef_check_var(e)
         if checked is not None and not self.never_written(checked.name):
@@ -514,29 +521,53 @@ class Flow:
             ryes, rno = self.cond(e.right, lno)
             return join([lyes, ryes]), rno
         state = self.read(e, state)
-        yes = no = state
+        yes, no = state, self.transaction_false(e, state)
         if self.audit and id(e) in self.audit.property_results:
             key, kind = self.audit.property_results[id(e)]
             yes = (yes - {(KIND, key, known_kinds(yes, key))}) | {(KIND, key, frozenset({kind}))}
-        g = guard(e)
-        if g is not None and not self.never_written(g[0]):
-            name, when_true = g
-            narrowed = state | {name}
-            yes, no = (narrowed, state) if when_true else (state, narrowed)
-        if self.audit and isinstance(e, BinOp) and e.op in ("==", "!=") and g:
-            yes, no = narrow(self.a, e, g[0], yes, no)
-            checked = undef_check_var(e)
-            if checked is not None:
-                key = checked.name.lower()
-                if (USED, key) in state:
-                    self.a.add("W604", checked, f"{checked.name} уже разыменована до проверки на Неопределено")
-                if e.op == "==":
-                    yes |= {(EMPTY, key)}
-                else:
-                    no |= {(EMPTY, key)}
+        filled = one_var_call(e, FILLED)
+        if filled is not None and not self.a.user_method(e):
+            name = filled.name.lower()
+            if not self.never_written(name):
+                yes |= {name}
+            if self.types.get(name) in EMPTY_TYPES or self.audit:
+                yes |= {(EXCLUDED, name, t) for t in EMPTY_TYPES}
+        elif isinstance(e, BinOp) and e.op in ("==", "!=") and (guard := comparison_guard(self.a, e)):
+            var, kind, direct = guard
+            eq, ne = self.comparison_states(var, kind, direct, state)
+            yes, no = (eq, ne) if e.op == "==" else (ne, eq)
         if self.track_zeros:
             return self.zero_guard(e, yes, no)
         return yes, no
+
+    def transaction_false(self, cond, state):
+        """Ложный исход проверки транзакции без повторного чтения условия."""
+        if self.audit and cond is not None and state is not None:
+            call, positive = atom(cond)
+            if (positive and isinstance(call, FuncCall) and not call.args
+                    and self.a.platform_calls.get(id(call)) in ("транзакцияактивна", "transactionactive")):
+                return state - depths(state)
+        return state
+
+    def comparison_states(self, var, kind, direct, state):
+        name = var.name.lower()
+        eq = ne = state
+        if not self.never_written(name):
+            if kind == UNDEF:
+                ne |= {name}
+            elif not direct:
+                eq |= {name}
+        if kind and (self.types.get(name) in EMPTY_TYPES or self.audit):
+            eq |= {(EXCLUDED, name, t) for t in EMPTY_TYPES if t != kind}
+            if kind in EMPTY_TYPES:
+                ne |= {(EXCLUDED, name, kind)}
+        if self.audit and kind:
+            if direct and kind == UNDEF:
+                if (USED, name) in state:
+                    self.a.add("W604", var, f"{var.name} уже разыменована до проверки на Неопределено")
+                eq |= {(EMPTY, name)}
+            eq, ne = narrow(name, kind, eq, ne)
+        return eq, ne
 
     @staticmethod
     def zero_guard(e: Node, yes, no):
@@ -654,10 +685,6 @@ class Flow:
                 outs.append(self.block(s.else_body, branch_state()))
             self.views = initial
             return join(outs)
-        if isinstance(s, WhileStmt):
-            yes, no = self.cond(s.cond, state)
-            paths, end = self.loop(s, yes, first)
-            return join(paths.exits(no, end, first=first, forever=is_true(s.cond)))
         if isinstance(s, ForEachStmt):
             paths, end = self.loop(s, state | {s.var.lower()}, first)
             return join(paths.exits(state, end, first=first))
@@ -668,18 +695,18 @@ class Flow:
             if self.audit:
                 self.audit.counters.pop()
             return join(paths.exits(state, end, first=first))
-        if isinstance(s, CForStmt):
+        if isinstance(s, (WhileStmt, CForStmt)):
             yes, no = self.cond(s.cond, state)
-            paths, before_step = self.loop(s, yes, first)
-            # шаг — после тела или Продолжить: то, что присвоено в теле, в шаге уже есть
-            after_step = before_step
-            if s.step is not None and before_step is not None:
-                after_step = self.stmt(s.step, before_step)
-            elif s.step is not None and yes is not None and s.body:
-                # тело выполняется, но каждый путь в нём выходит из цикла (Возврат, Прервать, ВызватьИсключение)
-                self.a.add("W303", s.step, "недостижимый шаг: каждый путь в теле выходит из цикла (Возврат, Прервать, "
-                                           "ВызватьИсключение) — цикл выполнится не больше одного раза")
-            return join(paths.exits(no, after_step, first=first, forever=s.cond is None or is_true(s.cond)))
+            paths, end = self.loop(s, yes, first)
+            step = s.step if isinstance(s, CForStmt) else None
+            if step is not None and end is not None:
+                end = self.stmt(step, end)
+            elif step is not None and yes is not None and s.body:
+                self.a.add("W303", step, "недостижимый шаг: каждый путь в теле выходит из цикла (Возврат, Прервать, "
+                                         "ВызватьИсключение) — цикл выполнится не больше одного раза")
+            # Прервать обходит шаг и проверку условия.
+            end = self.transaction_false(s.cond, end)
+            return join(paths.exits(no, end, first=first, forever=s.cond is None or is_true(s.cond)))
         if isinstance(s, SwitchStmt):
             state = self.read(s.expr, state)
             outs = []
@@ -718,31 +745,12 @@ class Flow:
 
     def iteration_count(self, stmt):
         """Известное число проходов прямого тела. Не разворачиваем цикл."""
-        if isinstance(stmt, ForEachStmt):
-            if isinstance(stmt.iterable, ArrayLit):
-                return len(stmt.iterable.elements)
-            if isinstance(stmt.iterable, StructLit):
-                return len(stmt.iterable.items)
-            return None
-        if isinstance(stmt, RangeForStmt):
-            start, op, stop = literal_number(stmt.init.expr), "<=", literal_number(stmt.stop)
-            step = 1
-        elif isinstance(stmt, CForStmt) and (bounds := cfor_bounds(stmt)):
-            start, op, stop = bounds
-            step = self.a.cfor_delta(stmt.step, stmt.init.target.name.lower())
-            if not step or op not in (("<", "<=") if step > 0 else (">", ">=")):
+        count = literal_iterations(stmt)
+        if count is not None and not isinstance(stmt, ForEachStmt):
+            names, everything, _, _ = self.writes(stmt.body)
+            if everything or stmt.init.target.name.lower() in names:
                 return None
-        else:
-            return None
-        var = stmt.init.target.name.lower()
-        names, everything, _, _ = self.writes(stmt.body)
-        if everything or var in names:
-            return None
-        # До int отсекаем большие порядки, например 1e10000000.
-        if any(x is None or not -maxsize <= x <= maxsize or x != int(x) for x in (start, stop, step)):
-            return None
-        width = abs(int(stop) - int(start)) + int(op in ("<=", ">="))
-        return 1 + (width - 1) // abs(int(step))
+        return count
 
     def loop(self, stmt, inside, first):
         """Выходы через Прервать и состояние после тела или Продолжить."""
