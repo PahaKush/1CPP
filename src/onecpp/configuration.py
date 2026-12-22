@@ -92,7 +92,8 @@ def visible_modes(flags: set[str]) -> str:
 
 
 KIND_MODES = {"ObjectModule": "SXK", "ManagerModule": "SXK", "RecordSetModule": "SXK", "ValueManagerModule": "SXK",
-              "Form": "TWKS", "CommandModule": "TWKS", "SessionModule": "S", "ManagedApplicationModule": "TW",
+              "Form": CONTEXT_MODES["form"], "CommandModule": CONTEXT_MODES["command"],
+              "SessionModule": "S", "ManagedApplicationModule": "TW",
               "OrdinaryApplicationModule": "K", "ExternalConnectionModule": "X", "ServiceModule": "S"}
 SERVICE_GROUPS = frozenset({"WebServices", "HTTPServices", "WebSocketClients"})
 ROOT_MODULES = frozenset({"SessionModule", "ManagedApplicationModule", "OrdinaryApplicationModule",
@@ -1112,11 +1113,20 @@ def context_kind(name: str) -> ModuleKind:
 
 
 @cache
-def standalone_context(name: str) -> ModuleContext:
+def standalone_context(name: str, *, common: bool = False) -> ModuleContext:
     """Явный --context без --config. Ограничиваем виды, сохраняя открытый набор имён конфигурации."""
     kind = context_kind(name)
     modes = CONTEXT_MODES[name]
-    return ModuleContext(modes, names=dict.fromkeys(modes, kind.attrs), form=kind.directives,
+    module_type = "CommandModule" if kind.command else ""
+    if common and name in ("server", "client", "extconn"):
+        module_type = "Common"
+    event_family = {"object": "O", "command": "C"}.get(name)
+    shared = platform_functions() if name == "form" else {}
+    functions = {k: shared[k] | family_functions(kind.own) for k in modes} if shared else {}
+    return ModuleContext(modes, names=dict.fromkeys(modes, kind.attrs), form=name == "form",
+                         functions=functions, shared_functions=shared,
+                         directed=kind.directives, kind=module_type,
+                         event_handlers=module_events()[event_family] if event_family else frozenset(),
                          own_vars=kind.attrs, own_families=kind.own, config_names=kind.attrs,
                          shared_names={}, complete=False)
 
@@ -1160,7 +1170,7 @@ def _extension_headers(path: Path, modes: str, kind: str) -> dict:
     return result
 
 
-def bsl_module_context(cfg: Configuration, path: Path) -> ModuleContext | None:
+def bsl_module_context(cfg: Configuration, path: Path) -> ModuleContext:
     """Сопоставить BSL расширения с основной выгрузкой по структуре каталогов или плоскому имени."""
     place = module_file_place(path)
     stem = path.stem
@@ -1171,22 +1181,26 @@ def bsl_module_context(cfg: Configuration, path: Path) -> ModuleContext | None:
         elif kind not in ROOT_MODULES:
             count = 4 if folder.parent.name.lower() in ("forms", "commands") else 2
             stem = ".".join((*folder.parts[-count:], path.stem))
-    mapped = module_place(stem)
-    if mapped and mapped[0] != "Common" and not (cfg.path / mapped[1]).exists():
-        # Расширение может добавлять собственные объекты и формы.
-        return None
-    return module_context(cfg, stem)
+    return module_context(cfg, stem, bsl_path=path)
+
+
+def _extension_folder(path: Path, rel: Path, extensions: tuple[Path, ...]) -> Path:
+    """Для плоского имени ищем собственные реквизиты в однозначно определяемой выгрузке."""
+    if place := module_file_place(path):
+        return place[1]
+    matches = [root / rel for root in extensions
+               if (root / rel).is_dir() or (root / rel).with_suffix(".xml").is_file()]
+    return matches[0] if len(matches) == 1 else path.parent / rel
 
 
 def module_context(cfg: Configuration, stem: str, modes: str | None = None, form: bool = False,
-                   obj: bool = False) -> ModuleContext:
+                   obj: bool = False, *, default_context: str | None = None, common: bool = False,
+                   bsl_path: Path | None = None) -> ModuleContext:
     """Модуль конфигурации по имени файла: виды, в которых 1С его компилирует, и имена в каждом. Модуля в выгрузке
-    нет (новый) — виды modes (onecpp check --context) или все пять; form — новый модуль формы (вызывающий решает, как
-    без выгрузки: --context form или директивы текста): имена и методы формы — из справки, своих реквизитов нет, а
-    директивы делят клиент и сервер; obj — новый модуль объекта (--context object): имена и методы объекта из справки
-    (Ссылка, Записать()), как без выгрузки; иначе свои имена — никакие, и директивы клиент и сервер не делят. Модулю из
-    выгрузки вид — по выгрузке, form и obj не меняют его. ValueError — такого общего модуля, объекта или формы в
-    выгрузке нет, а имя на модуль выгрузки похоже."""
+    нет (новый) — default_context задаёт вид как у отдельного файла с --context. Для прежних вызовов Python
+    form и obj задают форму и объект, modes ограничивает виды компиляции. Описатель существующего модуля
+    всегда берётся из выгрузки. Если объекта в основе нет, bsl_path позволяет проверить собственный
+    модуль расширения. Для 1CPP отсутствие каталога объекта остаётся ошибкой."""
     functions = cfg.functions_by_mode()
     place = module_place(stem)
     own: frozenset[str] = frozenset()
@@ -1197,16 +1211,19 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     attributes = {}
     assumed = frozenset()
     title = stem
-    if place is None or place[0] == "Common" and stem.lower() not in cfg.common:
-        kind_modes = modes or (KIND_MODES["Form"] if form else ALL_MODES)
-        directed = form
-        kind = ""
-        family = "F" if form else "O" if obj else ""
-        if family:
-            own = own_names(family)
-            families = (family,)
+    if place is None or (place[0] == "Common" and stem.lower() not in cfg.common):
+        found_in_dump = False
+        default = default_context or ("form" if form else "object" if obj else None)
+        fallback = (standalone_context(default, common=common) if default
+                    else ModuleContext(ALL_MODES, kind="Common" if common else ""))
+        # Прежний obj=True без modes добавляет имена объекта во всех видах.
+        kind_modes = modes or (fallback.modes if default_context or form else ALL_MODES)
+        form, directed, kind = fallback.form, fallback.directives_split, fallback.kind
+        own, families, handlers = fallback.own_vars, fallback.own_families, fallback.event_handlers
+        if families:
             own_functions = family_functions(families)
     elif place[0] == "Common":
+        found_in_dump = True
         kind_modes = cfg.common[stem.lower()][0]
         form = False
         directed = False
@@ -1215,8 +1232,11 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     else:
         kind, rel = place
         folder = cfg.path / rel
-        if not folder.exists():
-            raise ValueError(f"{stem}: в выгрузке {cfg.path} нет {rel.as_posix()}")
+        found_in_dump = folder.is_dir()
+        if not found_in_dump:
+            if bsl_path is None:
+                raise ValueError(f"{stem}: в выгрузке {cfg.path} нет {rel.as_posix()}")
+            folder = _extension_folder(bsl_path, rel, cfg.extensions)
         kind_modes = KIND_MODES[kind]
         form = kind == "Form"
         directed = kind in DIRECTED_KINDS
@@ -1236,7 +1256,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     app_modes = {n: available for n in cfg.app_vars
                  if (available := "".join(k for k in kind_modes if k in cfg.app_var_modes.get(n, ALL_MODES)))}
     extension_headers = None
-    if place and kind:
+    if found_in_dump:
         file = {"Common": "Module", "Form": "Form/Module", "ServiceModule": "Module"}.get(kind, kind)
         rel = Path("CommonModules") / cfg.common_names.get(stem.lower(), stem) if kind == "Common" else place[1]
         base_file = cfg.path / rel / "Ext" / (file + ".bsl")
@@ -1257,4 +1277,4 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
                          manager_methods_only=manager_methods_only,
                          catalog_manager=catalog_manager, own_families=families, object_properties_known=kind in KIND_FAMILY,
                          metadata=partial(metadata_names, cfg), type_error=partial(metadata_type_error, cfg),
-                         extension_headers=extension_headers)
+                         extension_headers=extension_headers, found_in_dump=found_in_dump)

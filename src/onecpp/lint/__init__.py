@@ -11,7 +11,7 @@ from collections import defaultdict, deque
 
 from ..ast_utils import walk
 from ..bslcheck import check
-from ..configuration import context_kind
+from ..configuration import context_kind, standalone_context
 from ..context import UNKNOWN, ModuleContext, ModuleKind
 from ..errors import too_deep
 from ..lexer import normalize_newlines
@@ -105,7 +105,7 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
     """B005 (метода, свойства, перечисления, типа нет в контексте: ПоказатьВопрос в &НаСервере fn) и B006 (опечатка в
     функции или типе платформы: СтрДлинна, Новый Масив) — bslcheck по BSL транслятора, в строках 1C++ (карта строк
     транслятора; строки служебных функций пропускаются). Контекст — только явный context (server, client, extconn,
-    form, object). По тексту 1C++ модуль формы от общего модуля с директивами не отличить.
+    form, object, command). По директивам в тексте 1C++ нельзя надёжно отличить общий модуль, команду и форму.
     Без явно заданного контекста B005 пропускается.
     module — дерево или подготовленный модуль (semantic.prepare); transpiled — готовые (транслятор, BSL); source — текст
     1C++ для колонки. extern — имена глобального контекста конфигурации (--extern): не опечатка и не чужой контекст, как
@@ -119,6 +119,8 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
     kind = (config.module_kind() if config is not None else context if isinstance(context, ModuleKind)
             else context_kind(context) if context else UNKNOWN)
     if transpiled is None:
+        if config is None and kind.command:
+            config = standalone_context("command")
         module = prepare(module, config, extern=extern)
         # вид модуля без описателя — по --context, как у onecpp bsl --context: делят ли директивы клиент и сервер
         t = BSLTranspiler(context=config, form=None if config is not None or kind is UNKNOWN else kind.directives)

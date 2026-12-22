@@ -13,7 +13,7 @@ import itertools
 import re
 
 from .ast_utils import chain_head, switch_needs_snapshot
-from .context import ModuleContext, form_module
+from .context import ModuleContext, helper_directive
 from .errors import too_deep
 from .lowering import continue_in_try, value_base
 from .nodes import (
@@ -35,7 +35,6 @@ from .nodes import (
     IfStmt,
     IndexAccess,
     MethodCall,
-    Module,
     NewDynamic,
     NewObj,
     Node,
@@ -123,13 +122,8 @@ class BSLTranspiler:
         self.own_form = form
         self.own_outer = frozenset(n.lower() for n in outer_names)
         self.own_context = context
-        self.configure(context)
-        self.reset()
-
-    def configure(self, context: ModuleContext | None) -> None:
-        """Описатель этой трансляции: свой (конструктора) или подготовленного модуля."""
         self.context = context
-        self.form = context.form if self.own_form is None and context is not None else self.own_form
+        self.reset()
 
     def outer_for(self, m: FuncDecl | None) -> set[str]:
         """Записываемые имена снаружи, которые видит метод m (None — тело модуля): свои (outer конструктора) и
@@ -151,7 +145,6 @@ class BSLTranspiler:
         self.source_map: list[int] = []  # строка BSL (с 1, индекс + 1) -> строка 1C++ (0 — служебная)
         self.module_vars: set[str] = set()
         self.visible_vars: set[str] = set()  # Перем модуля, которые видит текущий метод (semantic.sees_var)
-        self.module: Module | None = None
         self.method: FuncDecl | None = None
         self.symbols: Symbols = scope_symbols([])  # таблица имён текущего метода или тела модуля (onecpp.symbols)
         self.stmt_head: int | None = None  # id узла в начале оператора (at_head)
@@ -565,8 +558,8 @@ class BSLTranspiler:
             " Экспорт" if node.export else "")
         self.src_line = node.line
         self.method = node
-        self.visible_vars = (module_vars_of(self.module, node, context=self.context, form=self.own_form)
-                             if self.module is not None else set(self.module_vars))
+        self.visible_vars = (module_vars_of(self.prepared.module, node, context=self.context, form=self.prepared.form)
+                             if self.prepared is not None else set(self.module_vars))
         self.symbols = scope_symbols(node.body, node.params, self.visible_vars, self.outer_for(node))
         try:
             out = self.deprecation_comment(node)
@@ -683,10 +676,9 @@ class BSLTranspiler:
         prepared = prepare(ast, self.own_context, extern=self.own_outer, form=self.own_form)
         module = prepared.module
         self.reset()
-        self.configure(prepared.context)
+        self.context = prepared.context
         self.prepared = prepared
         self.module_vars = {name.lower() for d in module.variables for name, _ in d.names}
-        self.module = module
         self.comments = module.comments if self.keep_comments else []
         methods: list[list[str]] = []
         # Перем модуля в #Область и #Если (ОписаниеПеременных в БСП, под «#Если Сервер … Тогда» в модуле объекта):
@@ -764,9 +756,8 @@ class BSLTranspiler:
         helpers = [self.emit_array_helper(n) for n in sorted(self.array_arities)]
         if self.object_helper:
             helpers.append(self.emit_object_helper())
-        form = self.form if self.form is not None else form_module(module)
-        if form:
-            helpers = [["&НаКлиентеНаСервереБезКонтекста", *h] for h in helpers]
+        if helpers and (directive := helper_directive(module, prepared.context, prepared.form)):
+            helpers = [[directive, *h] for h in helpers]
         methods += helpers
         if extra_methods.strip():
             methods.append(extra_methods.strip("\n").split("\n"))

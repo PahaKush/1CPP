@@ -26,11 +26,10 @@ bsl и check проверяют имена и вызовы по данным к�
 «//» — комментарий; на них нет W100. Ключ можно повторить.
 
 check показывает и B005, B006 bslcheck по BSL транслятора: метода, свойства, перечисления
-или типа нет в контексте модуля, опечатка в функции или типе платформы. --context server|client|extconn|form|object
-— контекст модуля (form — модуль формы с директивами &НаКлиенте…); без него B005 молчит: модуль формы от общего
-модуля с директивами по тексту не отличить. У bsl --context решает директиву служебных функций транслятора
-(_1cppМассивN, _1cppВыражение): в модуле формы — &НаКлиентеНаСервереБезКонтекста, в общем модуле и модуле команды
-(client) — без директивы; без ключа модуль с директивами считается модулем формы.
+или типа нет в контексте модуля, опечатка в функции или типе платформы. --context server|client|extconn|form|object|command
+задаёт контекст модуля. Без него и без выгрузки B005 молчит. Служебные функции bsl получают в форме
+&НаКлиентеНаСервереБезКонтекста, в команде (--context command) — &НаКлиентеНаСервере.
+В общем модуле они остаются без директивы. Без подсказок модуль с директивами считается формой.
 
 run выполняет программу в эмуляторе байт-кода (vm, по умолчанию) или в
 OneScript (oscript) — настоящей среде BSL с полной стандартной библиотекой.
@@ -52,10 +51,12 @@ import argparse
 import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
 from .bytecode import compile_program
+from .context import CONTEXT_MODES, form_module
 from .errors import CompileError
 from .lexer import read_source
 from .oscript import OScriptTimeout
@@ -157,25 +158,25 @@ def _entry_outside_preproc(module, entry: str, engine: str) -> str:
     return f"метод {entry} объявлен только под {guard_text(named[0].preproc)}, а {where} — в модуле его нет"
 
 
-def config_context(config: str, path: str | Path, context: str | None, module=None, *, extensions=()):
+def config_context(config: str, path: str | Path, context: str | None, module=None, *, extensions=(), common=False):
     """Выгрузка задаёт вид существующего модуля. Для нового модуля вид задаёт --context.
-    Без --context определяем форму по директивам. При --module common дерево для
-    автоопределения не передаём. Для неверного пути или описания возможна ValueError."""
+    У отдельного файла без --module common и --context определяем форму по директивам."""
     from .configuration import read_configuration
 
-    return _module_config_context(read_configuration(config, extensions=extensions), Path(path).stem, context, module)
+    cfg = read_configuration(config, extensions=extensions)
+    return _module_config_context(cfg, Path(path).stem, context, module, common=common)
 
 
-def _module_config_context(cfg, stem: str, context: str | None, module=None):
+def _module_config_context(cfg, stem: str, context: str | None, module=None, *, common=False):
     from .configuration import module_context
-    from .context import CONTEXT_MODES, form_module
 
-    form = context == "form" or context is None and module is not None and form_module(module)
-    return module_context(cfg, stem, CONTEXT_MODES.get(context or ""), form, obj=context == "object")
+    inferred = not common and context is None and module is not None and form_module(module)
+    ctx = module_context(cfg, stem, default_context="form" if inferred else context, common=common)
+    return replace(ctx, inferred_form=True) if inferred and not ctx.kind else ctx
 
 
 def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = frozenset(),
-               context: str | None = None, config: str | None = None, *, common: bool = False, extensions=(),
+               context: str | None = None, config: str | None = None, *, extensions=(),
                audit: bool = False, performance: bool = False, queries: bool = False,
                query_style: bool = False, style: bool = False) -> int:
     """onecpp check каталог: модули конфигурации склеиваются (onecpp.linker), и анализатор видит вызовы
@@ -204,7 +205,7 @@ def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = fr
 
         def context_for(name, module):
             try:
-                return _module_config_context(cfg, name, context, None if common else module)
+                return _module_config_context(cfg, name, context, common=True)
             except (OSError, ValueError) as e:
                 raise LinkError(name, f"--config: {e}") from None
 
@@ -419,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bsl.add_argument("--check", action="store_true", help="проверить результат через oscript -check")
     p_bsl.add_argument("--comments", action="store_true",
                        help="перенести и комментарии внутри методов (описание метода и шапка файла — всегда)")
-    p_bsl.add_argument("--context", choices=["server", "client", "extconn", "form", "object"], default=None,
+    p_bsl.add_argument("--context", choices=tuple(CONTEXT_MODES), default=None,
                        help="виды компиляции для проверки объявлений, вызовов и генерации служебных функций")
     p_bsl.add_argument("--config", metavar="ВЫГРУЗКА",
                        help="выгрузка конфигурации: неизвестные имена и вызовы — ошибки компиляции E100/E101, как в 1С")
@@ -455,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.add_argument("--info", action="store_true", help="показывать и подсказки (I4xx)")
     p_chk.add_argument("--extern", action="append", default=[], metavar="ФАЙЛ",
                        help="имена глобального контекста вне проверяемых модулей (модули на BSL, ПараметрыПриложения)")
-    p_chk.add_argument("--context", choices=["server", "client", "extconn", "form", "object"], default=None,
+    p_chk.add_argument("--context", choices=tuple(CONTEXT_MODES), default=None,
                        help="виды компиляции для проверки объявлений, вызовов и доступности имён платформы")
     p_chk.add_argument("--module", choices=["common"], default=None,
                        help="вид модуля: common — общий модуль (только методы: Перем и операторы вне методов — ошибка)")
@@ -464,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
                             "(модуль — по имени файла, Имя, Documents.Имя.ObjectModule…)")
     p_bslchk = sub.add_parser("bslcheck", help="проверить синтаксис, имена и обращения к известным типам в BSL")
     p_bslchk.add_argument("paths", nargs="+", metavar="ПУТЬ", help="модуль .bsl или каталог выгрузки")
-    p_bslchk.add_argument("--context", choices=["auto", "server", "client", "extconn", "form", "object"], default="auto",
+    p_bslchk.add_argument("--context", choices=("auto", *CONTEXT_MODES), default="auto",
                           help="контекст модуля; auto — по пути в выгрузке (модуль формы, объекта, общий модуль…)")
     p_bslchk.add_argument("--config", metavar="ВЫГРУЗКА", help="XML для проверки типов, запросов и текста расширений (W338)")
     for parser in (p_run, p_chk, p_bslchk):
@@ -519,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     common = a.command == "check" and a.module == "common"
     if a.command == "check" and Path(path).is_dir():
-        return _check_dir(Path(path), a.strict, a.info, extern, a.context, a.config, common=common,
+        return _check_dir(Path(path), a.strict, a.info, extern, a.context, a.config,
                           extensions=a.metadata_extension, audit=a.audit, performance=a.performance,
                           queries=a.queries, query_style=a.query_style, style=a.style)
     if a.command == "run" and Path(path).is_dir():
@@ -532,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.command in ("check", "bsl"):
             if a.config:
                 try:
-                    ctx = config_context(a.config, path, a.context, None if common else module,
+                    ctx = config_context(a.config, path, a.context, module, common=common,
                                          extensions=getattr(a, "metadata_extension", ()))
                 except (OSError, ValueError) as e:
                     _error(f"{path}: --config: {e}")
@@ -540,7 +541,7 @@ def main(argv: list[str] | None = None) -> int:
             if ctx is None and a.context is not None:
                 from .configuration import standalone_context
 
-                ctx = standalone_context(a.context)
+                ctx = standalone_context(a.context, common=common)
         if a.command == "bsl":
             from .semantic import prepare, undefined_error
 

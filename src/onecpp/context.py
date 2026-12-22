@@ -100,11 +100,12 @@ class ModuleKind:
 
 UNKNOWN = ModuleKind(None)
 # --context у bslcheck и onecpp check: вид модуля без выгрузки; у E100/E101 с --config — виды компиляции модуля,
-# которого в выгрузке нет (новый модуль). Форма и объект — те же виды, что у модуля выгрузки (configuration.KIND_MODES)
-CONTEXT_MODES = {"server": "S", "client": "TW", "extconn": "X", "form": "TWKS", "object": "SXK"}
+# которого в выгрузке нет (новый модуль). Виды формы, объекта и команды — как в configuration.KIND_MODES.
+CONTEXT_MODES = {"server": "S", "client": "TW", "extconn": "X", "form": "TWKS", "object": "SXK", "command": "TWKS"}
 CONTEXT_OPTIONS = {
-    name: ModuleKind.for_module(modes, "", {"form": ("F",), "object": ("O",)}.get(name, ()),
-                                frozenset(), split=name == "form")
+    name: ModuleKind.for_module(modes, "CommandModule" if name == "command" else "",
+                                {"form": ("F",), "object": ("O",)}.get(name, ()),
+                                frozenset(), split=name in ("form", "command"))
     for name, modes in CONTEXT_MODES.items()
 }
 
@@ -126,7 +127,7 @@ class ModuleContext:
     shared_functions: dict | None = None  # общие вызовы без собственных методов формы/объекта; None — functions
     config_names: frozenset[str] = frozenset()  # имена конфигурации и собственные — для B005/B006, без платформы
     directed: bool | None = None  # директивы делят клиент/сервер: форма и команда; None — как form
-    kind: str = ""  # вид в выгрузке (configuration.module_place): Form, CommandModule, Common, ObjectModule…; "" — нет
+    kind: str = ""  # вид модуля из выгрузки или явно заданный при проверке
     # Реквизит ТипШтрихкода может совпадать с именем системного перечисления и входить
     # одновременно в names и shared_names. Записываемые внешние имена учитываем отдельно.
     own_vars: frozenset[str] = frozenset()  # реквизиты, табличные части, собственные свойства формы или объекта
@@ -157,11 +158,18 @@ class ModuleContext:
     attribute_types: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
     metadata_member: Callable[[str, str, int | None, str], str | None] | None = field(default=None, compare=False, repr=False)
     common_result: Callable[[str, str, int, str], str | None] | None = field(default=None, compare=False, repr=False)
+    found_in_dump: bool = False
+    inferred_form: bool = False  # у нового файла директивы есть и в форме, и в команде
 
     @property
     def directives_split(self) -> bool:
         """Делят ли директивы клиент и сервер: форма и модуль команды — да, общий модуль — нет."""
         return self.directed if self.directed is not None else self.form
+
+    @property
+    def is_command(self) -> bool:
+        return self.kind == "CommandModule"
+
 
     @property
     def outer_names(self) -> frozenset[str]:
@@ -292,6 +300,15 @@ def module_var_views(side: str | None, modes: str, *, form_declaration: bool = F
 def form_module(module) -> bool:
     """Вид модуля неизвестен: у методов или Перем есть директивы компиляции (&НаКлиенте…) — признак формы."""
     return any(m.directive for m in module.methods) or any(v.directive for v in module.variables)
+
+
+def helper_directive(module, context: ModuleContext | None, form: bool | None) -> str | None:
+    """Помощники исполняются на стороне вызова. Без описателя сохраняем выбор формы при подготовке."""
+    if context is not None and context.is_command:
+        return "&НаКлиентеНаСервере"
+    if form is None:
+        form = context.form if context is not None else form_module(module)
+    return "&НаКлиентеНаСервереБезКонтекста" if form else None
 
 
 def directives_split(module, context: ModuleContext | None) -> bool:

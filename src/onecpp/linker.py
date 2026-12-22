@@ -224,7 +224,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
             raise LinkError(name, too_deep().message) from None
         parsed[name] = module
 
-    known = {key.lower() for key, dest in contexts.items() if dest.kind and dest.complete}
+    known = {key.lower() for key, dest in contexts.items() if dest.found_in_dump}
     modules = set(lowered)
     methods: list[FuncDecl] = []
     warnings: list[LinkWarning] = []
@@ -424,7 +424,7 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
                   *, audit: bool = False, performance: bool = False,
                   queries: bool = False, query_style: bool = False, style: bool = False) -> tuple[Linked, list[ModuleDiagnostic]]:
     """Проверяет вызовы между общими модулями и возвращает сообщения с координатами исходных файлов."""
-    limited = standalone_context(context) if context and contexts is None else None
+    limited = standalone_context(context, common=True) if context and contexts is None else None
     resolve = contexts
     contexts = {} if resolve is not None else None
 
@@ -439,7 +439,8 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
     linked = link(sources, for_check=True, context_for=context_for)
     # общие модули каталога — тоже имена глобального контекста: Модуль.Метод() — не имя платформы не из контекста
     names = frozenset(extern) | frozenset(sources)
-    new_modules = frozenset(n for n in sources if contexts is not None and not (contexts.get(n) and contexts[n].kind))
+    new_modules = frozenset(n for n in sources if contexts is not None
+                            and not (contexts.get(n) and contexts[n].found_in_dump))
     linked_modules = frozenset(n.lower() for n in sources)
     config_extern = frozenset(extern) | new_modules
     platform: list[ModuleDiagnostic] = []
@@ -457,19 +458,20 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
             if style:
                 # Секции, параметры и подавления принадлежат исходному файлу.
                 found.extend(style_warnings(prepared))
-            if config is not None and config.complete:
+            if config is not None:
                 # Для известных модулей видимость задаёт выгрузка. Сигнатуры модулей каталога берутся из его файлов.
                 errors = config_errors(prepared.module, config, config_extern)
                 unknown_calls = {(d.line, d.col) for d in errors if d.code == "E101"}
                 found = [d for d in found if d.code != "B006" or (d.line, d.col) not in unknown_calls] + errors
-                found.extend(configuration_warnings(prepared.module, config, config_extern, linked_modules))
+                if config.complete:
+                    found.extend(configuration_warnings(prepared.module, config, config_extern, linked_modules))
         except CompileError as e:
             raise LinkError(name, e.message, e.line, e.col) from None
         platform += [ModuleDiagnostic(name, d.line, d.col, d.code, d.message) for d in found]
     # Перем … Экспорт модулей приложения — общие на всю выгрузку: запись в них — не своя переменная склейки (W304, W302)
     try:
         module = Prepared(lower(linked.module), form=False) if contexts else linked.module
-        diags = lint(module, info=info, extern=extern, form=False, context=limited,
+        diags = lint(module, info=info, extern=names, form=False, context=limited,
                      audit=audit, performance=performance, linked_contexts=contexts)
     except CompileError as e:
         raise link_error(linked, e) from None
