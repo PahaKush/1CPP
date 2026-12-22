@@ -562,30 +562,12 @@ class BSLTranspiler:
                              if self.prepared is not None else set(self.module_vars))
         self.symbols = scope_symbols(node.body, node.params, self.visible_vars, self.outer_for(node))
         try:
-            out = self.deprecation_comment(node)
-            # описание метода — как написано (БСП: «// Параметры:», «//  Значение - Строка - …», «// См. …»)
-            inside_doc = []
-            for i, text in enumerate(node.doc):
-                line = node.doc_lines[i] if i < len(node.doc_lines) else 0
-                if node.directive_line and line > node.directive_line:
-                    inside_doc.append(SrcLine(text, line))
-                else:
-                    out.append(SrcLine(text, line))
-            head = len(out)
-            if node.directive:
-                at = node.directive_line or node.head_line or node.line
-                out.append(SrcLine(self.pad() + f"&{node.directive}", at))
-            if node.extension:
-                annotation, target = node.extension
-                first = (node.extension_line, node.extension_col) < (node.directive_line, node.directive_col)
-                out.insert(head if first else len(out), SrcLine(f'&{annotation}("{target}")', node.extension_line))
-            out.extend(inside_doc)
-            out += self.line(header)
-            out += self.body(node.body) + self.end_line(node, 0, end)
+            inside = []
             if self.keep_comments and node.ends:
                 inside = [c for c in self.comments if (node.head_line or node.line) <= c[0] <= node.ends[0]]
-                out[head:] = self.place_comments(out[head:], inside)
-            return out
+            mark, out, rest = self.method_prefix(node, inside)
+            out += self.line(header) + self.body(node.body) + self.end_line(node, 0, end)
+            return mark + (self.place_comments(out, rest) if rest else out)
         finally:
             self.src_line = 0
             self.method = None
@@ -632,17 +614,55 @@ class BSLTranspiler:
             out.insert(k, SrcLine(indent + text, line))
         return out
 
-    def deprecation_comment(self, node: FuncDecl) -> list[str]:
-        """&Устарела("…") -> первая строка описания метода, как в БСП: «// Устарела. Следует использовать см. …»
-        (перевод строки в пояснении — следующая строка комментария, «// или см. …»). По началу описания
-        «Устарела.» устаревший метод узнают EDT и BSL Language Server; других комментариев транслятор не переносит."""
+    def method_prefix(self, node: FuncDecl, comments):
+        """Привязать хвост к последней аннотации строки до переноса «Устарела.» в начало описания."""
+        rows = [(node.doc_lines[i] if i < len(node.doc_lines) else 0, 0, text)
+                for i, text in enumerate(node.doc)]
+        if node.directive:
+            at = node.directive_line or node.head_line or node.line
+            rows.append((at, node.directive_col, self.pad() + f"&{node.directive}"))
+        if node.extension:
+            annotation, target = node.extension
+            rows.append((node.extension_line, node.extension_col, f'&{annotation}("{target}")'))
+        mark = self.deprecation_comment(node)
+        rest = []
+        tails = []
+        for line, text, own in comments:
+            if line >= node.line:
+                rest.append((line, text, own))
+            elif own:
+                rows.append((line, 0, text))
+            else:
+                tails.append((line, text))
+
+        prefix = []
+        annotations = []
+        for line, col, text in sorted(rows, key=lambda row: row[:2]):
+            if col:
+                annotations.append((line, col, prefix, len(prefix)))
+            prefix.append(SrcLine(text, line))
+        if mark:
+            annotations.append((node.deprecated_line, node.deprecated_col, mark, 0))
+            annotations.append((*node.deprecated_end_position, mark, -1))
+        annotations.sort(key=lambda row: row[:2])
+        for line, text in tails:
+            # Строка может заканчиваться внутри многострочной аннотации.
+            for start, _, group, i in reversed(annotations):
+                if start <= line:
+                    group[i] = SrcLine(group[i] + " " + text, group[i].src)
+                    break
+        return mark, prefix, rest
+
+    def deprecation_comment(self, node: FuncDecl) -> list[SrcLine]:
+        """EDT и BSL Language Server узнают устаревший метод по первой строке описания."""
         if node.deprecated is None:
             return []
         lines = [s.strip() for s in node.deprecated.splitlines()] or [""]
         first = f"{node.deprecated_word}." + (f" {lines[0]}" if lines[0] else "")
-        out = self.line(f"// {first}")
-        for s in lines[1:]:
-            out += self.line(f"// {s}".rstrip())
+        start = node.deprecated_line or node.line
+        out = [SrcLine(self.pad() + f"// {first}", start)]
+        for i, text in enumerate(lines[1:], 1):
+            out.append(SrcLine(self.pad() + f"// {text}".rstrip(), (node.deprecated_text_line or start) + i))
         return out
 
     def emit_array_helper(self, n: int) -> list[str]:

@@ -432,6 +432,9 @@ class Parser:
         """Директива компиляции, аннотация расширения и &Устарела перед методом."""
         head = self.cur()
         deprecated = None
+        mark = None
+        mark_end = (0, 0)
+        text_line = 0
         extension = None
         extension_line = extension_col = 0
         directive = None
@@ -467,12 +470,16 @@ class Parser:
                 continue
             if deprecated is not None:
                 raise self.error(f"Аннотация {tok.value} повторяется", tok)
+            mark = tok
+            mark_end = tok.line, tok.col
             text = ""
             if self.cur().type == "LPAREN":
                 self.eat()
                 text_tok = self.eat("STRING", "строка с пояснением: &Устарела(\"Следует использовать см. …\")")
-                self.eat("RPAREN", ")")
+                last = self.eat("RPAREN", ")")
+                mark_end = last.line, last.col
                 text = text_tok.value.strip()
+                text_line = text_tok.line + text_tok.value.count("\n", 0, text_tok.value.find(text))
             deprecated, word = text, DEPRECATED_WORDS[name.lower()]
         if self.cur().type == "PREPROC":
             raise self.error("Аннотация должна стоять непосредственно перед объявлением. "
@@ -482,6 +489,10 @@ class Parser:
         m = self.parse_func_decl()
         m.extension, m.extension_line, m.extension_col = extension, extension_line, extension_col
         m.deprecated, m.deprecated_word, m.directive = deprecated, word, directive
+        if mark is not None:
+            m.deprecated_line, m.deprecated_col = mark.line, mark.col
+            m.deprecated_text_line = text_line
+            m.deprecated_end_position = mark_end
         m.directive_line, m.directive_col = directive_line, directive_col
         m.head_line = head.line
         return m

@@ -302,6 +302,10 @@ class FuncDecl(Node):
     # «// Устарела. …», как в БСП (её понимают EDT и BSL Language Server); анализатор — W314 на вызов
     deprecated: str | None = None
     deprecated_word: str = "Устарела"  # как написано: &Deprecated — «Deprecated.»
+    deprecated_line: int = field(default=0, kw_only=True, compare=False, repr=False)
+    deprecated_col: int = field(default=0, kw_only=True, compare=False, repr=False)
+    deprecated_text_line: int = field(default=0, kw_only=True, compare=False, repr=False)
+    deprecated_end_position: tuple[int, int] = field(default=(0, 0), kw_only=True, compare=False, repr=False)
     # Ветки #Если и области #Область вокруг метода: ((preproc.Block, номер ветки) | (preproc.Region, 0), …) снаружи
     # внутрь; номер = len(conds) — #Иначе. Для BSL — всё (transpiler), для проверок — только ветки (preproc).
     nest: tuple = field(default=(), compare=False, repr=False)
