@@ -163,9 +163,9 @@ class Columns(PlatformObject):
     колонку (имя — пустое или имя переменной без повтора, тип — ОписаниеТипов или Неопределено, иначе ошибка вызова);
     Вставить вне границ — в конец, не число — ошибка; К[И] и К["Имя"], К.Имя — колонка (нет — «Индекс находится за
     границами массива», «Поле объекта не обнаружено»), запись — только для чтения; Найти(Имя) — колонка или
-    Неопределено (пустое имя и не строка — Неопределено); Индекс(Колонка) — номер или -1, не колонка — ошибка;
-    Удалить и Сдвинуть — по колонке, имени или номеру; Очистить удаляет и все строки. Новая колонка — значение по
-    умолчанию её типа в каждой строке, удалённая — пропадает из строк."""
+    Неопределено (пустое имя и не строка — Неопределено). Индекс(Колонка) — номер, у чужой -1, у удалённой 4294967295.
+    Удалить и Сдвинуть принимают колонку, имя или номер. Удаление последней колонки очищает строки.
+    Новая колонка получает значение по умолчанию своего типа в каждой строке."""
 
     TYPE = "КоллекцияКолонокТаблицыЗначений"
     METHODS = {"добавить": (0, 4, True), "вставить": (1, 5, True), "количество": (0, 0, True), "найти": (1, 1, True),
@@ -219,20 +219,31 @@ class Columns(PlatformObject):
             row.values[column] = default
         return column
 
-    def remove(self, column: Column) -> None:
-        rows = self.owner.all_rows()
-        work = len(rows)
-        check_collection_work(work, "Удалить колонку")
+    def remove(self, column: Column | None) -> None:
+        """Удалить указанную колонку или все при Очистить. Проверить лимит до изменения строк."""
+        if not self.cols:
+            return
+        indexes: Iterable[CollectionIndex] = ()
         if isinstance(self.owner, ValueTable):
-            for index in self.owner.indexes.items:
+            indexes = self.owner.indexes.items
+            operation = "Очистить колонки" if column is None else "Удалить колонку"
+            work = len(self.owner.rows) + (len(self.cols) if column is None else 0)
+            check_collection_work(work, operation)
+            for index in indexes:
                 work += 1 + len(index.cols)
-                check_collection_work(work, "Удалить колонку")
+                check_collection_work(work, operation)
+        if column is None or len(self.cols) == 1:
+            self.owner.clear_rows()
+            self.cols.clear()
+            for index in indexes:
+                index.cols.clear()
+            return
+        rows = self.owner.all_rows()
         self.cols.remove(column)
         for row in rows:
             row.values.pop(column, None)
-        if isinstance(self.owner, ValueTable):
-            for index in self.owner.indexes.items:
-                index.cols[:] = [c for c in index.cols if c is not column]
+        for index in indexes:
+            index.cols[:] = [c for c in index.cols if c is not column]
 
     def position(self, v, method: str) -> int:
         """Колонка этой коллекции, её имя или номер."""
@@ -284,9 +295,12 @@ class Columns(PlatformObject):
         if key == "найти":
             return self.find(args[0])
         if key == "индекс":
-            if not isinstance(args[0], Column):
+            column = args[0]
+            if not isinstance(column, Column):
                 raise _call_error("Индекс")
-            return Decimal(next((i for i, c in enumerate(cols) if c is args[0]), -1))
+            if column.owner is not self:
+                return Decimal(-1)
+            return Decimal(next((i for i, c in enumerate(cols) if c is column), 0xFFFFFFFF))
         if key == "получить":
             return cols[_method_index(args[0], len(cols), "Получить")]
         if key == "сдвинуть":
@@ -298,19 +312,7 @@ class Columns(PlatformObject):
                 raise _call_error("Сдвинуть")
             cols.insert(target, cols.pop(pos))
             return None
-        if key == "удалить":
-            self.remove(cols[self.position(args[0], "Удалить")])
-            return None
-        if isinstance(self.owner, ValueTable):
-            work = len(self.owner.rows) + len(cols)
-            for index in self.owner.indexes.items:
-                work += 1 + len(index.cols)
-            check_collection_work(work, "Очистить колонки")
-        self.owner.clear_rows()
-        cols.clear()
-        if isinstance(self.owner, ValueTable):
-            for index in self.owner.indexes.items:
-                index.cols.clear()
+        self.remove(cols[self.position(args[0], "Удалить")] if key == "удалить" else None)
         return None
 
     def iterate(self) -> Iterator:
@@ -904,23 +906,30 @@ class ValueTable(_Rows):
         # Удаляемые колонки также обходятся для каждой исходной строки.
         width = len(self.columns.cols) + len(groups) - len(group_set)
         check_collection_work(len(self.rows) * (1 + width), "Свернуть")
-        found: dict[tuple, list] = {}
-        for row in self.rows:
+        # Удаление последней колонки очищает строки. Если колонок изначально нет, остаётся одна группа.
+        source = () if self.columns.cols and not keep else self.rows
+        found = {}
+        for row in source:
             key = tuple(map_key(row.values.get(c)) for c in groups)
-            entry = found.setdefault(key, [row, [[] for _ in sums]])
-            for bucket, c in zip(entry[1], sums, strict=True):
+            if key not in found:
+                found[key] = row, [[] for _ in sums]
+            for bucket, c in zip(found[key][1], sums, strict=True):
                 bucket.append(row.values.get(c))
-        # До успешного приведения последней суммы сохраняем и колонки, и старые строки.
-        result = []
+        # 1С сохраняет первую строку каждой группы. Меняем её только после приведения всех сумм.
+        result = {}
         for first, buckets in found.values():
             values = {c: first.values.get(c) for c in groups}
             for c, bucket in zip(sums, buckets, strict=True):
                 values[c] = c.adjust(_sum(bucket, c))
-            result.append(TableRow(self, values))
+            result[first] = values
         self.indexes.clear()
         self.columns.cols[:] = keep
-        self.clear_rows()
-        self.rows.extend(result)
+        for row in self.rows:
+            if row in result:
+                row.values = result[row]
+            else:
+                row.detach()
+        self.rows[:] = result.keys()
 
     def _copy(self, selection, cols_text) -> ValueTable:
         cols = self.columns_of(cols_text, "Скопировать") or self.columns.cols

@@ -34,6 +34,7 @@ from ..nodes import (
     UndefLit,
     VarRef,
 )
+from ..signatures import COLLECTION_CONSTRUCTORS
 from .common import (
     BOOL_ERR,
     BSL_CONTINUATION,
@@ -192,16 +193,10 @@ class RuntimeRules:
                     bad = [k.strip() for k in keys if not rt.valid_key(k)]
                     if bad:
                         self.add("W204", n.args[0], f"Ошибка при вызове конструктора (Структура): неправильное имя ключа «{bad[0]}»")
-                elif kind == "Соответствие" and len(n.args) == 1 and literal_type(n.args[0]) is not None and not (
-                        isinstance(n.args[0], NewObj) and n.args[0].type_name.lower() in ("фиксированноесоответствие",
-                                                                                           "fixedmap")):
-                    self.add("W204", n.args[0], "Ошибка при вызове конструктора (Соответствие): параметр — только "
-                                                "ФиксированноеСоответствие")
-                elif kind == "ФиксированныйМассив":
-                    if len(n.args) != 1:
-                        self.add("W204", n, "Конструктор не обнаружен (ФиксированныйМассив): нужен один Массив")
-                    elif literal_type(n.args[0]) not in (None, "Массив"):
-                        self.add("W204", n.args[0], "Ошибка при вызове конструктора (ФиксированныйМассив)")
+                elif n.args and (rule := COLLECTION_CONSTRUCTORS.get(n.type_name.lower())):
+                    if literal_type(n.args[0]) not in (None, rule.argument):
+                        self.add("W204", n.args[0], f"Ошибка при вызове конструктора ({kind}). "
+                                                    f"Ожидается {rule.argument}")
                 elif kind == "ФиксированнаяСтруктура" and n.args:
                     first = n.args[0]
                     if isinstance(first, StringLit):
@@ -218,11 +213,6 @@ class RuntimeRules:
                         rt.new_object(n.type_name, [first])
                     except rt.OneCError as e:
                         self.add("W204", n.args[0], e.message)
-                elif kind == "ФиксированноеСоответствие":
-                    if len(n.args) != 1:
-                        self.add("W204", n, "Конструктор не обнаружен (ФиксированноеСоответствие): нужно Соответствие")
-                    elif literal_type(n.args[0]) not in (None, "Соответствие"):
-                        self.add("W204", n.args[0], "Ошибка при вызове конструктора (ФиксированноеСоответствие)")
             elif self.user_method(n):
                 continue
             elif isinstance(n, (FuncCall, NewDynamic)) and self.type_name_literal_error(n, scope):

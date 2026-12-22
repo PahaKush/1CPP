@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from ..bsl_lexer import ASYNC_WORDS, END_METHOD, METHOD_WORDS, Tok
 from ..bsl_views import uniform_views
 from ..context import ModuleKind
+from ..signatures import COLLECTION_CONSTRUCTORS
 
 VAR_WORDS = {"перем", "var"}
 NEW_WORDS = {"новый", "new"}
@@ -255,7 +256,7 @@ def _declaration_rules(toks: list[Tok], stmt_start: list[bool], views: list[str]
     methods: dict[str, set[tuple[str, bool]]] = {}
     declared: dict[int, dict[str, list[str | None]]] = {}  # метод -> имя -> маски объявлений
 
-    def args_count(j: int, mode: str) -> tuple[int, int]:
+    def args_count(j: int, mode: str) -> tuple[int | None, int]:
         """Аргументы в скобках, открытых на j (пустые места тоже считаются)."""
         depth, count, empty = 0, 0, True
         while j < n:
@@ -275,20 +276,19 @@ def _declaration_rules(toks: list[Tok], stmt_start: list[bool], views: list[str]
             elif depth >= 1:
                 empty = False
             j = _next_in_view(views, j + 1, mode) if mode else j + 1
-        return 0, j
+        return None, j
 
     def arity_issue(i: int, constructor: bool, mode: str) -> tuple[int | None, int]:
         j = _next_in_view(views, i + 1, mode) if mode else i + 1
-        at, limit = i, 5
         if constructor:
-            if j == n or toks[j].low not in ("соответствие", "map"):
+            if j == n or (rule := COLLECTION_CONSTRUCTORS.get(toks[j].low)) is None:
                 return None, j
-            at, limit = j, 1
+            at, allowed = j, rule.counts
             j = _next_in_view(views, j + 1, mode) if mode else j + 1
-        if j == n or toks[j].text != "(":
-            return None, j
-        count, end = args_count(j, mode)
-        return (at if count > limit else None), end
+        else:
+            at, allowed = i, range(6)  # ВызватьИсключение
+        count, end = args_count(j, mode) if j < n and toks[j].text == "(" else (0, j)
+        return (at if count is not None and count not in allowed else None), end
 
     i = 0
     while i < n:
@@ -329,18 +329,16 @@ def _declaration_rules(toks: list[Tok], stmt_start: list[bool], views: list[str]
                                                        f"быть экспортирована ({u.text})»")))
         constructor = t.low in NEW_WORDS
         mask = modes[i]
-        if mask and (constructor or t.low in ("вызватьисключение", "raise") and stmt_start[i]):
+        if mask and (constructor or t.low in RAISE_WORDS and stmt_start[i]):
             at, end = arity_issue(i, constructor, "")
             if not conditional or uniform_views(views, i + 1, end + 1, views[i]):
                 invalid = [] if at is None else [at]
             else:
                 invalid = sorted({pos for mode in mask if (pos := arity_issue(i, constructor, mode)[0]) is not None})
-            message = (
-                "Новый Соответствие(…) с двумя аргументами и больше — 1С: «Конструктор не найден»; "
-                "параметр у него один — ФиксированноеСоответствие" if constructor else
-                "ВызватьИсключение(…) с шестью аргументами и больше — 1С: «Слишком много фактических параметров»; "
-                "их пять: текст, категория, код, подробности, причина"
-            )
-            out.extend((toks[j], "B021", message) for j in invalid)
+            for j in invalid:
+                message = (COLLECTION_CONSTRUCTORS[toks[j].low].message if constructor else
+                           "ВызватьИсключение(…) с шестью аргументами и больше — 1С: «Слишком много фактических параметров»; "
+                           "их пять: текст, категория, код, подробности, причина")
+                out.append((toks[j], "B021", message))
         i += 1
     return out

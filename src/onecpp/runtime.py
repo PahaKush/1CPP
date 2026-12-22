@@ -1081,6 +1081,9 @@ def new_object(type_name_: str, args: list, *, dynamic: bool = False):
                 s.insert(k, args[i + 1] if i + 1 < len(args) else None)
         return s
     if key == "соответствие":
+        # При динамическом выборе типа число аргументов известно только при выполнении.
+        if len(args) > 1:
+            raise OneCError("Конструктор не обнаружен (Соответствие)")
         if args:
             raise OneCError("Ошибка при вызове конструктора (Соответствие)")
         return Map()

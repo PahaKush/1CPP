@@ -129,9 +129,9 @@ class FixedArray(PlatformObject):
 
     @classmethod
     def new(cls, args: list):
-        if not args:
+        if len(args) != 1:
             raise OneCError("Конструктор не обнаружен (ФиксированныйМассив)")
-        if len(args) != 1 or not isinstance(args[0], Array):
+        if not isinstance(args[0], Array):
             raise OneCError("Ошибка при вызове конструктора (ФиксированныйМассив)")
         # Фиксируются также вложенные массивы, структура и соответствие остаются обычными.
         return cls(_copy_array_items(args[0], Array, FixedArray, "Новый ФиксированныйМассив"))
@@ -161,6 +161,11 @@ class FixedArray(PlatformObject):
         return bool(self.items)
 
 
+def _copy_entries(source: Structure | FixedStructure | Map | FixedMap) -> dict:
+    """У копии свои пары ключ–значение. Вложенные объекты остаются общими."""
+    return {key: list(entry) for key, entry in source.data.items()}
+
+
 class FixedStructure(PlatformObject):
     """Новый ФиксированнаяСтруктура(Структура) — копия, или как Структура: (Ключи, Значения…), без аргументов — пустая;
     ФиксированнаяСтруктура, число, Неопределено, неправильный ключ — «Ошибка при вызове конструктора». Чтение — как у
@@ -181,8 +186,7 @@ class FixedStructure(PlatformObject):
             return cls({})
         first = args[0]
         if isinstance(first, Structure):
-            # Остальные аргументы уже вычислены. Копируем поля, сохраняя ссылки на вложенные коллекции.
-            return cls({k: [name, v] for k, (name, v) in first.data.items()})
+            return cls(_copy_entries(first))
         if not isinstance(first, str):
             raise OneCError("Ошибка при вызове конструктора (ФиксированнаяСтруктура)")
         keys = [k.strip() for k in first.split(",") if k.strip()]
@@ -240,13 +244,11 @@ class FixedMap(PlatformObject):
 
     @classmethod
     def new(cls, args: list):
-        if not args:
-            raise OneCError("Конструктор не обнаружен (ФиксированноеСоответствие)")
-        if len(args) > 1:
+        if len(args) != 1:
             raise OneCError("Конструктор не обнаружен (ФиксированноеСоответствие)")
         if not isinstance(args[0], Map):
             raise OneCError("Ошибка при вызове конструктора (ФиксированноеСоответствие)")
-        return cls({k: list(e) for k, e in args[0].data.items()})
+        return cls(_copy_entries(args[0]))
 
     def _missing(self, key) -> OneCError:
         if isinstance(key, str):
@@ -1044,17 +1046,18 @@ CONSTRUCTORS = {
 
 
 def copy_from_fixed(kind: str, args: list):
+    """Копия фиксированной коллекции. Только Структура допускает дополнительные аргументы."""
+    if kind == "структура" and args and isinstance(args[0], FixedStructure):
+        s = Structure()
+        s.data = _copy_entries(args[0])
+        return s
     if len(args) != 1:
         return None
     a = args[0]
     if kind == "массив" and isinstance(a, FixedArray):
         return unfixed(a)
-    if kind == "структура" and isinstance(a, FixedStructure):
-        s = Structure()
-        s.data = {k: [n, v] for k, (n, v) in a.data.items()}
-        return s
     if kind == "соответствие" and isinstance(a, FixedMap):
         m = Map()
-        m.data = {k: list(e) for k, e in a.data.items()}
+        m.data = _copy_entries(a)
         return m
     return None

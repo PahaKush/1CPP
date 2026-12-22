@@ -73,6 +73,7 @@ from .preproc import (
     stmt_branch_active,
 )
 from .runtime import DATE_ARITIES, GLOBAL_PROCEDURES, builtin_arity, builtin_rejects_skip
+from .signatures import COLLECTION_CONSTRUCTORS
 from .symbols import declared_names
 from .symbols import local_names as local_names
 
@@ -283,14 +284,11 @@ def check_await_names(m: FuncDecl) -> None:
                                f"выражение»); переименуйте", at.line, at.col)
 
 
-CONSTRUCTOR_MAX_ARGS = {"соответствие": 1, "map": 1}
-
-
 def check_constructors(module: Module) -> None:
     for n in walk(module):
-        if isinstance(n, NewObj) and n.args and len(n.args) > CONSTRUCTOR_MAX_ARGS.get(n.type_name.lower(), len(n.args)):
-            raise CompileError(f"Конструктор не найден: у Новый {n.type_name} параметр один (ФиксированноеСоответствие)",
-                               n.line, n.col)
+        if isinstance(n, NewObj) and (rule := COLLECTION_CONSTRUCTORS.get(n.type_name.lower())):
+            if len(n.args) not in rule.counts:
+                raise CompileError(rule.message, n.line, n.col)
 
 
 def method_variants(module: Module) -> dict[str, list[FuncDecl]]:
