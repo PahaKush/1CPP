@@ -55,15 +55,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
-from .bytecode import compile_program
 from .context import CONTEXT_MODES, form_module
 from .errors import CompileError
 from .lexer import read_source
 from .oscript import OScriptTimeout
 from .parser import parse
 from .runtime import EmulatorLimit, OneCError, RuntimeEnv, from_utf16, parse_number, serialize
+from .runtime_base import VMError
 from .transpiler import BSLTranspiler
-from .vm import VM, VMError
 
 
 def _arg(text: str):
@@ -235,7 +234,9 @@ def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = fr
 def _run_dir(path: Path, a) -> int:
     """onecpp run каталог --entry Модуль.Метод: общие модули каталога (<Имя>.1cpp) склеиваются, как у check каталога
     (onecpp.linker), и выполняются в эмуляторе — тела модулей, затем метод; ошибки — в строках своего модуля."""
+    from .bytecode import compile_program
     from .linker import LinkError, link, link_error, module_files, read_modules
+    from .vm import VM
 
     if a.engine != "vm":
         _error(f"{path}: каталог выполняется только в эмуляторе (--engine vm)")
@@ -298,17 +299,28 @@ def _run_dir(path: Path, a) -> int:
     return 0
 
 
-def _module_tree(root: Path, suffix: str) -> list[Path]:
-    """Находит модули по расширению во вложенных каталогах. Ошибка чтения прерывает проверку."""
+def _module_tree(root: Path, suffix: str, *, on_error=None) -> list[Path]:
+    """Модули во вложенных каталогах. Без обработчика первая ошибка прерывает обход."""
     files = []
     pending = [root]
     while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append(Path(entry.path))
-                elif Path(entry.name).suffix.lower() == suffix and entry.is_file():
-                    files.append(Path(entry.path))
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                        elif Path(entry.name).suffix.lower() == suffix and entry.is_file():
+                            files.append(Path(entry.path))
+                    except OSError as e:
+                        if on_error is None:
+                            raise
+                        on_error(entry.path, e)
+        except OSError as e:
+            if on_error is None:
+                raise
+            on_error(folder, e)
     return sorted(files)
 
 
@@ -324,28 +336,47 @@ def _bslcheck(paths: list[str], context: str, config: str | None = None, *, exte
         _error(f"--config: {e}")
         return 2
     kind = None if context == "auto" else context_kind(context)
+    failures = 0
+
+    def read_error(path, error):
+        nonlocal failures
+        failures += 1
+        _error(f"{path}: {error}")
+
+    batch = len(paths) > 1
     files: list[Path] = []
     for p in map(Path, paths):
         try:
-            files.extend(_module_tree(p, ".bsl") if p.is_dir() else [p])
+            if p.is_dir():
+                batch = True
+                files.extend(_module_tree(p, ".bsl", on_error=read_error))
+            else:
+                files.append(p)
         except OSError as e:
-            _error(f"{p}: {e}")
-            return 2
-    if not files:
+            read_error(p, e)
+            if not batch:
+                return 2
+    if not files and not failures:
         _error(f"{', '.join(paths)}: нет модулей *.bsl")
         return 2
-    found = 0
+    checked = found = 0
     for f in files:
         try:
             ctx = bsl_module_context(cfg, f) if cfg else None
             diags = check_file(f, kind, config=ctx, queries=queries, query_style=query_style)
         except (OSError, ValueError) as e:
-            _error(f"{f}: {e}")
-            return 2
+            read_error(f, e)
+            if not batch:
+                return 2
+            continue
+        checked += 1
         for d in diags:
             found += 1
             _print(f"{f}:{d.line}:{d.col}: {d.code} {d.message}")
-    _error(f"файлов {len(files)}, замечаний {found}" if found else f"файлов {len(files)}, замечаний нет")
+    if failures:
+        _error(f"проверено файлов {checked}, замечаний {found}, ошибок чтения {failures}")
+        return 2
+    _error(f"файлов {checked}, замечаний {found}" if found else f"файлов {checked}, замечаний нет")
     return 1 if found else 0
 
 
@@ -393,6 +424,9 @@ def _run_file(module, a) -> int:
         if a.entry:
             _print(f"=> {res.result}")
         return 0
+
+    from .bytecode import compile_program
+    from .vm import VM
 
     program = compile_program(module)
     _warn(program.warnings, path)
@@ -561,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
             _write(text, a.output, bsl=True)
         elif a.command == "bytecode":
+            from .bytecode import compile_program
+
             program = compile_program(module)
             _warn(program.warnings, path)
             _write(program.listing(), a.output)

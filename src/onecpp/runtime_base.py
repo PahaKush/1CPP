@@ -16,6 +16,10 @@ WHITESPACE_1C = "".join(chr(c) for c in range(0x10000) if chr(c).isspace()) + "�
 _UNKNOWN_CAUSE = object()
 
 
+class VMError(Exception):
+    """Нарушение модели байт-кода (ошибка компилятора)."""
+
+
 class OneCError(Exception):
     """Ошибка времени выполнения 1С — её перехватывает Попытка."""
 

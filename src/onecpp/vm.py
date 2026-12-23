@@ -14,12 +14,9 @@ from . import runtime as rt
 from .bytecode import ExpressionCode, MethodInfo, Program, compile_expression
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .platform_data import global_write_error
+from .runtime_base import VMError
 
 MAX_DEPTH = 1000
-
-
-class VMError(Exception):
-    """Нарушение модели байт-кода (ошибка компилятора), а не ошибка программы на 1С."""
 
 
 class Cell:
