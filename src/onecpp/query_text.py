@@ -4,6 +4,7 @@
 """Постоянный текст запроса 1С. Ограниченные проверки без выполнения запроса."""
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .metadata_types import QUERY_FOLDERS, QUERY_STANDARD
@@ -16,6 +17,9 @@ _ALIAS = {"select": "выбрать", "from": "из", "as": "как", "into": "�
           "left": "левое", "right": "правое", "join": "соединение", "on": "по", "inner": "внутреннее"}
 _END = {"из", "поместить", "где", "сгруппировать", "имеющие", "упорядочить", "итоги", "объединить", "индексировать", "для"}
 _JOIN = {"соединение", "левое", "правое", "внутреннее", "полное", "full", "outer", "внешнее"}
+_LOGICAL = {"и", "and", "или", "or"}
+_GROUP_START = {"где", "по", "("} | _LOGICAL
+_OPERAND_START = _GROUP_START | {"не", "not", "когда", "when", "тогда", "then", "иначе", "else"}
 _LITERALS = {"истина", "ложь", "null", "true", "false", "неопределено", "undefined"}
 
 
@@ -131,8 +135,28 @@ def _literal(token):
     return token in _LITERALS or token.startswith('"') or token[0].isdigit()
 
 
+def _fold_cases(part):
+    """В списке полей парный ВЫБОР занимает место выражения. Отдельное КОНЕЦ может быть именем."""
+    if "выбор" not in part and "case" not in part:
+        return part
+    result = []
+    depth = 0
+    for i, token in enumerate(part):
+        word = _keyword(part, i)
+        if word in ("выбор", "case") and i + 1 < len(part) and part[i + 1] in ("когда", "when"):
+            depth += 1
+        elif depth and word in ("конец", "end"):
+            depth -= 1
+            if not depth:
+                result.append("(case)")
+        elif not depth:
+            result.append(token)
+    return [] if depth else result
+
+
 def _column(part):
     """Отделяем псевдоним до проверки поля. В НЕ Поле второй токен не псевдоним."""
+    part = _fold_cases(part)
     negated = len(part) > 1 and part[0] in ("не", "not") and part[1] != "."
     if negated:
         part = part[1:]
@@ -141,7 +165,8 @@ def _column(part):
         prev = part[-2]
         if prev == "как":
             part, alias = part[:-2], part[-1]
-        elif prev != "." and (prev == "()" or _literal(prev) or prev.startswith("&") or _path(part[:-1])):
+        elif (prev in ("()", "(case)") or _literal(prev) or prev.startswith("&") or
+              prev.isidentifier() and (_path(part[:-1]) or len(part) >= 3 and part[-3] in (".", "+", "-", "*", "/"))):
             part, alias = part[:-1], part[-1]
     return part, alias, negated
 
@@ -164,7 +189,7 @@ def _projection(tokens):
             automatic.append(_field_names(tuple(part[::2]), prefixes))
         elif len(part) == 1 and part[0].startswith("&") and not negated:
             automatic.append((part[0][1:], part[0][1:]))
-        elif (negated or len(part) == 1 and _literal(part[0])
+        elif (negated or len(part) == 1 and (_literal(part[0]) or part[0] == "(case)")
               or any(t in {"+", "-", "*", "/", "=", "<", ">"} for t in part)):
             number += 1
             automatic.append((f"поле{number}", f"field{number}"))
@@ -387,18 +412,81 @@ def _turnover_fields(args):
     return _AUTO_FIELDS | _PERIOD | _RECORDER | _LINE
 
 
+def _field_path(tokens, i, prefixes):
+    """Источник, полный путь и позиция за полем. После ССЫЛКА идёт имя типа."""
+    if i + 2 >= len(tokens) or tokens[i + 1] != "." or not tokens[i].isidentifier():
+        return None
+    if i and _keyword(tokens, i - 1) in (".", "ссылка", "refs"):
+        return None
+    path, end = _read_path(tokens, i)
+    return _field_prefix(path, prefixes), path, end
+
+
 def _qualified_fields(tokens, prefixes, starts=()):
-    """Источник, первое поле и следующий токен. Пропускаем объявления и имена типов."""
     for i in range(len(tokens) - 2):
-        if tokens[i + 1] != "." or i in starts or not tokens[i].isidentifier():
+        if i not in starts and (field := _field_path(tokens, i, prefixes)):
+            prefix, path, _ = field
+            if prefix:
+                yield prefix, path[len(prefix)]
+
+
+def _compared(tokens, start, end):
+    """Поле непосредственно слева или справа от знака сравнения."""
+    before = _keyword(tokens, start - 1)
+    after = _keyword(tokens, end) if end < len(tokens) else ""
+    if before in ("=", "<", ">"):
+        return end == len(tokens) or after == ")" or after in _LOGICAL or after in _END or after in _JOIN
+    return after in ("=", "<", ">", "в", "in") and before in _OPERAND_START
+
+
+def _join_usage(tokens, prefixes):
+    """Разыменования в ПО и отборы в ГДЕ. Открываем только скобки в начале условия."""
+    dereference = False
+    filters = []
+    levels = []
+    clause = ""
+    skip = 0
+    for i, t in enumerate(tokens):
+        if skip:
+            skip += (t == "(") - (t == ")")
             continue
-        if i and _keyword(tokens, i - 1) in (".", "ссылка", "refs"):
+        if t == "(":
+            if (clause in ("по", "где") and _keyword(tokens, i - 1) in _GROUP_START
+                    and tokens[i + 1] != "выбрать"):
+                levels.append(len(filters))
+            else:
+                skip = 1
             continue
-        path, _ = _read_path(tokens, i)
-        prefix = _field_prefix(path, prefixes)
-        if prefix:
-            j = i + 2 * len(prefix)
-            yield prefix, tokens[j], tokens[j + 1] if j + 1 < len(tokens) else ""
+        if t == ")":
+            levels.pop()
+            continue
+        word = _keyword(tokens, i)
+        if not levels:
+            if word in _END or word in _JOIN or t == ",":
+                clause = word if word in ("соединение", "где") else ""
+            elif clause == "соединение" and word == "по":
+                clause = "по"
+        if clause == "где" and word in ("или", "or"):
+            # Отбор внутри ИЛИ не обязателен. Сохраняем соседние условия через И.
+            if not levels:
+                filters.clear()
+                break
+            del filters[levels.pop():]
+            skip = 1
+            continue
+        if clause not in ("по", "где") or not (field := _field_path(tokens, i, prefixes)):
+            continue
+        prefix, path, end = field
+        if prefixes[prefix] > 1:
+            continue
+        if (levels or clause == "где") and (not prefix or not _compared(tokens, i, end)):
+            continue
+        if clause == "где":
+            filters.append(prefix)
+        # В плоском ПО виден путь и в шаблоне с подстановкой вместо имени источника.
+        elif len(path) > 2 and path[:-1] != prefix:
+            dereference = True
+    return dereference, set(filters)
 
 
 def _filter_names(tokens):
@@ -425,42 +513,28 @@ def inspect_statement(stmt, lookup, style, report):
     if ts[0] != "выбрать" or _position(ts, "объединить") < len(ts):
         return
     sources = {i: _source(ts, i, groups) for i in _source_starts(ts)}
-    prefixes = {prefix for _, prefix, _ in sources.values() if prefix}
+    prefixes = Counter(prefix for _, prefix, _ in sources.values() if prefix)
     references = {}
     if lookup:
-        for prefix, name, _ in _qualified_fields(ts, prefixes, sources):
+        for prefix, name in _qualified_fields(ts, prefixes, sources):
             references.setdefault(prefix, set()).add(name)
     where = _clause(ts, "где")
     if style:
-        filters = list(_qualified_fields(where, prefixes))
-        projection = _clause(ts, "выбрать")
-        if any(t == "*" and (not i or projection[i - 1] in (",", ".", "различные", "разрешенные"))
-               for i, t in enumerate(projection)):
+        where_fields = list(_qualified_fields(where, prefixes)) if lookup else []
+        if any(item == ["*"] or item[-2:] == [".", "*"] for item in _projections(ts)):
             report("W905", "перечислите нужные поля вместо выбора всех колонок")
-        joined = on = False
-        for i, token in enumerate(ts):
-            if _name_position(ts, i):
-                continue
-            if token in _END or token in ("соединение", ","):
-                joined = token == "соединение"
-                on = False
-            elif joined and token == "по":
-                on = True
-            if on and token == "." and i and (i < 2 or ts[i - 2] != "."):
-                # Идём от первой точки. У источника без псевдонима имя само может содержать точки.
-                path, _ = _read_path(ts, i - 1)
-                if len(path) > 2 and path[:-1] not in prefixes:
-                    report("W904", "в условии соединения ПО есть разыменование ссылки")
-                    break
+        dereference, filtered_sources = _join_usage(stmt.tokens, prefixes) if "соединение" in ts else (False, set())
+        if dereference:
+            report("W904", "в условии соединения ПО есть разыменование ссылки")
     single = len(sources) == 1
     for start, (table, prefix, args) in sources.items():
         if style and ts[start - 1] == "соединение":
             if args is not None or ts[start:start + 1] == ["()"]:
                 report("W903", "соединение с подзапросом или виртуальной таблицей")
-            left = "левое" in ts[max(0, start - 3):start - 1]
-            if left and not set(where) & {"или", "or"} and any(
-                source == prefix and op in ("=", ">", "<", "в", "in") for source, _, op in filters
-            ):
+            side = start - 2
+            if _keyword(ts, side) in ("внешнее", "outer"):
+                side -= 1
+            if _keyword(ts, side) == "левое" and prefix in filtered_sources:
                 report("W901", f"отбор по {'.'.join(prefix)} в ГДЕ может исключить строки без пары после левого соединения")
         if not lookup or len(table) < 2:
             continue
@@ -476,7 +550,7 @@ def inspect_statement(stmt, lookup, style, report):
             if single and table[-1] in ("остатки", "balance"):
                 _balance_check(stmt, where, dims, balances, report)
             if style and args is not None and (
-                any(source == prefix and name in dims for source, name, _ in filters)
+                any(source == prefix and name in dims for source, name in where_fields)
                 or single and any(t in dims and not _name_position(where, i) for i, t in enumerate(where))
             ):
                 report("W902", "проверьте перенос отбора по измерению в параметры виртуальной таблицы")
