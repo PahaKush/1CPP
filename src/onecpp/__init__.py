@@ -14,4 +14,4 @@ from .parser import Parser, parse
 from .transpiler import BSLTranspiler, transpile
 
 __all__ = ["BSLTranspiler", "CompileError", "Parser", "parse", "tokenize", "transpile"]
-__version__ = "0.1.1"
+__version__ = "0.1.2"
