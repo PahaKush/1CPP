@@ -44,7 +44,7 @@ from ..nodes import (
     WhileStmt,
 )
 from ..paths import LoopPaths, branch_states, first_iteration, literal_iterations
-from ..platform_data import method_argument_outputs, platform_type_names, preserves_args
+from ..platform_data import global_argument_effects, method_argument_outputs, platform_type_names
 from ..preproc import evaluate, exhaustive
 from ..semantic import method_modes
 from .audit import (
@@ -203,7 +203,8 @@ class Flow:
         self.candidates = candidates  # присваиваются или объявлены в этой области
         self.written = written  # где-то в области получают значение
         self.types = types if types is not None else {}
-        self.track_types = not isinstance(analyzer, Probe) and (analyzer.audit or analyzer.performance)
+        self.track_types = not isinstance(analyzer, Probe) and (
+            analyzer.audit or analyzer.performance or any(one_var_call(n, FILLED) for n in scope.nodes))
         self.read_types: dict[int, str] = {}
         self.excluded_reads: set[int] = set()
         self.audit = Audit(analyzer, self.types) if not isinstance(analyzer, Probe) and analyzer.audit else None
@@ -297,11 +298,11 @@ class Flow:
                     bases |= passed(n.args) | fields([a for i, a in enumerate(n.args) if i in assigned])
                     bases |= fields([a for i, a in enumerate(n.args) if i in mutated], nested=True)
                     bases |= self.a.effects[key]["touches"]
-                elif not preserves_args(key):
-                    # не встроенная функция 1С: изменить переданный объект (ЗаполнитьЗначенияСвойств) и переписать
-                    # переменную (ЗапуститьПриложение(…, КодВозврата)) — аргументы 1С передаёт по ссылке
-                    names |= passed(n.args)
-                    bases |= passed(n.args) | fields(n.args)
+                else:
+                    effects = global_argument_effects(key)
+                    written, changed = effects.written(n.args), effects.mutated(n.args)
+                    names |= passed(written)
+                    bases |= fields(written) | passed(changed) | fields(changed, nested=True)
             elif isinstance(n, MethodCall):
                 # Сама ячейка меняется только по ссылке. Изменение переданного объекта учитывается отдельно.
                 assigned = self.a.method_write_args(n, self.types)
@@ -407,6 +408,15 @@ class Flow:
                 else f"переменная {n.name} присвоена не на всех путях до этого места — здесь может быть Неопределено",
             )
 
+    def value_kind(self, e: Node) -> str | None:
+        if isinstance(e, VarRef):
+            # Общий тип присваиваний не гарантирует, что одно из них уже выполнилось.
+            return self.read_types.get(id(e))
+        if (isinstance(e, UnaryOp) and e.op == "!" or
+                isinstance(e, BinOp) and e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||")):
+            return "Булево"
+        return self.a.expr_type(e, self.types)
+
     def read(self, e: Node | None, state):
         """Вычислить выражение слева направо: проверить чтения, вернуть состояние после (переданные
         по ссылке в свой метод и второй аргумент Свойство — присвоены)."""
@@ -430,6 +440,13 @@ class Flow:
             if kind in EMPTY_TYPES and (EXCLUDED, key, kind) in state:
                 self.excluded_reads.add(id(e))
             return state
+        if isinstance(e, FuncCall) and e.name.lower() in FILLED and len(e.args) == 1 and not self.a.user_method(e):
+            arg = e.args[0]
+            boolean = (known_kinds(state, arg.name.lower()) == {"Булево"} if isinstance(arg, VarRef)
+                       else self.value_kind(arg) == "Булево")
+            if boolean:
+                self.a.add("W340", e, f"{e.name} для Булево всегда возвращает Истина, даже для Ложь. "
+                                      "Проверьте само значение")
         checked = undef_check_var(e)
         if checked is not None and not self.never_written(checked.name):
             return state  # Х == Неопределено, ЗначениеЗаполнено(Х), ТипЗнч(Х) — чтение ради проверки
@@ -614,7 +631,7 @@ class Flow:
                 if source:
                     state |= {(source, name)}
                 if self.track_types and isinstance(s, AssignStmt) and (self.scope.is_local(name) or name in self.scope.params):
-                    kind = self.read_types.get(id(s.expr)) or self.a.expr_type(s.expr, self.types)
+                    kind = self.value_kind(s.expr)
                     if kind:
                         state |= {(KIND, name, frozenset({kind}))}
                 if (self.track_zeros and isinstance(s, AssignStmt)

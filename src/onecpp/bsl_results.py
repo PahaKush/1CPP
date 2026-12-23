@@ -8,7 +8,9 @@ from __future__ import annotations
 from . import bsl_parser
 from .ast_utils import compile_side
 from .context import ModuleKind, method_views
-from .platform_data import platform_type_names
+from .platform_data import QUERY_RESULT_TYPES, platform_type_names
+
+QUERY_METHODS = frozenset(name for _, name in QUERY_RESULT_TYPES)
 
 
 def member_type(expr, types: dict[str, str | None], returns, active: str, external=None) -> str | None:
@@ -18,6 +20,18 @@ def member_type(expr, types: dict[str, str | None], returns, active: str, extern
         return platform_type_names().get(expr.type_name.lower())
     if isinstance(expr, bsl_parser.Name):
         return types.get(expr.name.lower())
+    if isinstance(expr, bsl_parser.Method):
+        chain = []
+        while isinstance(expr, bsl_parser.Method):
+            name = expr.name.lower()
+            if name not in QUERY_METHODS:
+                return None
+            chain.append(name)
+            expr = expr.obj
+        kind = member_type(expr, types, returns, active, external)
+        for name in reversed(chain):
+            kind = QUERY_RESULT_TYPES.get((kind, name))
+        return kind
     if isinstance(expr, bsl_parser.Call) and (result := returns.get(expr.name.lower())):
         name, modes, required, total = result
         if required <= len(expr.args) <= total and all(mode in modes for mode in active):

@@ -11,12 +11,20 @@ from . import bsl_parser as b
 from . import nodes as c
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .metadata_types import METADATA_ROOTS
-from .platform_data import preserves_args
+from .platform_data import global_argument_effects
 
 _NAMES = (b.Name, c.VarRef)
 _METHODS = (b.Method, c.MethodCall)
 _PROPS = (b.Prop, c.PropAccess)
 _ASSIGN = (b.Assign, c.AssignStmt)
+
+
+def written_arguments(call, own):
+    """Возможная замена аргумента при выводе типа. Свои методы скрывают одноимённые глобальные."""
+    args = getattr(call, "args", ()) or ()
+    if isinstance(call, (b.Call, c.FuncCall)) and call.name.lower() not in own:
+        return global_argument_effects(call.name).written(args)
+    return args
 
 
 def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
@@ -45,9 +53,7 @@ def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
         elif isinstance(n, (b.ForEach, b.ForTo, c.ForEachStmt)):
             blocked.add(n.var.lower())
         elif isinstance(n, (*_METHODS, b.Call, c.FuncCall, b.New, c.NewObj)):
-            if isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() not in own and preserves_args(n.name):
-                continue
-            args = list(n.args or ())
+            args = list(written_arguments(n, own))
             while args:
                 arg = args.pop()
                 if isinstance(arg, _NAMES):

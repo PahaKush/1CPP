@@ -20,7 +20,7 @@ from ..nodes import (
     Node,
     VarRef,
 )
-from ..platform_data import method_argument_outputs, preserves_args
+from ..platform_data import global_argument_effects, method_argument_outputs
 from ..symbols import declared_names
 from .common import (
     Scope,
@@ -194,8 +194,10 @@ class Effects:
                     out |= {x.name.lower() for x in self.nodes(body) if isinstance(x, VarRef)} | set(params)
                 elif touched:
                     out |= set(touched)
-                elif not self.user_method(n) and not preserves_args(n.name):
-                    out |= {root_name(c) for a in n.args for c in byref_cells(a)}
+                elif not self.user_method(n):
+                    effects = global_argument_effects(n.name)
+                    out |= {root_name(c) for a in effects.mutated(n.args) for c in byref_cells(a)}
+                    out |= {root_name(c) for a in effects.written(n.args) for c in byref_cells(a) if isinstance(c, ACCESSES)}
         out.discard(None)
         return out
 
@@ -286,9 +288,9 @@ class Effects:
             if self.user_method(call) is not None:
                 return self.out_args(call)
             key = call.name.lower()
-            if preserves_args(key) or key in EXECUTE_WORDS:
+            if key in EXECUTE_WORDS:
                 return []
-            args = call.args
+            args = global_argument_effects(key).written(call.args)
         elif isinstance(call, MethodCall):
             args = self.method_write_args(call, types)
         else:

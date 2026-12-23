@@ -32,6 +32,17 @@ p	HTTPСоединение	HTTPConnection	Порт	Port
 p	HTTPСоединение	HTTPConnection	Прокси	Proxy
 p	HTTPСоединение	HTTPConnection	Сервер	Host
 p	HTTPСоединение	HTTPConnection	Таймаут	Timeout
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Владелец	Owner	0	0	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Выбрать	Select	0	3	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Группировка	Group	0	0	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Количество	Count	0	0	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	НайтиСледующий	FindNext	1	2	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Получить	Get	1	1	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Сбросить	Reset	0	0	p
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Следующий	Next	0	0	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	СледующийПоЗначениюПоля	NextByFieldValue	1	1	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	ТипЗаписи	RecordType	0	0	f
+m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Уровень	Level	0	0	f
 m	ДвоичныеДанные	BinaryData	Записать	Write	0	1	p
 m	ДвоичныеДанные	BinaryData	ЗаписатьАсинх	WriteAsync	0	1	f
 m	ДвоичныеДанные	BinaryData	НачатьЗапись	BeginWrite	0	2	p

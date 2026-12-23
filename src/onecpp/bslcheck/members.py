@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING
 from .. import bsl_parser
 from ..ast_utils import compile_side
 from ..bsl_lexer import Tok
-from ..bsl_results import member_type, returned_types
+from ..bsl_results import QUERY_METHODS, member_type, returned_types
 from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKind, method_views
 from ..lexer import EVALUATE_WORDS
-from ..metadata_flow import metadata_results
+from ..metadata_flow import metadata_results, written_arguments
 from ..metadata_types import METADATA_ROOTS
 from ..platform_data import platform_members, platform_type_names, preserves_args
 from .diagnostics import Diagnostic
@@ -87,7 +87,7 @@ def _guarded_receivers(body, nodes, outer, own):
                 if isinstance(n, b.Call) and n.name.lower() not in own and preserves_args(n.name):
                     continue
                 calls.append(n)
-                for arg in getattr(n, "args", ()) or ():
+                for arg in written_arguments(n, own):
                     for x in _bsl_byref_names(arg):
                         state.pop(x.name.lower(), None)
         for use in uses:
@@ -121,8 +121,24 @@ def _guarded_receivers(body, nodes, outer, own):
                 inspect(stmt.body, failure, writes_only=True)
                 state = _shared_types([visit(stmt.body, state), visit(stmt.handler, failure)])
             elif isinstance(stmt, (b.While, b.ForEach, b.ForTo)):
-                # Вход со второй итерации и выход без единой итерации.
-                inspect(stmt, state, writes_only=True)
+                # Первый раз заголовок вычисляется до возможных записей в теле.
+                if isinstance(stmt, b.While):
+                    inspect(stmt.cond, state)
+                elif isinstance(stmt, b.ForEach):
+                    inspect(stmt.coll, state)
+                    state.pop(stmt.var.lower(), None)
+                else:
+                    inspect(stmt.start, state)
+                    # К вычислению верхней границы счётчику уже присвоено начало.
+                    key = stmt.var.lower()
+                    if key in state and _literal_type(stmt.start) == "Число":
+                        state[key] = "Число"
+                    else:
+                        state.pop(key, None)
+                    inspect(stmt.stop, state)
+                    state.pop(key, None)
+                # Повторный вход и выход возможны после любой итерации.
+                inspect(stmt.body, state, writes_only=True)
                 visit(stmt.body, state.copy())
             else:
                 inspect(stmt, state)
@@ -243,7 +259,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
                           if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name))
             hidden.update(n.var.lower() for n in nodes if isinstance(n, (bsl_parser.ForEach, bsl_parser.ForTo)))
             hidden.update(x.name.lower() for call in nodes if isinstance(call, (bsl_parser.Call, bsl_parser.Method))
-                          for arg in call.args for x in _bsl_byref_names(arg))
+                          for arg in written_arguments(call, own) for x in _bsl_byref_names(arg))
             for n in nodes:
                 if isinstance(n, bsl_parser.Method) and isinstance(n.obj, bsl_parser.Name):
                     mod = n.obj.name.lower()
@@ -254,24 +270,33 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
         by_value = {p.name.lower() for p in method.params if p.by_val} if method else set()
         guarded = _guarded_receivers(body, nodes, params - by_value, own)
         statements = {id(n.expr) for n in nodes if isinstance(n, bsl_parser.CallStmt)}
+        pending = {}
         for n in nodes:
             if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name):
                 key = n.target.name.lower()
                 if key not in params:
+                    # Тип запроса может быть снят записью ниже. Проверяем цепочку
+                    # после всех записей, только для однократного присваивания.
+                    if (isinstance(n.value, bsl_parser.Method) and n.value.name.lower() in QUERY_METHODS
+                            and id(n.value) not in external and key not in types and key not in pending):
+                        pending[key] = n.value
+                        continue
                     t = _literal_type(n.value) or member_type(n.value, {}, returns, active, external)
-                    types[key] = t if types.get(key, t) == t else None
+                    types[key] = t if key not in pending and types.get(key, t) == t else None
             elif isinstance(n, (bsl_parser.ForEach, bsl_parser.ForTo)):
                 types[n.var.lower()] = None
             elif isinstance(n, bsl_parser.Execute) or isinstance(n, bsl_parser.Call) and n.name.lower() in EVALUATE_WORDS:
                 types.clear()
                 guarded.clear()
+                pending.clear()
                 break
             elif isinstance(n, (bsl_parser.Call, bsl_parser.Method)):
-                if isinstance(n, bsl_parser.Call) and n.name.lower() not in own and preserves_args(n.name):
-                    continue
-                for arg in n.args:
+                for arg in written_arguments(n, own):
                     for x in _bsl_byref_names(arg):
                         types[x.name.lower()] = None
+        for key, value in pending.items():
+            if key not in types:
+                types[key] = member_type(value, types, returns, active, external)
         for n in nodes:
             if not isinstance(n, (bsl_parser.Method, bsl_parser.Prop)):
                 continue
@@ -285,8 +310,9 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
                     continue
                 key = n.name.lower()
                 if key not in info.methods:
-                    add(n, f"Метод объекта не обнаружен ({n.name}): у значения типа {t} такого метода нет — "
-                           "1С сообщит при выполнении")
+                    if info.methods_complete:
+                        add(n, f"Метод объекта не обнаружен ({n.name}): у значения типа {t} такого метода нет — "
+                               "1С сообщит при выполнении")
                     continue
                 _, lo, hi, is_func = info.methods[key]
                 if not is_func and id(n) not in statements:
@@ -298,7 +324,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
                 elif len(n.args) < lo:
                     add(n, f"Недостаточно фактических параметров ({n.name}): у метода типа {t} не меньше "
                            f"{lo}, передано {len(n.args)} — 1С сообщит при выполнении")
-            elif info is not None and not info.dynamic_properties and n.name.lower() not in info.properties:
+            elif info is not None and info.missing_property(n.name):
                 add(n, f"Поле объекта не обнаружено ({n.name}): у значения типа {t} такого свойства нет — "
                         "1С сообщит при выполнении")
     return out

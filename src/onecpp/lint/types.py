@@ -13,7 +13,7 @@ from dataclasses import replace
 from .. import runtime as rt
 from ..ast_utils import LOOPS, byref_cells, child_fields, walk
 from ..context import CLIENT_VIEWS, ModuleContext
-from ..metadata_flow import metadata_results
+from ..metadata_flow import metadata_results, written_arguments
 from ..metadata_types import (
     DERIVED_TYPES,
     EXTERNAL_NO_CONSTRUCTOR,
@@ -237,7 +237,8 @@ class Types:
             hidden = shadow | scope.outer | self.direct_writes(scope.body) | linked
             # Эффекты методов вычисляются позже, пока исключаем возможные записи по ссылке.
             hidden.update(cell.name.lower() for call in scope.nodes if isinstance(call, (FuncCall, MethodCall))
-                          for arg in call.args for cell in byref_cells(arg) if isinstance(cell, VarRef))
+                          for arg in written_arguments(call, self.variants) for cell in byref_cells(arg)
+                          if isinstance(cell, VarRef))
             modes = method_modes(self.module, scope.method, ctx, ctx.form, for_checks=False)
             self.external_types.update(metadata_results(scope.body, scope.nodes, ctx, shadow,
                                                         "".join(k for k, _ in modes), self.variants, local=scope.declared))
@@ -468,7 +469,8 @@ class Types:
                 if table is not None:
                     key = rt.METHOD_ALIASES.get(n.method.lower(), n.method.lower())
                     if key not in table:
-                        self.add("W201", n, f"Метод объекта не обнаружен ({n.method}): у значения типа {t} такого метода нет")
+                        if platform_members()[t].methods_complete:
+                            self.add("W201", n, f"Метод объекта не обнаружен ({n.method}): у значения типа {t} такого метода нет")
                         continue
                     low, high, is_func = table[key][-3:]
                     if t not in rt.METHOD_TABLES:
@@ -490,11 +492,9 @@ class Types:
                 t = type_of(n.obj)
                 if t in NON_OBJECTS:
                     self.add("W201", n, f"Значение не является значением объектного типа ({n.prop}): здесь {t}")
-                elif t in ("Массив", "Соответствие"):
-                    self.add("W201", n, f"Поле объекта не обнаружено ({n.prop}): у значения типа {t} свойств нет")
                 else:
                     info = platform_members().get(t or "")
-                    if info is not None and not info.dynamic_properties and n.prop.lower() not in info.properties:
+                    if info is not None and info.missing_property(n.prop):
                         self.add("W201", n, f"Поле объекта не обнаружено ({n.prop}): у значения типа {t} такого "
                                             "свойства нет")
             elif isinstance(n, IndexAccess):
@@ -665,6 +665,10 @@ class Types:
                 self.add("W314", n, f"{label} помечен устаревшим (в описании «Устарела»)" + (f": {text}" if text else ""))
 
     def own_loop_rules(self, loop: ForEachStmt, t: str | None) -> None:
+        if isinstance(loop.iterable, VarRef) and loop.iterable.name.lower() == loop.var.lower():
+            self.add("W339", loop.iterable, f"при первом шаге обхода {loop.var} получит элемент вместо коллекции. "
+                                            "Выберите другое имя для элемента")
+            return
         key = path_key(loop.iterable)
         if key is None:
             return

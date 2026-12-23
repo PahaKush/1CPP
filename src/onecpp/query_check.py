@@ -22,7 +22,7 @@ from .paths import (
     loop_variable,
     numeric_iterations,
 )
-from .platform_data import QUERY_EXECUTE_METHODS, preserves_args
+from .platform_data import QUERY_EXECUTE_METHODS, global_argument_effects
 from .preproc import exhaustive
 from .query_text import exact_source, inspect_statement, parse_text
 from .runtime import EmulatorLimit, join_limited, template_parts
@@ -737,12 +737,15 @@ class Queries:
             values[id(n)] = self.resolve(n, env, values)
             if isinstance(n, (b.Call, c.FuncCall, *_METHOD)):
                 global_call = isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() not in self.own
-                if global_call and preserves_args(n.name):
-                    continue
-                # ЗаполнитьЗначенияСвойств меняет значения существующих свойств, не добавляя ключей.
-                keeps_keys = global_call and n.name.lower() in ("заполнитьзначениясвойств", "fillpropertyvalues")
                 args = n.args
-                if isinstance(n, _METHOD):
+                keeps_keys = False
+                if global_call:
+                    effects = global_argument_effects(n.name)
+                    if effects.preserves:
+                        continue
+                    keeps_keys = effects.keeps_keys
+                    args = effects.affected(args)
+                elif isinstance(n, _METHOD):
                     obj = values.get(id(n.obj))
                     key = _member(n)
                     if (isinstance(obj, Query) and key in _SET_PARAMETER

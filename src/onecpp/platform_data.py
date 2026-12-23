@@ -34,7 +34,11 @@ class TypeMembers:
     aliases: frozenset
     methods: dict  # ru/en, нижний регистр -> (Имя, наименьшее, наибольшее, функция ли)
     properties: dict  # ru/en, нижний регистр -> Имя
-    dynamic_properties: bool = False  # Ключи структуры задаёт программа.
+    methods_complete: bool = True
+    properties_complete: bool = True
+
+    def missing_property(self, name: str) -> bool:
+        return self.properties_complete and name.lower() not in self.properties
 
 
 @dataclass(frozen=True)
@@ -80,8 +84,9 @@ def platform_members() -> dict[str, TypeMembers]:
         fields = line.split("\t")
         kind, type_ru, type_en, name_ru, name_en = fields[:5]
         if type_ru not in out:
+            dynamic = type_en in ("Structure", "FixedStructure", "QueryResultSelection")
             out[type_ru] = TypeMembers(type_ru, frozenset({type_ru.lower(), type_en.lower()}), {}, {},
-                                       type_en in ("Structure", "FixedStructure"))
+                                       properties_complete=not dynamic)
         info = out[type_ru]
         if kind == "m":
             lo, hi, func = int(fields[5]), MANY_ARGS if fields[6] == "*" else int(fields[6]), fields[7] == "f"
@@ -378,8 +383,14 @@ FUNCTION_RESULT_TYPES.update({en: FUNCTION_RESULT_TYPES[ru] for en, ru in rt.BUI
                               if ru in FUNCTION_RESULT_TYPES})
 # Метод значения известного типа -> тип результата (у РезультатЗапроса.Выгрузить() — только без аргумента: с обходом по
 # группировкам это дерево значений, lint.types)
+QUERY_RESULT_TYPES = {
+    ("Запрос", "выполнить"): "РезультатЗапроса", ("Запрос", "execute"): "РезультатЗапроса",
+    **{(kind, name): "ВыборкаИзРезультатаЗапроса"
+       for kind in ("РезультатЗапроса", "ВыборкаИзРезультатаЗапроса") for name in ("выбрать", "select")},
+}
 METHOD_RESULT_TYPES = {
-    ("Запрос", "выполнить"): "РезультатЗапроса", ("РезультатЗапроса", "пустой"): "Булево",
+    **QUERY_RESULT_TYPES,
+    ("РезультатЗапроса", "пустой"): "Булево",
     ("Массив", "количество"): "Число", ("Массив", "вграница"): "Число", ("Структура", "количество"): "Число",
     ("Соответствие", "количество"): "Число", ("ФиксированныйМассив", "количество"): "Число",
     ("ФиксированныйМассив", "вграница"): "Число", ("ФиксированнаяСтруктура", "количество"): "Число",
@@ -433,13 +444,58 @@ def _function_key(name: str) -> str:
     return signature[0].lower() if signature is not None else low
 
 
-def preserves_args(name: str) -> bool:
-    """Функция не переписывает аргументы по ссылке и не меняет их объекты: встроенная языка или известная чистая
-    функция глобального контекста. Не все функции API чисты. ЗаполнитьЗначенияСвойств и ЗапуститьПриложение —
-    исключения по смыслу, поэтому platform_signatures здесь не используется."""
+@dataclass(frozen=True)
+class ArgumentEffects:
+    """Позиции с нуля. None допускает изменение любого аргумента."""
+
+    writes: tuple[int, ...] | None
+    mutations: tuple[int, ...] | None
+    keeps_keys: bool = False
+
+    @property
+    def preserves(self):
+        return self.writes == self.mutations == ()
+
+    @staticmethod
+    def _select(args, positions):
+        if positions is None:
+            return args
+        return tuple(args[i] for i in positions if i < len(args)) if positions else ()
+
+    def written(self, args):
+        return self._select(args, self.writes)
+
+    def mutated(self, args):
+        return self._select(args, self.mutations)
+
+    def affected(self, args):
+        if self.writes is None or self.mutations is None:
+            return args
+        return tuple(arg for i, arg in enumerate(args) if i in self.writes or i in self.mutations)
+
+
+_UNKNOWN_ARGS = ArgumentEffects(None, None)
+_READ_ONLY_ARGS = ArgumentEffects((), ())
+_GLOBAL_EFFECTS = {
+    "заполнитьзначениясвойств": ArgumentEffects((), (0,), keeps_keys=True),
+    "запуститьприложение": ArgumentEffects((3,), ()),
+}
+
+
+def global_argument_effects(name: str) -> ArgumentEffects:
+    """Возможная запись в ячейку и изменение содержимого объекта независимы."""
     key = _function_key(name)
-    return (rt.builtin_arity(key) is not None or key in rt.BUILTIN_EXPRESSION_ONLY or key in PURE_GLOBAL_FUNCTIONS
-            or key in rt.BITWISE_FUNCTIONS or key in _INTENTIONAL_CHECKS)
+    if key in _GLOBAL_EFFECTS:
+        return _GLOBAL_EFFECTS[key]
+    if (rt.builtin_arity(key) is not None or key in rt.BUILTIN_EXPRESSION_ONLY or key in PURE_GLOBAL_FUNCTIONS
+            or key in rt.BITWISE_FUNCTIONS or key in _INTENTIONAL_CHECKS):
+        return _READ_ONLY_ARGS
+    return _UNKNOWN_ARGS
+
+
+def preserves_args(name: str) -> bool:
+    """Вызов не переписывает аргументы и не меняет их объекты."""
+    return global_argument_effects(name).preserves
 
 
 pure_global_call = preserves_args  # совместимость со старым импортом
