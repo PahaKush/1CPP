@@ -51,6 +51,8 @@ from .metadata_types import (
 )
 from .metadata_types import THIN_UNAVAILABLE_METADATA as THIN_UNAVAILABLE_METADATA
 from .platform_data import (
+    BEFORE_AFTER_ANNOTATIONS,
+    EXTENSION_ANNOTATIONS,
     FORM_CHOICE_MODE,
     THIS_OBJECT,
     WEB_UNAVAILABLE_MEASURED,
@@ -249,7 +251,11 @@ def _form_data(root) -> tuple[frozenset[str], frozenset[str]]:
 def _form_handlers(root) -> frozenset[str]:
     """Обработчики из Form.xml: событий формы и элементов (<Event name="…">Имя</Event>) и команд (<Action>Имя</Action>)
     — их сигнатуру задаёт платформа, а имя — форма."""
-    return _xml_names(root, ("Event", "Action"))
+    if root is None:
+        return frozenset()
+    # BaseForm хранит прежний снимок, актуальные назначения основы читаем из её Form.xml.
+    return frozenset().union(*(_xml_names(child, ("Event", "Action"))
+                               for child in root if _local(child) != "BaseForm"))
 
 
 @dataclass(frozen=True)
@@ -276,8 +282,14 @@ class Configuration:
         return _type_inventory(self.path, self.extensions)
 
     def query_fields(self, table):
-        if self.extensions and len(table) in (2, 3) and (folder := QUERY_FOLDERS.get(table[0])):
+        if len(table) not in (2, 3) or not (folder := QUERY_FOLDERS.get(table[0])):
+            return None
+        if self.extensions or table[1] not in _metadata_objects(self.path, folder)[1]:
             names = self.type_inventory.get(folder)
+            if (names is None and not self.extensions and not (self.path / "ConfigDumpInfo.xml").is_file()
+                    and not _is_extension(_configuration_node(self.path))):
+                # В исходниках без ведомости явный перечень даёт имена таблиц даже без XML их полей.
+                names = _query_index(self.path, FAMILIES[folder].en) or None
             if names is None:
                 return None
             if table[1] not in names:
@@ -544,6 +556,30 @@ def _export_results(path: Path, compiled: str):
     return out
 
 
+@lru_cache(maxsize=256)
+def _replaced_exports(path: Path, compiled: str) -> frozenset[tuple[str, str]]:
+    """Аннотации замены по видам компиляции. Тело метода расширения может быть неполным."""
+    from .bsl_parser import extension_target
+
+    toks, pre = tokenize(_read(path))
+    annotations = EXTENSION_ANNOTATIONS - BEFORE_AFTER_ANNOTATIONS
+    pending = {k: [] for k in compiled}
+    replaced = set()
+    for i, modes, _ in _declaration_projections(toks, pre, compiled):
+        token = toks[i]
+        for mode in modes:
+            directives = pending[mode]
+            if token.kind == "directive":
+                directives.append((token.text, token.line))
+                continue
+            if directives and method_views(compile_side(directives), mode, split=False):
+                for text, _ in directives:
+                    if directive_name(text) in annotations and (target := extension_target(text)):
+                        replaced.add((mode, target.lower()))
+            directives.clear()
+    return frozenset(replaced)
+
+
 def common_result(cfg: Configuration, module: str, method: str, count: int, active: str) -> str | None:
     """У клиента со своей копией приоритет местной функции, иначе возможен вызов сервера."""
     if not active or module not in cfg.common:
@@ -553,7 +589,14 @@ def common_result(cfg: Configuration, module: str, method: str, count: int, acti
         return None
     path = cfg.path / "CommonModules" / cfg.common_names.get(module, module) / "Ext" / "Module.bsl"
     results = _export_results(path, compiled)
-    return _result_in_views(results, method, count, "".join(k if k in compiled else "S" for k in active))
+    modes = "".join(k if k in compiled else "S" for k in active)
+    result = _result_in_views(results, method, count, modes)
+    if result and cfg.extensions:
+        for obj in _metadata_paths(cfg.extensions, "CommonModules", module, directories=True):
+            replaced = _replaced_exports(obj / "Ext" / "Module.bsl", compiled)
+            if any((k, method) in replaced for k in modes):
+                return None
+    return result
 
 
 def _result_in_views(results, method, count, active):
@@ -688,12 +731,11 @@ def metadata_type_error(cfg: Configuration, text: str) -> str | None:
     folder = DERIVED_TYPES.get(kind)
     if not sep or folder is None:
         return None
-    for root in (cfg.path, *cfg.extensions):
-        name = _metadata_objects(root, folder)[0].get(rest)
-        if name is not None:
-            if kind in ACCOUNTING_EXT_DIMENSIONS and _accounting_without_dimensions(root, name):
-                return error
-            return None
+    roots = (cfg.path, *cfg.extensions)
+    if any(rest in _metadata_objects(root, folder)[1] for root in roots):
+        if kind in ACCOUNTING_EXT_DIMENSIONS and _accounting_without_dimensions(roots, rest):
+            return error
+        return None
     names = cfg.type_inventory.get(folder)
     return error if names is not None and rest not in names else None
 
@@ -767,38 +809,22 @@ def _query_fields(root, table, extensions=()):
     if not folder or len(table) not in (2, 3):
         return None
     roots = (root, *extensions)
-    objects = []
+    objects = _metadata_nodes(roots, folder, table[1])
+    if not objects:
+        return None
     children = []
-    for path in roots:
-        name = _metadata_objects(path, folder)[0].get(table[1])
-        if not name:
-            continue
-        xml = _xml_root(path / folder / f"{name}.xml")
-        if xml is None or not len(xml):
-            return None
-        items = _child(xml[0], "ChildObjects")
+    for obj in objects:
+        items = _child(obj, "ChildObjects")
         if items is None:
             return None
-        objects.append(xml[0])
         children.extend(items)
-    family = FAMILIES[folder].en
-    if not objects:
-        listed = _query_index(root, family)
-        return False if listed and table[1] not in listed else None
-
-    def property_value(key):
-        # У заимствованного регистра расширение может не повторять свойства основы.
-        values = {obj.findtext(f"./{{*}}Properties/{{*}}{key}", "").strip() for obj in objects}
-        values.discard("")
-        return values.pop() if len(values) == 1 else None
-
-    qualified = f"{family}.{table[1]}".lower()
+    qualified = f"{FAMILIES[folder].en}.{table[1]}".lower()
     part = table[2] if len(table) == 3 else None
     suffixes = ()
     if part and folder == "AccumulationRegisters":
         if part not in _ACCUMULATION:
             return False if part in _SLICES else None
-        register_type = property_value("RegisterType")
+        register_type = _metadata_property(objects, "RegisterType")
         if register_type not in ("Balance", "Turnovers"):
             return None
         if part not in _TURNOVERS and register_type == "Turnovers":
@@ -807,7 +833,7 @@ def _query_fields(root, table, extensions=()):
     elif part and folder == "InformationRegisters":
         if part not in _SLICES:
             return False if part in _ACCUMULATION else None
-        period = property_value("InformationRegisterPeriodicity")
+        period = _metadata_property(objects, "InformationRegisterPeriodicity")
         if not period:
             return None
         if period == "Nonperiodical":
@@ -862,28 +888,61 @@ def _metadata_objects(root: Path, folder: str) -> tuple[dict[str, str], frozense
     return objects, frozenset(objects)
 
 
+@lru_cache(maxsize=128)
+def _subfolders(parent: Path) -> dict[str, str]:
+    return {p.name.lower(): p.name for p in parent.glob("*") if p.is_dir()}
+
+
+def _metadata_paths(roots: tuple[Path, ...], folder: str, name: str, *, directories=False) -> Iterator[Path]:
+    """Пути объектов без суффикса в порядке выгрузок. Каталог без XML годится только для поиска модулей."""
+    key = name.lower()
+    for root in roots:
+        stem = _metadata_objects(root, folder)[0].get(key)
+        if stem is None and directories:
+            stem = _subfolders(root / folder).get(key)
+        if stem:
+            yield root / folder / stem
+
+
+def _metadata_nodes(roots, folder, name):
+    """Если хотя бы один XML не читается, состав объекта неизвестен."""
+    objects = []
+    for path in _metadata_paths(roots, folder, name):
+        xml = _xml_root(path.with_suffix(".xml"))
+        if xml is None or not len(xml) or _local(xml[0]) != FAMILIES[folder].en:
+            return []
+        objects.append(xml[0])
+    return objects
+
+
+def _metadata_property(objects, key, *, reference=False):
+    # Заимствованный объект может не повторять свойства основы.
+    values = {obj.findtext(f"./{{*}}Properties/{{*}}{key}", "").strip() for obj in objects}
+    values.discard("")
+    if reference:
+        values = {value.lower() for value in values}
+    return values.pop() if len(values) == 1 else None
+
+
 @lru_cache(maxsize=256)
-def _accounting_without_dimensions(root: Path, name: str) -> bool:
-    """В 1С тип Субконто не доступен у регистра, чей план счетов имеет нулевой максимум субконто."""
-    register = _xml_root(root / "AccountingRegisters" / f"{name}.xml")
-    if register is None:
+def _accounting_without_dimensions(roots: tuple[Path, ...], name: str) -> bool:
+    """Тип Субконто недоступен при нулевом максимуме субконто у связанного плана счетов."""
+    registers = _metadata_nodes(roots, "AccountingRegisters", name)
+    ref = _metadata_property(registers, "ChartOfAccounts", reference=True)
+    family, _, plan = (ref or "").partition(".")
+    if family != "chartofaccounts" or not plan:
         return False
-    ref = register.findtext("./{*}AccountingRegister/{*}Properties/{*}ChartOfAccounts", "")
-    plans, _ = _metadata_objects(root, "ChartsOfAccounts")
-    plan = plans.get(ref.rpartition(".")[-1].lower())
-    if plan is None:
-        return False
-    chart = _xml_root(root / "ChartsOfAccounts" / f"{plan}.xml")
-    return chart is not None and chart.findtext(
-        "./{*}ChartOfAccounts/{*}Properties/{*}MaxExtDimensionCount", "").strip() == "0"
+    charts = _metadata_nodes(roots, "ChartsOfAccounts", plan)
+    return _metadata_property(charts, "MaxExtDimensionCount") == "0"
 
 
 @lru_cache(maxsize=4096)
-def _manager_members(root: Path, folder: str, name: str) -> frozenset[str]:
+def _manager_members(path: Path) -> frozenset[str]:
+    folder = path.parent.name
     if folder == "Enums":
-        return _enum_values(root / folder / f"{name}.xml")
+        return _enum_values(path.with_suffix(".xml"))
     if folder in PREDEFINED_FOLDERS:
-        return _xml_names(_xml_root(root / folder / name / "Ext" / "Predefined.xml"))
+        return _xml_names(_xml_root(path / "Ext" / "Predefined.xml"))
     return MANAGER_PROPERTIES.get(folder, frozenset())
 
 
@@ -897,8 +956,7 @@ def metadata_names(cfg: Configuration, root: str, obj: str | None = None) -> fro
     roots = (cfg.path, *cfg.extensions)
     if obj is None:
         return frozenset.union(*(_metadata_objects(path, folder)[1] for path in roots))
-    members = [_manager_members(path, folder, stem) for path in roots
-               if (stem := _metadata_objects(path, folder)[0].get(obj.lower())) is not None]
+    members = [_manager_members(path) for path in _metadata_paths(roots, folder, obj)]
     return frozenset.union(*members) if members else None
 
 
@@ -949,6 +1007,7 @@ def _read_configuration(root: Path, extensions: tuple[Path, ...]) -> Configurati
 def clear_configuration_cache() -> None:
     """Сброс всех индексов, зависящих от содержимого выгрузок, включая BSL и метаданные."""
     for cached in (_read_configuration, _common_signatures, _export_results, _metadata_objects, _extension_headers,
+                   _subfolders, _replaced_exports,
                    _accounting_without_dimensions, _attribute_types, _manager_members, _query_fields, _query_index,
                    _query_common_attributes, _exchange_objects):
         cached.cache_clear()
@@ -1031,7 +1090,9 @@ _PROPERTY_TYPES = {folder.lower(): family.en for folder, family in FAMILIES.item
 _PROPERTY_TYPES.update(calculationregisters="CalculationRegister", sequences="Sequence")
 
 
-def module_own(kind: str, folder: Path) -> tuple[tuple[str, ...], frozenset[str], frozenset[str]]:
+def module_own(
+    kind: str, folder: Path, *, extension: Path | None = None,
+) -> tuple[tuple[str, ...], frozenset[str], frozenset[str]]:
     """Собственное модуля выгрузки вида kind (каталог объекта folder) -> (семейства собственных методов справки, имена
     без точки, обработчики платформы). Имена — реквизиты и табличные части объекта, только реквизиты формы (элементы и
     команды — не имена модуля), предопределённые элементы и значения перечисления у менеджера, свойства из справки; у
@@ -1052,6 +1113,13 @@ def module_own(kind: str, folder: Path) -> tuple[tuple[str, ...], frozenset[str]
     if form:
         form_xml = _xml_root(folder / "Ext" / "Form.xml")
         attributes, main_types = _form_data(form_xml)
+        handlers = _form_handlers(form_xml)
+        if extension is not None:
+            extra = _xml_root(extension / "Ext" / "Form.xml")
+            added, extra_types = _form_data(extra)
+            attributes |= added
+            handlers |= _form_handlers(extra)
+            main_types = main_types or extra_types
         own |= attributes
         owner = folder.parent.parent
         catalog = group == "forms" and owner.parent.name.lower() == "catalogs"
@@ -1064,10 +1132,11 @@ def module_own(kind: str, folder: Path) -> tuple[tuple[str, ...], frozenset[str]
             own |= own_names("FR")
         if catalog and f"catalogobject.{owner.name.lower()}" in main_types:
             own |= FORM_CHOICE_MODE
-        handlers = _form_handlers(form_xml)
     elif kind == "ObjectModule":
         # Общий справочник O объединяет разные объекты. Для записи нужны подтверждённые имена.
-        own |= _object_names(folder.parent / f"{folder.name}.xml")
+        own |= _object_names(folder.with_suffix(".xml"))
+        if extension is not None:
+            own |= _object_names(extension.with_suffix(".xml"))
     elif kind == "ManagerModule":
         own |= _xml_names(_xml_root(folder / "Ext" / "Predefined.xml"))
         if group == "enums":  # значения перечисления — свойства его менеджера: Добавить(АктВыполненныхРабот)
@@ -1191,13 +1260,46 @@ def bsl_module_context(cfg: Configuration, path: Path) -> ModuleContext:
     return module_context(cfg, stem, bsl_path=path)
 
 
-def _extension_folder(path: Path, rel: Path, extensions: tuple[Path, ...]) -> Path:
-    """Для плоского имени ищем собственные реквизиты в однозначно определяемой выгрузке."""
+def _module_folders(roots: tuple[Path, ...], kind: str, rel: Path) -> Iterator[Path]:
+    """Места модуля в выгрузках. Для первого модуля допустим XML самого владельца без каталога."""
+    if not rel.parts:
+        yield from roots
+        return
+    group, name, *child = rel.parts
+    paths = _metadata_paths(roots, group, name, directories=True)
+    if child:
+        group, name = child
+        paths = _metadata_paths(tuple(paths), group, name, directories=True)
+    family = FAMILIES.get(group)
+    if family and kind.removesuffix("Module") in family.suffixes:
+        tag = family.en
+    elif kind == "CommandModule" and group in ("Commands", "CommonCommands"):
+        tag = group[:-1]
+    elif kind == "ServiceModule" and group in SERVICE_GROUPS:
+        tag = group[:-1]
+    elif group == "CalculationRegisters" and kind in ("RecordSetModule", "ManagerModule"):
+        tag = "CalculationRegister"
+    else:
+        tag = None
+    for path in paths:
+        if path.is_dir():
+            yield path
+        elif tag:
+            xml = _xml_root(path.with_suffix(".xml"))
+            if xml is not None and _child(xml, tag) is not None:
+                yield path
+
+
+def _extension_folder(path: Path, kind: str, rel: Path, cfg: Configuration) -> Path:
+    """Путь BSL указывает на свою выгрузку. Для отдельного файла нужен единственный кандидат."""
     if place := module_file_place(path):
-        return place[1]
-    matches = [root / rel for root in extensions
-               if (root / rel).is_dir() or (root / rel).with_suffix(".xml").is_file()]
-    return matches[0] if len(matches) == 1 else path.parent / rel
+        return place[1].resolve()
+    parent = path.resolve().parent
+    for root in (parent, *parent.parents):
+        if root == cfg.path or root in cfg.extensions:
+            return next(_module_folders((root,), kind, rel), root / rel)
+    matches = list(_module_folders(cfg.extensions, kind, rel))
+    return matches[0] if len(matches) == 1 else parent / rel
 
 
 def module_context(cfg: Configuration, stem: str, modes: str | None = None, form: bool = False,
@@ -1206,8 +1308,8 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     """Модуль конфигурации по имени файла: виды, в которых 1С его компилирует, и имена в каждом. Модуля в выгрузке
     нет (новый) — default_context задаёт вид как у отдельного файла с --context. Для прежних вызовов Python
     form и obj задают форму и объект, modes ограничивает виды компиляции. Описатель существующего модуля
-    всегда берётся из выгрузки. Если объекта в основе нет, bsl_path позволяет проверить собственный
-    модуль расширения. Для 1CPP отсутствие каталога объекта остаётся ошибкой."""
+    всегда берётся из выгрузки. bsl_path указывает на собственный или заимствованный модуль
+    расширения. Для первого модуля 1CPP достаточно XML подходящего владельца."""
     functions = cfg.functions_by_mode()
     place = module_place(stem)
     own: frozenset[str] = frozenset()
@@ -1234,6 +1336,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
             own_functions = family_functions(families)
     elif place[0] == "Common":
         found_in_dump = True
+        folder = cfg.path / "CommonModules" / cfg.common_names.get(stem.lower(), stem)
         kind_modes, visible = cfg.common[stem.lower()]
         is_global = not visible
         form = False
@@ -1242,18 +1345,23 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
         title = f"общий модуль {stem}"
     else:
         kind, rel = place
-        folder = cfg.path / rel
-        found_in_dump = folder.is_dir()
+        folder = next(_module_folders((cfg.path,), kind, rel), None)
+        found_in_dump = folder is not None
+        extension = None
         if not found_in_dump:
             if bsl_path is None:
                 raise ValueError(f"{stem}: в выгрузке {cfg.path} нет {rel.as_posix()}")
-            folder = _extension_folder(bsl_path, rel, cfg.extensions)
+            folder = _extension_folder(bsl_path, kind, rel, cfg)
+        elif bsl_path is not None and kind in ("ObjectModule", "Form"):
+            source = _extension_folder(bsl_path, kind, rel, cfg)
+            if source != folder and (kind == "Form" or source.with_suffix(".xml").is_file()):
+                extension = source
         kind_modes = KIND_MODES[kind]
         form = kind == "Form"
         directed = kind in DIRECTED_KINDS
-        if kind == "ObjectModule" and not cfg.extensions:
+        if kind == "ObjectModule" and not cfg.extensions and extension is None:
             attributes = _attribute_types(folder.with_suffix(".xml"))
-        families, own, handlers = module_own(kind, folder)
+        families, own, handlers = module_own(kind, folder, extension=extension)
         if families and families[0] in ("O", "M", "R", "V") and not (
                 kind == "ObjectModule" and folder.parent.name.lower() in ("catalogs", "documents")):
             assumed = own_names(families[0])
@@ -1270,9 +1378,9 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     extension_headers = None
     if found_in_dump:
         file = {"Common": "Module", "Form": "Form/Module", "ServiceModule": "Module"}.get(kind, kind)
-        rel = Path("CommonModules") / cfg.common_names.get(stem.lower(), stem) if kind == "Common" else place[1]
-        base_file = cfg.path / rel / "Ext" / (file + ".bsl")
-        extension_headers = partial(_extension_headers, base_file, kind_modes, kind)
+        base_file = folder / "Ext" / (file + ".bsl")
+        if kind == "Common" or base_file.is_file():
+            extension_headers = partial(_extension_headers, base_file, kind_modes, kind)
     callable_names = {k: functions[k] | own_functions for k in kind_modes}
     config_names = (frozenset(n for n, (_, visible) in cfg.common.items() if visible)
                     | frozenset(n for n in cfg.app_vars if cfg.app_var_modes.get(n, ALL_MODES))

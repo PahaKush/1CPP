@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from . import bsl_parser as b
 from . import nodes as c
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
@@ -18,9 +20,11 @@ _ASSIGN = (b.Assign, c.AssignStmt)
 
 
 def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
-    """Однократные прямые присваивания. Имена с возможной заменой исключаем целиком."""
+    """Однократные прямые присваивания. Для поиска корней, записей и типов нужны повторные обходы."""
     if not ctx.metadata_member or not active:
         return {}
+    if not isinstance(nodes, Sequence):
+        nodes = tuple(nodes)
     roots = {name: folder for name, folder in METADATA_ROOTS.items() if folder in ("Catalogs", "Documents")}
     roots.update(ctx.attribute_types)
     if not any(isinstance(n, _NAMES) and n.name.lower() in roots for n in nodes):

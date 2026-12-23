@@ -56,6 +56,8 @@ def control_diagnostics(text, tokens, pre, comments, config: ModuleContext):
     headers = config.extension_headers()
     lines = text.split("\n")
     spans = {line for t in annotations for line in range(t.line, t.line + t.text.count("\n") + 1)}
+    # Как в parser.annotation_lines, пропускаем только строки без кода после аннотации.
+    spans.difference_update(t.line for t in tokens if t.kind != "directive")
     ignored, _ = suppressions(comments, text, spans, {p[2] for p in pre})
     for view in module_projections(tokens, pre, config.modes, config.module_kind()) or ():
         try:
