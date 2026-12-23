@@ -59,6 +59,9 @@ ABSENT_METHODS = frozenset({"поддерживаетсяотображение�
                             "удалитьнедопустимыесимволыxml"})
 # ChoiceMode существует как свойство формы, но общий модуль отклоняет оба имени перечисления.
 ABSENT_VALUES = frozenset({"способвыбора", "choicemode"})
+FORM_CHOICE_MODE = frozenset({"режимвыбора", "choicemode"})
+THIS_OBJECT = frozenset({"этотобъект", "thisobject"})
+FORM_CONTEXT_VALUES = THIS_OBJECT | FORM_CHOICE_MODE
 WEB_UNAVAILABLE_MEASURED = frozenset({
     "имякомпьютера", "computername", "получитьимявременногофайла", "gettempfilename",
     "объединитьфайлы", "mergefiles", "найтинедопустимыесимволыxml", "finddisallowedxmlcharacters",
@@ -138,11 +141,13 @@ def widen_context(available: str, extra) -> str:
 
 @lru_cache(maxsize=1)
 def platform_values() -> frozenset[str]:
-    """Имена свойств глобального контекста и системных перечислений из data/bsl_context.txt.
-    Для W100 учитываются русские и английские имена, включая ОбходРезультатаЗапроса.
-    В неизвестном контексте запрет объявления Перем, W201 и операция LdGlb эмулятора
-    опираются на проверенный в 1С набор GLOBAL_CONTEXT_1C."""
     return frozenset(platform_context().values)
+
+
+@lru_cache(maxsize=1)
+def readable_globals() -> frozenset[str]:
+    """Допустимые чтения без выгрузки. ЭтотОбъект добавляется по контексту модуля."""
+    return (platform_values() | GLOBAL_CONTEXT_1C | CLIENT_CONTEXT_1C) - ABSENT_VALUES - THIS_OBJECT
 
 
 @lru_cache(maxsize=1)
@@ -163,15 +168,18 @@ def dynamic_absent_values() -> frozenset[str]:
     return frozenset(line for line in lines if line and not line.startswith("#"))
 
 
+def listed_in(available: str, mode: str) -> bool:
+    """По /CheckModules серверная отметка достаточна и для внешнего соединения."""
+    return available == "*" or mode in available or mode == "X" and "S" in available
+
+
 def available_in(available: str, mode: str) -> bool:
     """Проверяет режим компиляции по bsl_context.txt. «*» и пустое поле разрешают все режимы.
     Во внешнем соединении (X) достаточно серверной доступности. В обычном толстом клиенте (K)
     ограничение не применяем. Для веб-клиента (W) учитываем и тонкий клиент (T), например для Вопрос."""
-    if available in ("*", "") or mode == "K":
+    if not available or mode == "K":
         return True
-    if mode == "W":
-        return "T" in available or "W" in available
-    return mode in available or mode == "X" and "S" in available
+    return listed_in(available, mode) or mode == "W" and "T" in available
 
 
 @lru_cache(maxsize=1)
@@ -194,9 +202,11 @@ def platform_value_available(key: str, available: str, mode: str) -> bool:
 
 
 def module_var_conflict(name: str, modes: str | None, attrs: frozenset[str], form: bool,
-                        object_properties_known: bool = False) -> str | None:
+                        object_properties_known: bool = False, *, object_module: bool = False) -> str | None:
     """Запрет Перем модуля в активной проекции. Локальные имена могут перекрывать свойства."""
     key = name.lower()
+    if key in THIS_OBJECT:
+        return "собственное имя модуля" if modes and (form or object_module or key in attrs) else None
     if modes is None:
         return "свойство глобального контекста 1С" if key in GLOBAL_CONTEXT_1C else None
     if not modes:

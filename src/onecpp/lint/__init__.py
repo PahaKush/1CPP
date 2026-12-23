@@ -16,7 +16,7 @@ from ..context import UNKNOWN, ModuleContext, ModuleKind
 from ..errors import too_deep
 from ..lexer import normalize_newlines
 from ..nodes import CForStmt, FuncCall, IfStmt, Module, NewObj, SwitchStmt, VarRef
-from ..platform_data import common_value_modes
+from ..platform_data import ABSENT_VALUES, FORM_CONTEXT_VALUES, THIS_OBJECT, common_value_modes
 from ..query_check import query_issues
 from ..semantic import (
     Prepared,
@@ -136,9 +136,11 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
     source_lines = normalize_newlines(source).split("\n") if source is not None else []
     out = []
     for d in check(bsl, kind=kind, extern={n.lower() for n in extern}):
-        if (d.code == "B005" and d.kind in ("p", "e") and config and config.complete
-                and config.kind == "Common" and d.name.lower() in common_value_modes()):
-            continue  # E100 сообщает о том же чтении по исходному дереву.
+        if (d.code == "B005" and d.kind in ("p", "e") and config
+                and (d.name.lower() in THIS_OBJECT
+                     or kind.directives and (d.name.lower() in FORM_CONTEXT_VALUES or d.name.lower() in ABSENT_VALUES)
+                     or config.complete and config.kind == "Common" and d.name.lower() in common_value_modes())):
+            continue  # E100 или W100 сообщает о том же чтении по исходному дереву.
         line = t.source_line(d.line)
         if d.code not in PLATFORM_CODES or not line or not 1 <= d.line <= len(bsl_lines) \
                 or is_suppressed(module, d.code, line):

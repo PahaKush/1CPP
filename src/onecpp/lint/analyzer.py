@@ -141,7 +141,7 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
     def run(self) -> None:
         self.ignore_notes()
         undefined, own = read_analysis(self.module, self.extern, self.context, self.form,
-                                       linked_outer=self.outer_of if self.linked_contexts else None)
+                                       context_of=self.context_of if self.linked_contexts else None)
         known = self.context is not None and self.context.complete
         for u in undefined:
             if known:

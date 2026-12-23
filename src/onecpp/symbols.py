@@ -48,7 +48,6 @@ class Symbols:
     declared: frozenset     # свои Перем области
     module_vars: frozenset  # Перем модуля, которые область видит
     outer: frozenset        # записываемые имена снаружи модуля
-    locals: frozenset       # свои имена — Перем, присваивания, переменные циклов, кроме общих ячеек (local_names)
 
     def shared(self, name: str) -> bool:
         """Общая ячейка: Перем модуля или имя снаружи, не перекрытые параметром или своей Перем."""
@@ -76,5 +75,4 @@ def scope_symbols(body: list, params: list[Param] | tuple = (), module_vars=froz
     declared = frozenset(declared_names(body))
     module_vars = frozenset(n.lower() for n in module_vars)
     outer = frozenset(n.lower() for n in outer)
-    return Symbols({p.name.lower(): p for p in params}, declared, module_vars, outer,
-                   frozenset(local_names(body, module_vars | outer)))
+    return Symbols({p.name.lower(): p for p in params}, declared, module_vars, outer)

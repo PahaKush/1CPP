@@ -154,6 +154,7 @@ def mark_module(toks: list[Tok], pre: list[PreprocLine], modes: str, kind: Modul
 
 def module_projections(toks: list[Tok], pre: list[PreprocLine], modes: str, kind: ModuleKind):
     """Те же виды для основы и для расширения. Неизвестные условия не дают надёжной сигнатуры."""
+    modes = kind.projection_modes(modes)
     if not kind.directives or not pre:
         return project_views(toks, pre, modes)
     marks = mark_module(toks, pre, modes, kind)

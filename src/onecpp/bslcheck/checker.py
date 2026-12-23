@@ -23,6 +23,7 @@ from ..context import (
     BSL_CONTEXTS,
     DEFAULT_METHOD_DIRECTIVES,
     NO_CONTEXT_DIRECTIVES,
+    U_SIDES,
     ModuleContext,
     ModuleKind,
     form_directive,
@@ -35,11 +36,15 @@ from ..context import (
 )
 from ..lexer import EXPRESSION_ONLY_CALLS, CompileError, date_value, normalize_source, read_source
 from ..platform_data import (
+    ABSENT_VALUES,
     CATALOG_MANAGER_SIGNATURES,
     EXTENSION_ANNOTATIONS,
+    FORM_CONTEXT_VALUES,
     MANY_ARGS,
+    THIS_OBJECT,
     available_in,
     common_value_modes,
+    listed_in,
     module_var_conflict,
     platform_context,
     platform_signatures,
@@ -298,7 +303,7 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
     control = list(control_diagnostics(norm, raw_toks, pre, comments, config)) if config else []
     if config is not None:
         extern = frozenset(extern) | config.config_names
-    module_views = kind.modes if kind.modes is not None else kind.contexts or ALL_VIEWS
+    module_views = kind.projection_modes(kind.modes if kind.modes is not None else kind.contexts or ALL_VIEWS)
     marks = mark_module(raw_toks, pre, module_views, kind)
     toks = raw_toks
     dead = marks.dead
@@ -431,7 +436,8 @@ class _LocalMethod:
 
     def uncovered(self, current: str, without_context: Container[str]) -> str:
         """Виды вызова, где остаётся поиск в глобальном контексте."""
-        return "".join(k for k in current if k not in (self.shared if k in without_context else self.modes))
+        return "".join(k for k in current if k not in (self.shared if k in without_context else self.modes)
+                       or k in U_SIDES and k in self.shared and k not in without_context)
 
 
 @dataclass(slots=True)
@@ -555,15 +561,14 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
         header_views = _declaration_modes(module_views, pm)
         scope_views = body_views if in_method >= 0 else module_views
         is_module_var = in_method < 0 and facts.stmt_start[i] and t.low in VAR_WORDS
-        if is_module_var and (kind.directives or kind.contexts is None):
-            scope_views = "".join(k for k in module_views if module_var_views(
-                pending_directives.get(k, kind.default_method), k,
-                form_declaration=kind.directives and not kind.command))
+        if is_module_var:
+            scope_views = "".join(k for k in module_views if kind.variable_views(
+                pending_directives.get(k, kind.default_method), k))
         facts.declaration_modes[i] = _declaration_modes(scope_views, pm)
         facts.method_of[i] = in_method
         if facts.stmt_start[i] and t.kind != "directive":
             # Порядок операторов проверяет синтаксический разбор модуля до выбора стороны тела метода.
-            placement_views = facts.declaration_modes[i] if is_module_var else header_views
+            placement_views = facts.declaration_modes[i] if is_module_var and not kind.methods_only else header_views
             no_context_var = is_module_var and any(pending_directives.get(k) in NO_CONTEXT_DIRECTIVES
                                                    for k in placement_views or ())
             _placement(t, i, in_method, placement_views, kind, no_context_var, nx_text(i).lower(),
@@ -593,7 +598,7 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                         side = sides[k]
                         if side and side.endswith("безконтекста"):
                             facts.without_module_vars.setdefault(in_method, set()).add(k)
-                        elif side == "наклиентенасервере":
+                        elif not kind.command and side == "наклиентенасервере":
                             facts.with_both_sides.setdefault(in_method, set()).add(k)
             else:
                 body_views = active
@@ -617,7 +622,8 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                 facts.name_pos[name] = True
                 # Заголовок проверяется до выбора стороны тела метода.
                 header = _method_header(toks, views, name, views[i], module_views, bool(pre_at))
-                header.scopes = header_scopes({k: sides[k] for k in facts.declaration_modes[i] or ""}, kind.directives)
+                scopes = {k: sides[k] for k in facts.declaration_modes[i] or "" if k not in U_SIDES or k in body_views}
+                header.scopes = header_scopes(scopes, kind.directives)
                 facts.headers[i] = header
                 # Полная проекция уже отобрала ветви заголовка и вызова. При неопределённом
                 # условии или конфликте одноимённых методов не выбираем сигнатуру наугад.
@@ -667,7 +673,7 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                     known = kind.modes is not None or kind.contexts is not None
                     modes = _declaration_modes(ALL_MODES, active) if known else None
                     if active and module_var_conflict(toks[j].low, modes, kind.attrs, kind.directives,
-                                                      kind.object_properties_known):
+                                                      kind.object_properties_known, object_module=kind.object_module):
                         facts.conflicts.add(j)
             if in_method < 0:
                 for k in views[i]:
@@ -685,7 +691,7 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
             # Асинх Процедура — заголовок метода начинается с Процедура: иначе метод не узнать, его имя и параметры
             # не стали бы своими (ложные B005 и B006 на них), а переменные — переменными модуля
             expect_start = True
-            async_views = header_views if kind.directives else facts.eff[i]
+            async_views = header_views if kind.directives or kind.common else facts.eff[i]
             if any(kind.forbids_async(k, pending_directives.get(k)) for k in async_views or ()):
                 facts.async_bad.append(i)
         elif t.text == "(":
@@ -980,9 +986,21 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
                 count = 0 if group.end == i + 2 else group.commas + 1
             reports.form_calls.append((t, modes, all(k in shared for k in modes), count, facts.stmt_start[i]))
         return
-    if t.low in kind.attrs:
+    form_property = kind.directives and t.low in FORM_CONTEXT_VALUES
+    if form_property and not kind.command and (
+            t.low in THIS_OBJECT or t.low in kind.attrs or not kind.object_properties_known):
+        shared = facts.without_module_vars.get(facts.method_of[i], ())
+        if not shared:
+            return
+        measured = set(ALL_MODES).difference(shared)
+    elif t.low in kind.attrs:
         return
-    measured = common_value_modes().get(t.low) if kind.common else None
+    elif t.low in THIS_OBJECT:
+        measured = kind.this_object_modes
+    elif form_property or kind.directives and t.low in ABSENT_VALUES:
+        measured = ""
+    else:
+        measured = common_value_modes().get(t.low) if kind.common else None
     if measured is not None:
         where = "".join(k for k in facts.declaration_modes[i] or "" if k in ALL_MODES)
     # своя переменная — в контекстах, где объявление выше уже скомпилировано; в остальных — глобальный контекст
@@ -999,24 +1017,27 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
     if measured is not None:
         missing = "".join(k for k in where if k not in measured)
         if missing:
-            add(t, "B005", _context_message(t.text, info[1], missing, common=True), info[1], missing)
-    elif info is not None:
+            what = "p" if form_property or t.low in THIS_OBJECT else info[1]
+            add(t, "B005", _context_message(t.text, what, missing, common=True), what, missing)
+    elif info is not None and t.low not in ABSENT_VALUES:
         _context_rule(add, t, where, info[2], info[1])
 
 
 def _context_rule(add, t, where, available, kind):
     if not where or available in ("*", ""):
         return
-    # толстый клиент обычного приложения не проверяется; внешнему соединению хватает серверного: справка часто его
-    # не называет (УровеньЖурналаРегистрации, РеквизитФормы), а общие модули БСП с флагом «Внешнее соединение» — компилируются
-    missing = "".join(c for c in where if c != "K" and c not in available and not (c == "X" and "S" in available))
+    missing = "".join(c for c in where if c != "K" and not listed_in(available, c))
     if missing:
         add(t, "B005", _context_message(t.text, kind, missing), kind, missing)
 
 
 def _context_message(name: str, kind: str, missing: str, *, common: bool = False) -> str:
+    if kind == "p" and name.lower() in FORM_CONTEXT_VALUES:
+        return (f"свойства «{name}» нет в контексте «{_ctx_text(missing, syntax=True)}» — "
+                f"1С: «Переменная не определена ({name})»")
     data = platform_context()
-    if common and kind in ("p", "e") and (measured := common_value_modes().get(name.lower())) is not None:
+    if (common or name.lower() in ABSENT_VALUES) and kind in ("p", "e") and (
+            measured := common_value_modes().get(name.lower())) is not None:
         what = "перечисления" if kind == "e" else "свойства"
         return (f"{what} «{name}» нет в контексте «{_ctx_text(missing, syntax=True)}» — "
                 f"1С: «Переменная не определена ({name})»"
@@ -1043,9 +1064,10 @@ def _method_name_rule(t: Tok, func: bool, where: str | None, header_views: str |
     if info is None or not where or t.low not in signatures:
         return None
     available = info[1]
+    where = "".join("U" if k in U_SIDES else k for k in where)
     # толстый клиент обычного приложения не проверяется (как у _context_rule)
     clash = "".join(c for c in where if c != "K" and (
-        available == "*" or c in available or available == "" and c in CONTEXTS))
+        listed_in(available, c) or not available and c in CONTEXTS))
     if not clash:
         return None
     return (f"«{t.text}» — метод глобального контекста в «{_ctx_text(clash, syntax=True)}», своим методом там так назвать нельзя — "

@@ -19,16 +19,27 @@ COMPILATION_VIEWS = {
     "B": "МобильноеПриложениеСервер", "J": "МобильныйАвтономныйСервер",
 }
 VIEW_SYMBOLS = {mode: CONTEXTS[name] for mode, name in COMPILATION_VIEWS.items()}
-# В обычном толстом клиенте метод формы с контекстом компилируется на серверной стороне.
-FORM_VIEW_SYMBOLS = {**VIEW_SYMBOLS, "K": VIEW_SYMBOLS["K"] - {"Клиент", "НаКлиенте"}}
-COMMAND_VIEW_SYMBOLS = {**VIEW_SYMBOLS, "K": VIEW_SYMBOLS["K"] - {"НаКлиенте"}}
+# Только в синтаксических проекциях формы и команды U делится на клиент (c) и сервер (s).
+U_SIDES = "cs"
+FORM_VIEW_SYMBOLS = {
+    **VIEW_SYMBOLS, "K": VIEW_SYMBOLS["K"] - {"Клиент", "НаКлиенте"},
+    "c": VIEW_SYMBOLS["U"] - {"Сервер", "НаСервере"},
+    "s": VIEW_SYMBOLS["U"] - {"Клиент", "НаКлиенте"},
+}
+COMMAND_VIEW_SYMBOLS = {
+    **VIEW_SYMBOLS, "K": VIEW_SYMBOLS["K"] - {"НаКлиенте"},
+    "c": VIEW_SYMBOLS["U"] - {"НаСервере"}, "s": VIEW_SYMBOLS["U"] - {"НаКлиенте"},
+}
 # В бесконтекстном методе сохраняется вид приложения, но нет стороны контекста формы.
-SHARED_VIEW_SYMBOLS = {k: s - {"НаКлиенте", "НаСервере"} if k in "TWKS" else s
+SHARED_VIEW_SYMBOLS = {k: s - {"НаКлиенте", "НаСервере"} if k in "TWKSUMAB" else s
                        for k, s in VIEW_SYMBOLS.items()}
+SHARED_VIEW_SYMBOLS.update(dict.fromkeys(U_SIDES, SHARED_VIEW_SYMBOLS["U"]))
 ALL_VIEWS = "".join(COMPILATION_VIEWS)
 CLIENT_VIEWS = frozenset(k for k, symbols in VIEW_SYMBOLS.items() if "НаКлиенте" in symbols)
 SERVER_VIEWS = frozenset(k for k, symbols in VIEW_SYMBOLS.items() if "НаСервере" in symbols)
 FORM_SERVER_VIEWS = SERVER_VIEWS - CLIENT_VIEWS - {"X"}
+FORM_CLIENT_SIDES = (CLIENT_VIEWS - {"K"}) | {"c"}
+FORM_SERVER_SIDES = FORM_SERVER_VIEWS | {"K", "U", "s"}
 _CHECK_NAMES = {
     "T": "тонкий клиент", "W": "веб-клиент", "S": "сервер", "X": "внешнее соединение",
     "K": "толстый клиент (обычное приложение)",
@@ -38,8 +49,21 @@ ALL_MODES = "".join(CHECK_MODES)  # TWSXK
 EXTRA_VIEWS = "".join(k for k in ALL_VIEWS if k not in ALL_MODES)
 BSL_CONTEXTS = ALL_MODES.replace("W", "")  # доступность имён справки, без веб-клиента
 DIRECTED_KINDS = frozenset({"Form", "CommandModule"})  # виды модуля выгрузки, где директивы делят клиент и сервер
+ROOT_MODULES = frozenset({"SessionModule", "ManagedApplicationModule", "OrdinaryApplicationModule",
+                          "ExternalConnectionModule"})
 _COMMON_EXTRA_SOURCES = {"U": "STW", "M": "TW", "A": "TW", "B": "S"}
 UNVERIFIED_COMMON_VIEWS = "".join(k for k in EXTRA_VIEWS if k not in _COMMON_EXTRA_SOURCES)
+
+
+def this_object_modes(kind: str, modes: str, *, is_global: bool | None = None,
+                      catalog_manager: bool = False) -> str | None:
+    if kind == "Common" and is_global is not None:
+        return "TWK" if not is_global and "T" in modes else ""
+    if kind in ROOT_MODULES or catalog_manager:
+        return ""
+    if kind == "CommandModule":
+        return "TW"
+    return None
 
 
 def extra_common_views(modes: str) -> str:
@@ -75,8 +99,10 @@ class ModuleKind:
     modes: str | None = None   # виды синтаксической проверки, включая дополнительные виды
     command: bool = False      # модуль команды: директивы как у формы, только методы как у общего модуля
     catalog_manager: bool = False
+    object_module: bool = False
     object_properties_known: bool = False  # свойства в списке подтверждены для данного объекта
     manager_methods_only: bool = False
+    this_object_modes: str | None = None  # доступность ЭтотОбъект вне собственных свойств, None — неизвестна
 
     @property
     def methods_only(self) -> bool:
@@ -85,7 +111,7 @@ class ModuleKind:
     def forbids_async(self, mode: str, side: str | None) -> bool:
         """Проверка заголовка Асинх в одном активном виде (W319 и B007)."""
         if not self.directives:
-            return mode in ("S", "X") and side in (None, "насервере")
+            return (mode in ("S", "X") or self.common and mode == "B") and side in (None, "насервере")
         if mode not in FORM_SERVER_VIEWS:
             return False
         if self.command:
@@ -94,6 +120,15 @@ class ModuleKind:
 
     def view_symbols(self, annotations=()):
         return view_symbols(self.directives, self.command, compile_side(annotations))
+
+    def projection_modes(self, modes: str) -> str:
+        return modes.replace("U", U_SIDES) if self.directives else modes
+
+    def variable_views(self, side: str | None, modes: str) -> str:
+        """Активные виды Перем модуля. Вне формы объявление подчиняется тем же директивам, что и метод."""
+        if not self.directives and (self.modes is not None or self.contexts is not None):
+            return method_views(side, modes, False)
+        return module_var_views(side, modes, form_declaration=self.directives and not self.command)
 
     @property
     def methods_location(self) -> str:
@@ -104,7 +139,7 @@ class ModuleKind:
     @classmethod
     def for_module(cls, modes: str, kind: str, own: tuple[str, ...], attrs: frozenset[str], *,
                    split: bool, catalog_manager: bool = False, object_properties_known: bool = False,
-                   manager_methods_only: bool = False) -> ModuleKind:
+                   manager_methods_only: bool = False, global_common: bool | None = None) -> ModuleKind:
         """Из описания модуля выгрузки или явного контекста в режимы синтаксической проверки BSL."""
         syntax = modes
         if split:
@@ -113,8 +148,10 @@ class ModuleKind:
             syntax += "".join(k for k in extra_common_views(modes) if k not in modes)
         return cls(bsl_contexts(modes) or None, split, "S" if split else None, own, attrs,
                    common=kind == "Common", modes=syntax, command=kind == "CommandModule",
-                   catalog_manager=catalog_manager, object_properties_known=object_properties_known,
-                   manager_methods_only=manager_methods_only)
+                   catalog_manager=catalog_manager, object_module=kind == "ObjectModule",
+                   object_properties_known=object_properties_known,
+                   manager_methods_only=manager_methods_only,
+                   this_object_modes=this_object_modes(kind, modes, is_global=global_common, catalog_manager=catalog_manager))
 
 
 UNKNOWN = ModuleKind(None)
@@ -179,6 +216,7 @@ class ModuleContext:
     common_result: Callable[[str, str, int, str], str | None] | None = field(default=None, compare=False, repr=False)
     found_in_dump: bool = False
     inferred_form: bool = False  # у нового файла директивы есть и в форме, и в команде
+    global_common: bool | None = None
 
     @property
     def directives_split(self) -> bool:
@@ -243,7 +281,7 @@ class ModuleContext:
         return ModuleKind.for_module(self.modes, self.kind, self.own_families, self.own_vars,
                                      split=self.directives_split, catalog_manager=self.catalog_manager,
                                      object_properties_known=self.object_properties_known,
-                                     manager_methods_only=self.manager_methods_only)
+                                     manager_methods_only=self.manager_methods_only, global_common=self.global_common)
 
 
 FORM_ONLY_DIRECTIVES = frozenset({"насерверебезконтекста", "наклиентенасерверебезконтекста", "наклиентенасервере"})
@@ -259,6 +297,23 @@ def view_symbols(split: bool, command: bool, side: str | None) -> dict[str, froz
     return SHARED_VIEW_SYMBOLS if side in NO_CONTEXT_DIRECTIVES else FORM_VIEW_SYMBOLS
 
 
+def inferred_form_views(method):
+    """Без выгрузки сохраняем полные имена видов и разделяем стороны U в методах и теле формы."""
+    modes = CONTEXT_OPTIONS["form"].projection_modes(ALL_VIEWS.replace("X", ""))
+    side = directive_key(method.directive) if method and method.directive else None
+    if method is not None:
+        modes = method_views(side, modes, True)
+    symbols = view_symbols(True, False, side)
+    for k in modes:
+        if method and method.preproc and not guard_active(method.preproc, symbols[k]):
+            continue
+        if k in U_SIDES:
+            name = COMPILATION_VIEWS["U"] + (" (клиент)" if k == "c" else " (сервер)")
+        else:
+            name = COMPILATION_VIEWS[k]
+        yield name, symbols[k]
+
+
 def directive_compiled(directive: str | None, client: bool, server: bool, split: bool) -> bool:
     side = directive_key(directive) if directive else ("насервере" if split else None)
     if side is None:
@@ -269,8 +324,6 @@ def directive_compiled(directive: str | None, client: bool, server: bool, split:
         return True
     on_client = side in ("наклиенте", "наклиентенасерверебезконтекста")
     on_server = side != "наклиенте"
-    if split:
-        return on_client and client or on_server and server and not client
     return on_client and client or on_server and server
 
 
@@ -278,9 +331,8 @@ def header_scopes(sides: dict[str, str | None], split: bool) -> set[tuple[str, b
     """Области проверки повторных имён. В K форма проверяет бесконтекстные методы отдельно."""
     if not split:
         return {(k, False) for k in sides}
-    # Дополнительная синтаксическая проверка U сама по себе не доказывает конфликт.
-    return {(k, k == "K" and side in NO_CONTEXT_DIRECTIVES) for k, side in sides.items()
-            if k != "U" and not (k == "K" and side == "наклиенте")}
+    return {(k, (k == "K" or k in U_SIDES) and side in NO_CONTEXT_DIRECTIVES) for k, side in sides.items()
+            if not (k == "K" and side == "наклиенте")}
 
 
 def remote_symbols(command: bool) -> frozenset[str]:
@@ -325,15 +377,16 @@ def method_views(directive: str | None, modes: str, split: bool, *, command: boo
     """Виды компиляции тела. Параметры заголовка формы и команды проверяются во всех видах модуля."""
     if directive is None and not split:
         return modes
-    server = FORM_SERVER_VIEWS if split else SERVER_VIEWS
-    clients = CLIENT_VIEWS
-    if command and directive and directive_key(directive) in NO_CONTEXT_DIRECTIVES:
+    server = FORM_SERVER_SIDES if split else SERVER_VIEWS
+    clients = FORM_CLIENT_SIDES if split else CLIENT_VIEWS
+    side = directive_key(directive) if directive else None
+    if command and side in NO_CONTEXT_DIRECTIVES:
         return ""
     if split:
-        server = server | {"K"}
-        clients = clients - {"K"}
+        if not command and side == "наклиентенасервере":
+            modes = "".join(k for k in modes if k not in U_SIDES)
         modes = "".join(k for k in modes if k in clients or k in server)
-    return "".join(k for k in modes if directive_compiled(directive, k in clients, k in server, split))
+    return "".join(k for k in modes if directive_compiled(side, k in clients, k in server, split))
 
 
 def module_var_views(side: str | None, modes: str, *, form_declaration: bool = False) -> str:
@@ -343,9 +396,9 @@ def module_var_views(side: str | None, modes: str, *, form_declaration: bool = F
         return ""
     # В K при проверке объявлений формы доступна серверная Перем.
     if side in ("T", "наклиенте"):
-        allowed = CLIENT_VIEWS - {"K"} if form_declaration else CLIENT_VIEWS
+        allowed = FORM_CLIENT_SIDES if form_declaration else CLIENT_VIEWS
     elif side in ("S", "насервере", "насерверебезконтекста"):
-        allowed = FORM_SERVER_VIEWS | {"K"} if form_declaration else FORM_SERVER_VIEWS
+        allowed = FORM_SERVER_SIDES if form_declaration else FORM_SERVER_VIEWS
     else:
         return modes
     return "".join(k for k in modes if k in allowed)

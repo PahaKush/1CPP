@@ -27,12 +27,14 @@ from .context import (
     CONTEXT_OPTIONS,
     DIRECTED_KINDS,
     EXTRA_VIEWS,
+    ROOT_MODULES,
     UNKNOWN,
     UNVERIFIED_COMMON_VIEWS,
     ModuleContext,
     ModuleKind,
     extra_common_views,
     method_views,
+    this_object_modes,
 )
 from .lexer import EXECUTE_WORDS, normalize_newlines
 from .metadata_types import (
@@ -49,6 +51,8 @@ from .metadata_types import (
 )
 from .metadata_types import THIN_UNAVAILABLE_METADATA as THIN_UNAVAILABLE_METADATA
 from .platform_data import (
+    FORM_CHOICE_MODE,
+    THIS_OBJECT,
     WEB_UNAVAILABLE_MEASURED,
     available_in,
     common_value_modes,
@@ -96,8 +100,6 @@ KIND_MODES = {"ObjectModule": "SXK", "ManagerModule": "SXK", "RecordSetModule": 
               "SessionModule": "S", "ManagedApplicationModule": "TW",
               "OrdinaryApplicationModule": "K", "ExternalConnectionModule": "X", "ServiceModule": "S"}
 SERVICE_GROUPS = frozenset({"WebServices", "HTTPServices", "WebSocketClients"})
-ROOT_MODULES = frozenset({"SessionModule", "ManagedApplicationModule", "OrdinaryApplicationModule",
-                          "ExternalConnectionModule"})
 KIND_FAMILY = {"ObjectModule": "O", "ManagerModule": "M", "RecordSetModule": "R", "ValueManagerModule": "V", "Form": "F"}
 # Методы, доступные в /CheckModules, которые пропускает разбор справки. У расширений формы
 # английское имя типа с пробелами (own_family его не узнаёт), ПолучитьИмяПредопределенного в справке менеджера нет.
@@ -138,8 +140,6 @@ def platform_value_names(common: bool = False) -> dict[str, frozenset[str]]:
         for k in ALL_MODES:
             if platform_value_available(name, available, k):
                 out[k].add(name)
-    for names in out.values():
-        names.update(("этотобъект", "thisobject"))
     return {k: frozenset(v) for k, v in out.items()}
 
 
@@ -397,21 +397,19 @@ def _exports(text: str, modes: str) -> tuple[dict[str, str], list[tuple[Tok, Tok
                 for _, views, _ in projections:
                     directives.update(dict.fromkeys(views, directive_key(name)))
             continue
-        if t.low in ("перем", "var"):
-            for _, views, tokens in projections:
-                for mode in views:
-                    directives.pop(mode, None)
+        variants: dict[tuple[Tok, int, int], str] = {}
+        for _, views, tokens in projections:
+            compiled = "".join(mode for mode in views if method_views(directives.pop(mode, None), mode, split=False))
+            if not compiled:
+                continue
+            if t.low in ("перем", "var"):
                 for var in _exported_variables(tokens):
-                    variables[var] = "".join(k for k in modes if k in views or k in variables.get(var, ""))
-        else:
-            variants: dict[tuple[Tok, int, int], str] = {}
-            for _, views, tokens in projections:
-                compiled = "".join(mode for mode in views if method_views(directives.pop(mode, None), mode, split=False))
-                if not compiled:
-                    continue
+                    variables[var] = "".join(k for k in modes if k in compiled or k in variables.get(var, ""))
+            else:
                 header = _export_header(tokens)
                 if header is not None:
                     variants[header] = variants.get(header, "") + compiled
+        if variants:
             ordered = [(header, "".join(k for k in ALL_VIEWS if k in available))
                        for header, available in variants.items()]
             ordered.sort(key=lambda variant: ALL_VIEWS.index(variant[1][0]))
@@ -1065,7 +1063,7 @@ def module_own(kind: str, folder: Path) -> tuple[tuple[str, ...], frozenset[str]
             families += ("FR",)
             own |= own_names("FR")
         if catalog and f"catalogobject.{owner.name.lower()}" in main_types:
-            own |= frozenset({"режимвыбора", "choicemode"})
+            own |= FORM_CHOICE_MODE
         handlers = _form_handlers(form_xml)
     elif kind == "ObjectModule":
         # Общий справочник O объединяет разные объекты. Для записи нужны подтверждённые имена.
@@ -1083,6 +1081,11 @@ def module_own(kind: str, folder: Path) -> tuple[tuple[str, ...], frozenset[str]
     return families, own, handlers
 
 
+def _context_names(base, own, modes, this_object):
+    return {k: base.get(k, frozenset()) | own | (THIS_OBJECT if this_object is None or k in this_object else frozenset())
+            for k in modes}
+
+
 def dump_module_kind(path: str | Path | None) -> ModuleKind:
     """Контекст bslcheck по пути файла в выгрузке — из того же описателя, что module_context: виды — KIND_MODES (общий
     модуль — по флагам его XML, compiled_modes), директивы делят клиент и сервер в форме и команде (метод без директивы
@@ -1095,12 +1098,14 @@ def dump_module_kind(path: str | Path | None) -> ModuleKind:
         text = _read(folder.parent / f"{folder.name}.xml")
         if not text:
             return UNKNOWN
-        modes = compiled_modes(common_flags(text))
-        return ModuleKind.for_module(modes, kind, (), frozenset(), split=False)
+        flags = _common_properties(text)
+        modes = compiled_modes(flags)
+        return ModuleKind.for_module(modes, kind, (), frozenset(), split=False, global_common="Global" in flags)
     families, own, _ = module_own(kind, folder)
+    manager = _catalog_manager(kind, folder)
     return ModuleKind.for_module(KIND_MODES[kind], kind, families, own, split=kind in DIRECTED_KINDS,
                                  manager_methods_only=_manager_methods_only(kind, folder),
-                                 catalog_manager=_catalog_manager(kind, folder), object_properties_known=kind in KIND_FAMILY)
+                                 catalog_manager=manager, object_properties_known=kind in KIND_FAMILY)
 
 
 @cache
@@ -1123,7 +1128,8 @@ def standalone_context(name: str, *, common: bool = False) -> ModuleContext:
     event_family = {"object": "O", "command": "C"}.get(name)
     shared = platform_functions() if name == "form" else {}
     functions = {k: shared[k] | family_functions(kind.own) for k in modes} if shared else {}
-    return ModuleContext(modes, names=dict.fromkeys(modes, kind.attrs), form=name == "form",
+    readable = kind.attrs | FORM_CHOICE_MODE if name == "form" else kind.attrs
+    return ModuleContext(modes, names=_context_names({}, readable, modes, kind.this_object_modes), form=name == "form",
                          functions=functions, shared_functions=shared,
                          directed=kind.directives, kind=module_type,
                          event_handlers=module_events()[event_family] if event_family else frozenset(),
@@ -1209,6 +1215,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     families: tuple[str, ...] = ()
     handlers: frozenset[str] = frozenset()
     catalog_manager = manager_methods_only = False
+    is_global = None
     attributes = {}
     assumed = frozenset()
     title = stem
@@ -1221,11 +1228,14 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
         kind_modes = modes or (fallback.modes if default_context or form else ALL_MODES)
         form, directed, kind = fallback.form, fallback.directives_split, fallback.kind
         own, families, handlers = fallback.own_vars, fallback.own_families, fallback.event_handlers
+        if form:
+            assumed = FORM_CHOICE_MODE
         if families:
             own_functions = family_functions(families)
     elif place[0] == "Common":
         found_in_dump = True
-        kind_modes = cfg.common[stem.lower()][0]
+        kind_modes, visible = cfg.common[stem.lower()]
+        is_global = not visible
         form = False
         directed = False
         kind = "Common"
@@ -1253,7 +1263,8 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
         title = f"{kind} {rel.as_posix()}"
     # Предполагаемые свойства допускаем при чтении, но не запрещаем из-за них Перем.
     base = cfg.names_by_mode(common=kind == "Common")
-    names = {k: base[k] | own | assumed for k in kind_modes}
+    this_object = this_object_modes(kind, kind_modes, is_global=is_global, catalog_manager=catalog_manager)
+    names = _context_names(base, own | assumed, kind_modes, this_object)
     app_modes = {n: available for n in cfg.app_vars
                  if (available := "".join(k for k in kind_modes if k in cfg.app_var_modes.get(n, ALL_MODES)))}
     extension_headers = None
@@ -1278,4 +1289,4 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
                          manager_methods_only=manager_methods_only,
                          catalog_manager=catalog_manager, own_families=families, object_properties_known=kind in KIND_FAMILY,
                          metadata=partial(metadata_names, cfg), type_error=partial(metadata_type_error, cfg),
-                         extension_headers=extension_headers, found_in_dump=found_in_dump)
+                         extension_headers=extension_headers, found_in_dump=found_in_dump, global_common=is_global)

@@ -27,6 +27,7 @@ from .context import (
     directives_split,
     header_conflicts,
     header_scopes,
+    inferred_form_views,
     method_views,
     module_var_views,
     remote_symbols,
@@ -54,14 +55,15 @@ from .nodes import (
 )
 from .platform_data import (
     CATALOG_MANAGER_SIGNATURES,
-    CLIENT_CONTEXT_1C,
+    FORM_CONTEXT_VALUES,
     GLOBAL_CONTEXT_1C,
     GLOBAL_FUNCTION_NAMES_1C,
+    THIS_OBJECT,
     available_in,
     module_var_conflict,
     platform_context,
     platform_signature,
-    platform_values,
+    readable_globals,
 )
 from .preproc import (
     CONTEXTS,
@@ -129,7 +131,10 @@ def check_methods_only(module: Module, context: ModuleContext | None = None) -> 
     """B015. Состав модуля с учётом активных веток."""
     kind = context.module_kind() if context is not None else None
     where = f"в {kind.methods_location}" if kind else "в общем модуле"
-    modes = kind.modes if kind else None
+    views = None
+    if kind and kind.modes is not None:
+        symbols = kind.view_symbols()
+        views = [symbols[k] for k in kind.modes]
 
     def first_statement(body, symbols):
         for node in body:
@@ -142,12 +147,11 @@ def check_methods_only(module: Module, context: ModuleContext | None = None) -> 
         return None
 
     for d in module.variables:
-        if modes is None or any(guard_active(d.preproc, VIEW_SYMBOLS[k]) for k in modes):
+        if views is None or any(guard_active(d.preproc, s) for s in views):
             raise CompileError(f"{where} нет Перем модуля (1С: «Данный модуль может содержать только определения "
                                "процедур и функций»)", d.line, d.col)
     if module.body:
-        views = (VIEW_SYMBOLS[k] for k in modes) if modes is not None else CONTEXTS.values()
-        active = (first_statement(module.body, symbols) for symbols in views)
+        active = (first_statement(module.body, s) for s in (CONTEXTS.values() if views is None else views))
         s = min((n for n in active if n is not None), key=lambda n: (n.line, n.col), default=None)
         if s is not None:
             raise CompileError(f"{where} нет операторов вне методов (1С: «Обнаружено логическое завершение "
@@ -228,7 +232,8 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
                 declared.setdefault(name.lower(), []).append(d)
         for i, (name, _) in enumerate(d.names):
             conflict = module_var_conflict(name, modes, context.own_vars if context else frozenset(), form,
-                                           bool(context and context.object_properties_known))
+                                           bool(context and context.object_properties_known),
+                                           object_module=bool(context and context.kind == "ObjectModule"))
             if conflict:
                 pos = d.name_positions[i] if i < len(d.name_positions) else (d.line, d.col)
                 raise CompileError(f"Переменная с указанным именем уже определена ({name}): это {conflict}", *pos)
@@ -454,10 +459,12 @@ def first_reads(stmts: list[Node], declared: set[str], *, platform: bool = True,
     reported: set[str] = set()
     found: list[VarRef] = []
 
+    def known(name: str) -> bool:
+        return name in declared or (platform and name in readable_globals())
+
     def own_reads(name: str, expr) -> None:
         """Х = …Х… — чтение до объявления, которое 1С принимает: в self_reads, имя — объявлено."""
-        if name in declared or (platform and (
-                name in GLOBAL_CONTEXT_1C or name in CLIENT_CONTEXT_1C or name in platform_values())):
+        if known(name):
             return
         if name in reported:
             declared.add(name)  # присваивание объявляет имя на весь оператор, второй E100 на Х = Х + 1 не нужен
@@ -502,9 +509,15 @@ def first_reads(stmts: list[Node], declared: set[str], *, platform: bool = True,
                 pending = [n for n in walk(step) if isinstance(n, VarRef) and n.name.lower() not in declared]
             visit(node.body)
             for ref in pending:
-                if ref.name.lower() in declared:
-                    raise CompileError(f"Переменная {ref.name} в шаге Для впервые задана в теле цикла. "
-                                       "Объявите её или присвойте значение до цикла", ref.line, ref.col)
+                key = ref.name.lower()
+                if key not in declared:
+                    continue
+                if key in GLOBAL_CONTEXT_1C:
+                    raise CompileError(f"Имя {ref.name} в шаге Для доступно только для чтения. "
+                                       f"Выберите другое имя или объявите Перем {ref.name} в начале метода",
+                                       ref.line, ref.col)
+                raise CompileError(f"Переменная {ref.name} в шаге Для впервые задана в теле цикла. "
+                                   "Объявите её или присвойте значение до цикла", ref.line, ref.col)
             visit(node.step)
             return
         if isinstance(node, AugAssign) and isinstance(node.target, VarRef):
@@ -538,8 +551,7 @@ def first_reads(stmts: list[Node], declared: set[str], *, platform: bool = True,
             return
         if isinstance(node, VarRef):
             key = node.name.lower()
-            if key not in declared and (every or key not in reported) and not (platform and (
-                    key in GLOBAL_CONTEXT_1C or key in CLIENT_CONTEXT_1C or key in platform_values())):
+            if (every or key not in reported) and not known(key):
                 reported.add(key)
                 found.append(node)
             return
@@ -550,17 +562,17 @@ def first_reads(stmts: list[Node], declared: set[str], *, platform: bool = True,
     return found
 
 
-def _visible_on_side(v: VarDecl, side: str) -> bool:
+def _visible_var(v: VarDecl, m: FuncDecl | None, symbols: frozenset[str], form: bool) -> bool:
+    if v.preproc and not guard_active(v.preproc, symbols):
+        return False
+    if not form:
+        return directive_compiled(v.directive, "НаКлиенте" in symbols, "НаСервере" in symbols, False)
+    side = form_side(m) if m is not None else "наклиенте" if "НаКлиенте" in symbols else "насервере"
     return side not in NO_CONTEXT_DIRECTIVES and (side == "наклиентенасервере" or form_side(v) == side)
 
 
 def sees_var(v: VarDecl, m: FuncDecl | None, form: bool) -> bool:
-    if m is None:
-        return not v.preproc or any(guard_active(v.preproc, s) for s in CONTEXTS.values())
-    if form and not _visible_on_side(v, form_side(m)):
-        return False
-    kinds = [s for _, s in method_modes(None, m, None, form)]
-    return bool(kinds) and (not v.preproc or any(guard_active(v.preproc, s) for s in kinds))
+    return any(_visible_var(v, m, symbols, form) for _, symbols in method_modes(None, m, None, form))
 
 
 def module_vars_of(module: Module, m: FuncDecl | None, every: bool = False,
@@ -618,6 +630,8 @@ def method_modes(module: Module | None, m: FuncDecl | None, context: ModuleConte
                  form: bool, *, for_checks: bool = True) -> list[tuple[str, frozenset[str]]]:
     if context is not None:
         kinds = context.active_views(m)
+    elif form:
+        return list(inferred_form_views(m))
     else:
         kinds = [(k, s) for k, s in CONTEXTS.items() if not m or not m.preproc or guard_active(m.preproc, s)]
     if m is None:
@@ -634,13 +648,8 @@ def method_modes(module: Module | None, m: FuncDecl | None, context: ModuleConte
 
 def visible_declarations(module: Module, m: FuncDecl | None, symbols: frozenset[str], form: bool):
     """Объявления Перем для одного вида компиляции метода либо тела модуля."""
-    side = None
-    if form:
-        side = form_side(m) if m is not None else "наклиенте" if "НаКлиенте" in symbols else "насервере"
     for d in module.variables:
-        if side and not _visible_on_side(d, side):
-            continue
-        if not d.preproc or guard_active(d.preproc, symbols):
+        if _visible_var(d, m, symbols, form):
             yield d
 
 
@@ -652,12 +661,18 @@ def _has_preproc(stmts) -> bool:
     return any(isinstance(n, PreprocIf) for n in walk(stmts))
 
 
-def _declared_by_mode(module, m, context, form, kinds, names):
+def _declared_by_mode(module, m, context, form, kinds, names, *, for_step=False):
     """Имена перед входом в тело метода или модуля для каждого активного вида компиляции."""
     if m is not None:
         names = names | {p.name.lower() for p in m.params}
     external = {}
-    if context is not None:
+    if for_step:
+        if context is not None:
+            names = names | context.outer_for(m)
+    elif context is None:
+        if not (form and m and form_side(m) in NO_CONTEXT_DIRECTIVES):
+            names = names | (FORM_CONTEXT_VALUES if form else THIS_OBJECT)
+    else:
         external = context.names
         if m is not None and form and form_side(m) in NO_CONTEXT_DIRECTIVES and context.shared_names is not None:
             external = context.shared_names
@@ -668,7 +683,7 @@ def _declared_by_mode(module, m, context, form, kinds, names):
 def check_loop_steps(module: Module, extern, context: ModuleContext | None, form: bool | None) -> None:
     """Шаг не должен зависеть от местоположения его копий в BSL. Проверяем и виды без E100."""
     form = directives_split(module, context) if form is None else form
-    names = {name.lower() for name in extern} | GLOBAL_CONTEXT_1C
+    names = {name.lower() for name in extern}
     for m in [*module.methods, None]:
         body = m.body if m is not None else module.body
         if not any(isinstance(n, CForStmt) and n.step is not None for n in walk(body)):
@@ -676,10 +691,8 @@ def check_loop_steps(module: Module, extern, context: ModuleContext | None, form
         kinds = method_modes(module, m, context, form, for_checks=False)
         if not kinds:
             continue
-        known = names | context.outer_for(m) if context is not None else names
-        # Доступность при чтении не означает, что присваивание меняет общую ячейку.
-        # В частности, запись в имя системного перечисления может создать локальную переменную.
-        declared = _declared_by_mode(module, m, None, form, kinds, known)
+        # К объявлениям добавляем только внешние переменные. Чтение глобального имени не разрешает запись.
+        declared = _declared_by_mode(module, m, context, form, kinds, names, for_step=True)
         if _has_preproc(body):
             for key, symbols in kinds:
                 first_reads(body, declared[key], symbols=symbols, check_steps=True)
@@ -688,7 +701,7 @@ def check_loop_steps(module: Module, extern, context: ModuleContext | None, form
 
 
 def read_analysis(module: Module, extern=frozenset(), context: ModuleContext | None = None,
-                  form: bool | None = None, *, linked_outer=None) -> tuple[list[UndefinedRead], list[VarRef]]:
+                  form: bool | None = None, *, context_of=None) -> tuple[list[UndefinedRead], list[VarRef]]:
     """Чтения до присваивания по тексту (по одному на имя в методе или теле модуля) с видами компиляции, где имя не
     определено, и чтения Х в правой части первого присваивания (Х = Х + 1 — 1С компилирует, значение Неопределено).
     extern — имена конфигурации, которых нет среди проверяемых модулей (onecpp check --extern), context — модуль в
@@ -699,18 +712,19 @@ def read_analysis(module: Module, extern=frozenset(), context: ModuleContext | N
     form = directives_split(module, context) if form is None else form
     undefined: list[UndefinedRead] = []
     own: dict[int, VarRef] = {}
-    every = context is not None and context.complete  # с конфигурацией каждое чтение — ошибка 1С
 
     def key_of(n: VarRef):
         return id(n) if every else n.name.lower()
 
     for m in [*module.methods, None]:
         body = m.body if m is not None else module.body
-        kinds = method_modes(module, m, context, form)
+        owner = context_of(m) if context_of else context
+        split = owner.directives_split if context_of and owner else form
+        kinds = method_modes(module, m, owner, split)
         if not kinds:
             continue
-        known = names | linked_outer(m) if linked_outer and m and m.origin else names
-        declared = _declared_by_mode(module, m, context, form, kinds, known)
+        every = owner is not None and owner.complete
+        declared = _declared_by_mode(module, m, owner, split, kinds, names)
         found: dict = {}
         if _has_preproc(body):  # ветки #Если — каждый вид отдельно
             for key, symbols in kinds:

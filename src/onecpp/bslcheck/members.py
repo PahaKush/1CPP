@@ -15,7 +15,7 @@ from .. import bsl_parser
 from ..ast_utils import compile_side
 from ..bsl_lexer import Tok
 from ..bsl_results import member_type, returned_types
-from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKind, method_views, module_var_views
+from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKind, method_views
 from ..lexer import EVALUATE_WORDS
 from ..metadata_flow import metadata_results
 from ..metadata_types import METADATA_ROOTS
@@ -194,8 +194,8 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
     returns = {} if pre else returned_types(items, kind, modes, default)
     for item in items:
         if isinstance(item, bsl_parser.Var):
-            side = compile_side(item.directives, default) if kind.directives else None
-            scopes = module_var_views(side, modes, form_declaration=kind.directives and not kind.command)
+            side = compile_side(item.directives, default)
+            scopes = kind.variable_views(side, modes)
             if not scopes:
                 continue
             for name, _ in item.names:

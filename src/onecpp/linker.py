@@ -449,7 +449,7 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
     for name in sources:
         config = contexts.get(name) if contexts else limited
         try:
-            form = None if config is not None else context == "form"
+            form = config.directives_split if config else False
             prepared = prepare(linked.sources[name], config, extern=config_extern, form=form)
             t = BSLTranspiler(context=config, form=form)
             bsl = t.transpile(prepared)  # дерево разбора транслятор не меняет (ast_utils.transform)
@@ -472,8 +472,12 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
         platform += [ModuleDiagnostic(name, d.line, d.col, d.code, d.message) for d in found]
     # Перем … Экспорт модулей приложения — общие на всю выгрузку: запись в них — не своя переменная склейки (W304, W302)
     try:
+        # Без описателя каталог содержит общие модули. По директивам склейки форму не определяем.
+        # Даже с неполными описателями каждый исходник прошёл prepare в своих видах, а квалифицированные вызовы проверил link.
+        # Повторный compile_checks без описателей проверил бы серверный вызов и по клиентским заголовкам.
         module = Prepared(lower(linked.module), form=False) if contexts else linked.module
-        diags = lint(module, info=info, extern=names, form=False, context=limited,
+        split = limited.directives_split if limited else False
+        diags = lint(module, info=info, extern=names, form=split, context=limited,
                      audit=audit, performance=performance, linked_contexts=contexts)
     except CompileError as e:
         raise link_error(linked, e) from None
