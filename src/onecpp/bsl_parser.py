@@ -430,7 +430,6 @@ class Module:
     comments: list
     lines: list  # строки исходника — пустые строки между операторами
     inner_comments: int = 0
-    directive_ends: dict[int, int] = field(default_factory=dict, kw_only=True, compare=False, repr=False)
     marked_strings: list = field(default_factory=list)  # строки литералов с метками расширения внутри
 
 
@@ -612,16 +611,13 @@ class Parser:
                           line=start.line, end=end.line, name_position=(name.line, name.col))
 
     def default_value(self) -> Node:
-        t = self.cur()
-        sign = ""
-        if self.is_op("-") or self.is_op("+"):
-            sign = self.eat().text
-            t = self.cur()
-            self.check_default_sign(t)
+        sign = self.eat() if self.is_op("-") or self.is_op("+") else None
+        if sign:
+            self.check_default_sign(self.cur())
         lit = self.literal()
         if lit is None:
             raise self.error("Значение по умолчанию — только константа")
-        return Un(sign, lit, line=t.line, end=t.end) if sign else lit
+        return Un(sign.text, lit, line=sign.line, end=lit.end) if sign else lit
 
     def check_default_sign(self, t: Tok) -> None:
         if t.kind != "num" and t.kw not in {"true", "false", "undef", "null"}:
@@ -634,7 +630,7 @@ class Parser:
             return Lit(t.kind, t.text, line=t.line, end=t.end, col=t.col)
         if t.kind == "name" and t.kw in ("true", "false", "undef", "null"):
             self.eat()
-            return Lit(t.kw, t.text, line=t.line, end=t.end)
+            return Lit(t.kw, t.text, line=t.line, end=t.end, col=t.col)
         return None
 
     # ---------- операторы ----------
@@ -760,7 +756,7 @@ class Parser:
                 raise self.error("После Перейти нужен разделитель", t)
             self.eat()
             self.end_stmt()
-            return Goto(target.text[1:], line=t.line, end=t.line)
+            return Goto(target.text[1:], line=t.line, end=target.end)
         if t.kind == "label":
             self.eat()
             self.expect_op(":")
@@ -1016,8 +1012,7 @@ def parse(text: str, *, parser: Callable[[list[Tok]], Parser] = Parser) -> Modul
     toks, comments, inner, marked = tokenize(text)
     items = parser(toks).parse_items()
     lines = normalize_source(text).split("\n")
-    ends = {t.line: t.end for t in toks if t.kind == "dir" and t.end != t.line}
-    return Module(items, comments, lines, inner, marked, directive_ends=ends)
+    return Module(items, comments, lines, inner, marked)
 
 
 def extension_target(text: str) -> str | None:

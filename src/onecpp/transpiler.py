@@ -114,9 +114,11 @@ class SrcLine(str):
 class BSLTranspiler:
     def __init__(self, indent: str = "    ", keep_comments: bool = False, form: bool | None = None,
                  outer_names: frozenset[str] = frozenset(), context: ModuleContext | None = None):
-        """По умолчанию сохраняются шапка файла и описания методов. keep_comments сохраняет и комментарии в теле.
-        form задаёт режим модуля формы, None включает автоопределение. context задаёт контекст модуля,
-        outer_names защищает внешние имена от перекрытия локальными переменными."""
+        """Шапка и описания методов сохраняются всегда. keep_comments включает комментарии внутри методов
+        и у объявлений Перем модуля. Отдельные комментарии между методами и в теле модуля пропускаются.
+        Без описателя form=True задаёт форму, False — обычный модуль, None — определение по директивам.
+        Для команды нужен описатель CommandModule. outer_names — известные внешние имена. context — описатель модуля
+        для разрешения имён и директив, по умолчанию берётся из подготовленного модуля."""
         self.indent_unit = indent
         self.keep_comments = keep_comments
         self.own_form = form
@@ -279,12 +281,10 @@ class BSLTranspiler:
         src = node.ends[k] if 0 <= k < len(node.ends) else self.src_line
         return [SrcLine(self.pad() + text, src)]
 
-    def commented_block(self, node: Node, k: int) -> bool:
-        """Есть ли комментарий в блоке после k-го «}» (пустой Иначе { // пояснение }): тогда Иначе выводится и без
-        операторов — иначе place_comments поставит пояснение в конец предыдущей ветки."""
-        if not self.comments or k + 1 >= len(node.ends):
-            return False
-        return any(node.ends[k] <= c[0] < node.ends[k + 1] for c in self.comments)
+    def commented_else(self, node: IfStmt | SwitchStmt) -> bool:
+        """Пояснение внутри пустой ветки сохраняет Иначе в BSL."""
+        return bool(node.else_line and node.ends and any(
+            node.else_line <= line < node.ends[-1] for line, _, _ in self.comments))
 
     def body(self, stmts: list[Node]) -> list[str]:
         self.level += 1
@@ -493,8 +493,8 @@ class BSLTranspiler:
             src = (cond.line or (node.ends[i - 1] if i - 1 < len(node.ends) else 0)) if i else 0
             out += self.line_at(src, f"{kw} {self.emit_expr(cond)} Тогда")
             out += self.body(body)
-        if node.else_body or self.commented_block(node, len(node.branches) - 1):
-            out += self.end_line(node, len(node.branches) - 1, "Иначе")
+        if node.else_body or self.commented_else(node):
+            out += self.line_at(node.else_line, "Иначе")
             out += self.body(node.else_body)
         return out + self.end_line(node, len(node.branches) - (0 if node.else_body is not None else 1), "КонецЕсли;")
 
@@ -537,8 +537,8 @@ class BSLTranspiler:
             cond = parts[0] if len(parts) == 1 else " Или ".join(f"({p})" for p in parts)
             out += self.line_at(vals[0].line, f"{kw} {cond} Тогда")
             out += self.body(body)
-        if node.default_body or self.commented_block(node, len(node.cases) - 1):
-            out += self.end_line(node, len(node.cases) - 1, "Иначе")
+        if node.default_body or self.commented_else(node):
+            out += self.line_at(node.else_line, "Иначе")
             out += self.body(node.default_body)
         return out + self.end_line(node, len(node.ends) - 1, "КонецЕсли;")
 
@@ -564,10 +564,11 @@ class BSLTranspiler:
         try:
             inside = []
             if self.keep_comments and node.ends:
-                inside = [c for c in self.comments if (node.head_line or node.line) <= c[0] <= node.ends[0]]
-            mark, out, rest = self.method_prefix(node, inside)
-            out += self.line(header) + self.body(node.body) + self.end_line(node, 0, end)
-            return mark + (self.place_comments(out, rest) if rest else out)
+                last = node.comment_end if node.comment_end is not None else node.ends[0]
+                inside = [c for c in self.comments if (node.head_line or node.line) <= c[0] <= last]
+            mark, prefix, rest = self.method_prefix(node, inside)
+            out = self.line(header) + self.body(node.body) + self.end_line(node, 0, end)
+            return mark + prefix + (self.place_comments(out, rest) if rest else out)
         finally:
             self.src_line = 0
             self.method = None
@@ -591,7 +592,8 @@ class BSLTranspiler:
                     # строка внутри многострочного оператора (конец текста запроса «…"; // …»): в конец оператора,
                     # который на ней стоит, — с ближайшим началом не ниже этой строки (не шаг Для (;;) в конце тела:
                     # его строка — заголовок цикла, выше)
-                    best = max((getattr(x, "src", 0) for x in out[1:] if 0 < getattr(x, "src", 0) <= line), default=0)
+                    best = max((x.src for x in out[1:] if 0 < getattr(x, "src", 0) <= line
+                                and not x.lstrip().startswith("//")), default=0)
                     k = next((i for i, x in enumerate(out) if i and getattr(x, "src", 0) == best), None) if best else None
                 if k is not None:
                     out[k] = SrcLine(out[k] + " " + text, out[k].src, out[k].comment_indent)
@@ -618,13 +620,18 @@ class BSLTranspiler:
         """Привязать хвост к последней аннотации строки до переноса «Устарела.» в начало описания."""
         rows = [(node.doc_lines[i] if i < len(node.doc_lines) else 0, 0, text)
                 for i, text in enumerate(node.doc)]
+        mark = self.deprecation_comment(node)
+        # Только описание метода образует единый блок с пометкой «Устарела.».
+        docs = []
+        if mark:
+            docs = [SrcLine(text, line) for line, _, text in rows]
+            rows.clear()
         if node.directive:
             at = node.directive_line or node.head_line or node.line
             rows.append((at, node.directive_col, self.pad() + f"&{node.directive}"))
         if node.extension:
             annotation, target = node.extension
             rows.append((node.extension_line, node.extension_col, f'&{annotation}("{target}")'))
-        mark = self.deprecation_comment(node)
         rest = []
         tails = []
         for line, text, own in comments:
@@ -651,7 +658,7 @@ class BSLTranspiler:
                 if start <= line:
                     group[i] = SrcLine(group[i] + " " + text, group[i].src)
                     break
-        return mark, prefix, rest
+        return mark + docs, prefix, rest
 
     def deprecation_comment(self, node: FuncDecl) -> list[SrcLine]:
         """EDT и BSL Language Server узнают устаревший метод по первой строке описания."""
@@ -721,9 +728,9 @@ class BSLTranspiler:
                 guard = nest
                 mi += 1
             transitions = boundaries(guard, v.nest, v.line)
-            decl = [SrcLine(self.emit_var_decl(v), v.line)]
-            if v.line in trailing:
-                decl = self.place_comments(decl, [c for c in self.comments if c[0] == v.line and not c[2]])
+            last = v.comment_end if v.comment_end is not None else v.line
+            tail = trailing.get(last) if last >= v.line else None
+            decl = [SrcLine(self.emit_var_decl(v) + (" " + tail if tail else ""), v.line)]
             if v.directive:
                 decl.insert(0, SrcLine(f"&{v.directive}", v.directive_line or v.line))
                 if self.comments and v.directive_line and v.directive_line < v.line:

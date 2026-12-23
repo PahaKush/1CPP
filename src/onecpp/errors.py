@@ -34,7 +34,8 @@ class CompileError(Exception):
         self.message = message
         self.line = line
         self.col = col
-        where = f"строка {line}, колонка {col}: " if line else ""
+        column = f", колонка {col}" if col else ""
+        where = f"строка {line}{column}: " if line else ""
         super().__init__(where + message)
 
 

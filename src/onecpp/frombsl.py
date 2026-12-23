@@ -16,6 +16,7 @@ import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import pairwise
 
 from . import bsl_lexer, bsl_parser
 from .ast_utils import COMPILE_DIRECTIVES, VAR_DIRECTIVES, check_var_list, compile_side, directive_key, directive_name
@@ -199,6 +200,9 @@ def _assigned(v, acc: set) -> None:
             acc.add(n.var.lower())
 
 
+_ANNOTATION_COMMENT = re.compile(r"//[^\n]*")
+
+
 class Printer:
     def __init__(self, module: Module, indent: str = "    ", taken: frozenset = frozenset(), *,
                  temporary_prefix: str = ""):
@@ -239,7 +243,12 @@ class Printer:
                 blank = True
         if blank and not closing:
             self.blank()
-        # комментарии выше line, которые не нашли места: внутри выражения без переноса строки — после оператора
+        self.flush_moved(line, level)
+        self.last = max(self.last, line - 1)
+
+    def flush_moved(self, line: int, level: int) -> bool:
+        """Вывести оставшиеся комментарии до строки line в исходном порядке."""
+        before = len(self.out)
         while self.ci < len(self.order) and self.order[self.ci].line < line:
             c = self.order[self.ci]
             if not c.used:
@@ -247,7 +256,7 @@ class Printer:
                 self.notes.moved_comments += 1
                 self.out.append(self.pad(level) + c.text)
             self.ci += 1
-        self.last = max(self.last, line - 1)
+        return len(self.out) != before
 
     def blank(self) -> None:
         if self.out and self.out[-1] != "" and not self.out[-1].endswith("{"):
@@ -262,9 +271,12 @@ class Printer:
                 text += " " + c.text
         return text
 
-    def trailing(self, line: int) -> None:
+    def trailing(self, line: int, *, statement_level: int | None = None) -> None:
+        moved = statement_level is not None and self.flush_moved(line, statement_level)
         text = self.tail(line)
-        if text:
+        if text and moved:
+            self.out.append(self.pad(statement_level) + text.lstrip())
+        elif text:
             self.out[-1] += text
         self.last = max(self.last, line)
 
@@ -283,6 +295,9 @@ class Printer:
                     c.used = True
                     text += "\n" + self.pad(cont) + c.text
         return text + "\n" + self.pad(cont)
+
+    def space(self, after: int, before: int, cont: int) -> str:
+        return self.brk(after, before, cont) if before > after else " "
 
     def ex(self, node: Node, minp: int, cont: int) -> str:
         text, p = self._ex(node, cont)
@@ -331,11 +346,9 @@ class Printer:
             right = self.ex(node.right, p + 1, cont)
             if node.op in "+-" and isinstance(node.right, Un) and node.right.op in "-+":
                 right = f"({right})"  # А - (-Б): «- -» в 1C++ читалось бы как декремент
-            if node.op_line > node.left.end:
-                return f"{left}{self.brk(node.left.end, node.op_line, cont + 1)}{op} {right}", p
-            if node.right.line > node.op_line:
-                return f"{left} {op}{self.brk(node.op_line, node.right.line, cont + 1)}{right}", p
-            return f"{left} {op} {right}", p
+            before = self.space(node.left.end, node.op_line, cont + 1)
+            after = self.space(node.op_line, node.right.line, cont + 1)
+            return f"{left}{before}{op}{after}{right}", p
         if isinstance(node, Tern):
             cond = self.ex(node.cond, P_OR, cont)
             then = self.ex(node.then, P_TERN, cont)
@@ -407,14 +420,14 @@ class Printer:
         elif isinstance(s, Assign):
             target = self.ex(s.target, P_ATOM, level)
             value = self.ex(s.value, P_TERN, level)
-            if s.value.line > s.target.end:
-                self.emit(f"{pad}{target} ={self.brk(s.target.end, s.value.line, level + 1)}{value};")
-            else:
-                self.emit(f"{pad}{target} = {value};")
+            self.emit(f"{pad}{target} ={self.space(s.target.end, s.value.line, level + 1)}{value};")
         elif isinstance(s, CallStmt):
             self.emit(pad + self.ex(s.expr, P_TERN, level) + ";")
         elif isinstance(s, Return):
-            self.emit(pad + ("Возврат " + self.ex(s.expr, P_TERN, level) + ";" if s.expr else "Возврат;"))
+            value = ""
+            if s.expr:
+                value = self.space(s.line, s.expr.line, level + 1) + self.ex(s.expr, P_TERN, level)
+            self.emit(pad + "Возврат" + value + ";")
         elif isinstance(s, Break):
             self.out.append(pad + "Прервать;")
         elif isinstance(s, Continue):
@@ -434,7 +447,7 @@ class Printer:
             self.out.append(pad + f"// 1C++ не умеет: {what} (строка {s.line} исходника)")
         else:
             raise ValueError(f"Неизвестный оператор: {s!r}")
-        self.trailing(s.end)
+        self.trailing(s.end, statement_level=level)
 
     def if_stmt(self, s: If, level: int) -> None:
         pad = self.pad(level)
@@ -476,24 +489,35 @@ class Printer:
                 text = " " + text
             params.append(text)
             prev = p.default.end if p.default is not None and p.default.end else p.line  # и умолчание в строках
-        self.emit(head + ",".join(params) + ") {")
+        closing = self.brk(prev, m.header_end, 0) if m.header_end > prev else ""
+        self.emit(head + ",".join(params) + closing + ") {")
         self.trailing(m.header_end)
         self.block(m.body, 1, m.end)
         self.out.append("}")
         self.trailing(m.end)
 
+    def annotations(self, decl: MethodDecl | Var) -> None:
+        has_side = False
+        for i, (raw, line) in enumerate(decl.directives):
+            self.gap(line, 0)
+            end = line + raw.count("\n")
+            following = decl.directives[i + 1][1] if i + 1 < len(decl.directives) else decl.line
+            text = normalized_directive(raw)
+            side = text[1:].lower() in COMPILE_DIRECTIVES
+            # После проверки допустим только аргумент-идентификатор. В нём нет //.
+            comments = [c.rstrip() for c in _ANNOTATION_COMMENT.findall(raw)]
+            if end < following and (tail := self.tail(end)):
+                comments.append(tail.lstrip())
+            if not side or not has_side:
+                self.out.append(text + (" " + comments.pop(0) if comments else ""))
+            self.out.extend(comments)
+            has_side |= side
+            self.last = end
+
     def module(self) -> str:
         for it in self.m.items:
-            # В BSL допустим повтор той же директивы. Конфликты уже исключены validate_directives.
-            has_side = False
-            for text, line in getattr(it, "directives", ()):
-                if text[1:].lower() in COMPILE_DIRECTIVES:
-                    if has_side:
-                        continue
-                    has_side = True
-                self.gap(line, 0)
-                self.out.append(text)
-                self.trailing(self.m.directive_ends.get(line, line))
+            if isinstance(it, (MethodDecl, Var)):
+                self.annotations(it)
             if isinstance(it, MethodDecl):
                 self.method(it)
             else:
@@ -510,7 +534,7 @@ class Result:
     notes: Notes
 
 
-def _pre_kind(node: Node) -> str | None:
+def _pre_kind(node: Node | None) -> str | None:
     if isinstance(node, Pre):
         return DIRECTIVES.get(re.match(r"#\s*(\w*)", node.text).group(1).lower())
     return None
@@ -537,6 +561,24 @@ def _rewritten(module: Module, lines: list[str], line: int, *, split_locals: boo
     return bsl_parser.parse(text, parser=partial(Parser, split_locals=split_locals))
 
 
+def _alternatives(items: list, start: int):
+    """По одному методу в каждой ветке до обязательного #Иначе. Области не выбирают ветку."""
+    stream = (items[i] for i in range(start, len(items)) if _pre_kind(items[i]) not in ("region", "endregion"))
+    methods = []
+    last = False
+    for method in stream:
+        if not isinstance(method, MethodDecl) or (methods and method.directives):
+            break
+        methods.append(method)
+        branch = _pre_kind(next(stream, None))
+        if last and branch == "endif":
+            return methods
+        if last or branch not in ("elif", "else"):
+            break
+        last = branch == "else"
+    return []
+
+
 def _conditional_methods(module: Module) -> Module:
     """Замкнутые альтернативы без вложенных границ. После переноса каждая ветка
     содержит полное объявление, а повторный разбор проверяет и локальные имена.
@@ -546,12 +588,12 @@ def _conditional_methods(module: Module) -> Module:
     for i, method in enumerate(items):
         dirs = getattr(method, "directives", ())
         start = dirs[0][1] if dirs else method.line
+        j = i
         if dirs and i and start < items[i - 1].line:
             # Области не выбирают ветку. Оставляем аннотации вместе с комментариями перед объявлением.
-            j = i
             while j and start < items[j - 1].line and _pre_kind(items[j - 1]) in ("region", "endregion"):
                 j -= 1
-            if j < i:
+            if j < i and (not j or items[j - 1].line < start):
                 headers = [lines[n.line - 1] for n in items[j:i]]
                 edits.append((start - 1, start - 1, headers))
                 edits.extend((n.line - 1, n.line, []) for n in items[j:i])
@@ -572,23 +614,11 @@ def _conditional_methods(module: Module) -> Module:
                     *body, *lines[middle.line - 1:end.line - 1], *body, lines[end.line - 1]]))
                 continue
         # Одна директива перед полным набором альтернативных методов.
-        if (len(dirs) == 1 and i and _pre_kind(items[i - 1]) == "if" and start < items[i - 1].line
+        if (len(dirs) == 1 and j and _pre_kind(items[j - 1]) == "if" and start < items[j - 1].line
                 and lines[start - 1].partition("//")[0].strip() == dirs[0][0]):
-            j = i + 1
-            alternatives = [method]
-            while j + 1 < len(items) and _pre_kind(items[j]) in ("elif", "else"):
-                variant = items[j + 1]
-                if not isinstance(variant, MethodDecl) or variant.directives:
-                    break
-                alternatives.append(variant)
-                j += 2
-                if _pre_kind(items[j - 2]) == "else":
-                    break
-            if (len(alternatives) > 1 and _pre_kind(items[j - 2]) == "else"
-                    and j < len(items) and _pre_kind(items[j]) == "endif"):
+            if alternatives := _alternatives(items, i):
                 edits.append((start - 1, start, []))
                 edits.extend((m.line - 1, m.line - 1, [lines[start - 1]]) for m in alternatives)
-                continue
     return _apply_edits(module, edits, split_locals=True)
 
 
@@ -605,11 +635,16 @@ def _local_variants(module: Module) -> Module:
             if kind == "if":
                 depth += 1
             elif kind == "endif":
+                if not depth:
+                    break  # Непарную директиву укажет validate_directives.
                 depth -= 1
             elif depth and isinstance(stmt, Var):
                 # Один выбор в начале тела. В каждой версии остаются исходный заголовок и общий хвост.
                 start = method.directives[0][1] if method.directives else method.line
                 bounds = [s for s in method.body if isinstance(s, Pre)]
+                # Отдельные области общего хвоста копируются вместе с операторами.
+                while _pre_kind(bounds[-1]) in ("region", "endregion"):
+                    bounds.pop()
                 if (method.body[0] is not bounds[0] or [_pre_kind(s) for s in bounds] not in
                         (["if", "endif"], ["if", "else", "endif"])
                         or i and items[i - 1].end >= start
@@ -643,13 +678,15 @@ def _apply_edits(module: Module, edits: list, *, split_locals: bool = False) -> 
 
 
 def _normalize_regions(items: list) -> None:
-    """Область перед ИначеЕсли, закрытая в его теле, начинается сразу после заголовка.
+    """Область перед ИначеЕсли или Иначе, закрытая в теле ветки, начинается сразу после заголовка.
     Условия и операторы остаются на своих местах. Иные пересечения проверяет validate_directives."""
     for node in nodes(items):
         if not isinstance(node, If):
             continue
-        for previous, following in zip(node.branches, node.branches[1:], strict=False):
-            left, right = previous[1], following[1]
+        bodies = [body for _, body, _, _ in node.branches]
+        if node.else_body is not None:
+            bodies.append(node.else_body)
+        for left, right in pairwise(bodies):
             if not left or _pre_kind(left[-1]) != "region":
                 continue
             if next((_pre_kind(s) for s in right if isinstance(s, Pre)), None) == "endregion":
@@ -672,8 +709,17 @@ def _statement_blocks(items: list):
 
 
 def normalized_directive(text: str) -> str:
-    match = re.fullmatch(r"(&\w+)\s*\(\s*\)", text)
-    return match[1] if match and directive_name(text) in COMPILE_DIRECTIVES else text
+    """Пустые скобки у директивы компиляции и именованный аргумент аннотации расширения."""
+    if "(" not in text:
+        return text
+    name = directive_name(text)
+    if name in COMPILE_DIRECTIVES:
+        match = re.fullmatch(r"(&\w+)\s*\(\s*\)", _ANNOTATION_COMMENT.sub("", text))
+        if match:
+            return match[1]
+    elif name in EXTENSION_ANNOTATIONS and (target := bsl_parser.extension_target(text)):
+        return f'{text.partition("(")[0].rstrip()}("{target}")'
+    return text
 
 
 def validate_directives(module: Module) -> None:
@@ -716,20 +762,17 @@ def validate_directives(module: Module) -> None:
     for it in module.items:
         previous = None
         extension = False
-        for j, (text, line) in enumerate(getattr(it, "directives", ())):
+        for text, line in getattr(it, "directives", ()):
             if isinstance(it, MethodDecl) and directive_name(text) in EXTENSION_ANNOTATIONS:
                 target = bsl_parser.extension_target(text)
                 if extension or not target:
                     raise error(text, line, "Ожидается одна аннотация расширения с именем метода")
                 extension = True
-                name = text.partition("(")[0].rstrip()
-                it.directives[j] = (f'{name}("{target}")', line)
                 i = bisect_right(branches, line)
                 if i < len(branches) and branches[i] < it.line:
                     raise error(text, line, "Между аннотацией расширения и методом есть ветка #Если")
                 continue
             text = normalized_directive(text)
-            it.directives[j] = (text, line)
             if text[1:].lower() not in COMPILE_DIRECTIVES:
                 raise error(text, line, f"Аннотация {text} не поддерживается при переводе в 1C++")
             key = directive_key(text[1:])

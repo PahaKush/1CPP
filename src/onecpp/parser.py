@@ -124,7 +124,7 @@ class Parser:
     def __init__(self, tokens: list[Token], code: str = "", comments: list | None = None):
         self.tokens = tokens
         self.pos = 0
-        self.code = code
+        self.code = normalize_source(code)
         self.comments = comments  # комментарии из выражений внутри $"…{}" (для «// 1cpp-ignore»)
         self.in_method = False
         self.in_async = False
@@ -267,18 +267,28 @@ class Parser:
             directive, t = COMPILE_DIRECTIVES[tok.value[1:].lower()], "VAR"
         if t == "VAR":
             v = self.parse_var_decl(module_level=True)
+            v.comment_end = self.last_comment_line()
             v.nest, v.directive = guard, directive
             if directive:
                 v.directive_line = tok.line
             variables.append(v)
         elif self.is_method_start():
             m = self.parse_annotated_method() if t == "ANNOTATION" else self.parse_func_decl()
+            m.comment_end = self.last_comment_line()
             m.nest = guard
             methods.append(m)
         elif guard:
             raise self.error(MIXED_REGION if isinstance(guard[-1][0], Region) else MIXED_PREPROC, tok)
         else:
             body.append(self.parse_stmt())
+
+    def last_comment_line(self) -> int:
+        """Если после объявления на той же строке есть код, хвост принадлежит ему."""
+        line = self.tokens[self.pos - 1].line
+        k = 0
+        while self.peek(k).line == line and self.peek(k).type == "SEMI":
+            k += 1
+        return line - 1 if self.peek(k).line == line and self.peek(k).type != "EOF" else line
 
     def parse_region_methods(self, variables: list, methods: list, body: list, guard: tuple) -> None:
         """#Область Имя … #КонецОбласти вокруг методов (и Перем) модуля."""
@@ -302,12 +312,18 @@ class Parser:
 
     def preproc_holds_methods(self, body_started: bool = False) -> bool:
         """Первый содержательный элемент определяет вид блока. Пустые блоки сохраняют позицию."""
+        depth = 1
         k = 1
-        while self.peek(k).type in ("PREPROC", "SEMI"):
+        while (tok := self.peek(k)).type in ("PREPROC", "SEMI"):
+            if tok.type == "PREPROC":
+                if tok.value.kind in ("if", "region"):
+                    depth += 1
+                elif tok.value.kind in ("endif", "endregion"):
+                    depth -= 1
+                    if not depth:
+                        return not body_started
             k += 1
-        # конец модуля — тоже: пустая #Область в конце модуля (БСП: «#Область Прочее … #КонецОбласти»), если тела
-        # модуля до неё не было; после операторов тела она — часть тела и в BSL остаётся после них
-        return self.is_method_start(k) or self.peek(k).type == "VAR" or (self.peek(k).type == "EOF" and not body_started)
+        return self.is_method_start(k) or tok.type == "VAR" or (tok.type == "EOF" and not body_started)
 
     def parse_body_region(self, body: list) -> None:
         """После первого оператора вся область относится к телу. Внутри выражений ключи могут называться Функция."""
@@ -551,12 +567,15 @@ class Parser:
             dtok = self.cur()
             parens = dtok.type == "LPAREN" or (dtok.type == "OP" and dtok.value in "+-"
                                                and self.peek().type == "LPAREN")
-            default = self.parse_unary()
+            default = self.parse_expr()
             ok = not parens and (isinstance(default, LITERALS) or (
                 isinstance(default, UnaryOp) and default.op in "-+" and isinstance(default.operand, NumberLit)
             ))
             if not ok:
-                raise self.error("Значение по умолчанию должно быть константой", dtok)
+                message = "Значение по умолчанию должно быть константой"
+                if isinstance(default, UnaryOp) and default.op in ("+", "-"):
+                    message += ". В 1C++ знаки + и - допустимы только перед числом"
+                raise self.error(message, dtok)
         return self.at(Param(name_tok.value, by_val, default, name_position=(name_tok.line, name_tok.col)), tok)
 
     # ---------- операторы ----------
@@ -662,7 +681,7 @@ class Parser:
             start = self.cur()
             target = self.parse_postfix(self.parse_primary())
             self.check_lvalue(target, start)
-            return self.at(AugAssign(target, "+" if tok.type == "INC" else "-", NumberLit("1")), tok)
+            return self.increment(target, tok, tok)
         expr = self.parse_expr()
         t = self.cur()
         if t.type == "ASSIGN":
@@ -676,10 +695,14 @@ class Parser:
         if t.type in ("INC", "DEC"):
             self.check_lvalue(expr, tok)
             self.eat()
-            return self.at(AugAssign(expr, "+" if t.type == "INC" else "-", NumberLit("1")), tok)
+            return self.increment(expr, t, tok)
         if isinstance(expr, (FuncCall, MethodCall, AwaitExpr)):
             return self.at(ExprStmt(expr), tok)
         raise self.error("Ожидался оператор: присваивание или вызов процедуры", tok)
+
+    def increment(self, target: Node, operator: Token, start: Token) -> AugAssign:
+        one = self.at(NumberLit("1"), operator)
+        return self.at(AugAssign(target, "+" if operator.type == "INC" else "-", one), start)
 
     def check_lvalue(self, expr: Node, tok: Token) -> None:
         if not isinstance(expr, LVALUES):
@@ -710,11 +733,12 @@ class Parser:
                 break
             branches.append((self.parse_paren_cond(), self.parse_block()))
             ends.append(self.last_end)
+        else_line = 0
         if self.cur().type == "ELSE":
-            self.eat()
+            else_line = self.eat().line
             else_body = self.parse_block()
             ends.append(self.last_end)
-        node = self.at(IfStmt(branches, else_body), tok)
+        node = self.at(IfStmt(branches, else_body, else_line=else_line), tok)
         node.ends = tuple(ends)
         return node
 
@@ -766,6 +790,7 @@ class Parser:
         default_body = None
         ends: list[int] = []
         default_end = 0
+        else_line = 0
         while self.cur().type != "RBRACE":
             if self.cur().type == "SEMI":
                 self.eat()  # пустой оператор между ветками: «Кейс 1: { … };»
@@ -784,14 +809,14 @@ class Parser:
             elif self.cur().type == "ELSE":
                 if default_body is not None:
                     raise self.error("Ветка Иначе в Выбор уже есть")
-                self.eat()
+                else_line = self.eat().line
                 self.eat("COLON", ": после Иначе")
                 default_body = self.parse_block()
                 default_end = self.last_end
             else:
                 raise self.error("Ожидалось Кейс или Иначе внутри Выбор")
         self.eat("RBRACE")
-        node = self.at(SwitchStmt(expr, cases, default_body), tok)
+        node = self.at(SwitchStmt(expr, cases, default_body, else_line=else_line), tok)
         node.ends = (*ends, *([default_end] if default_body is not None else []))
         return node
 
@@ -1131,7 +1156,7 @@ def parse(code: str) -> Module:
         raise too_deep(tok.line, tok.col) from None
     preproc = {t.line for t in parser.tokens if t.type == "PREPROC"}
     module.suppress, module.ignore_notes = suppressions(comments, code, annotation_lines(parser.tokens), preproc)
-    in_docs = method_docs(module, comments, code, {t.line for t in tokens if t.type == "ANNOTATION"})
+    in_docs = method_docs(module, comments, code)
     # первый токен; в файле из одних комментариев шапка — все они (EOF стоит на строке последнего, если в конце нет
     # перевода строки)
     first = tokens[0].line if tokens[0].type != "EOF" else len(code.split("\n")) + 1
@@ -1143,7 +1168,7 @@ def parse(code: str) -> Module:
     return module
 
 
-def method_docs(module: Module, comments: list, code: str, annotations: set[int]) -> set[int]:
+def method_docs(module: Module, comments: list, code: str) -> set[int]:
     """FuncDecl.doc: комментарии отдельными строками прямо над методом (над его аннотациями), сверху вниз; пустая
     строка, код или директива их отделяют. Строчное подавление пропускаем, файловое отделяет шапку.
     Возвращает строки, ушедшие в описания (их нет в шапке модуля)."""
@@ -1153,8 +1178,9 @@ def method_docs(module: Module, comments: list, code: str, annotations: set[int]
     for m in module.methods:
         # Собираем описание перед каждой аннотацией и перед самим заголовком.
         positions = []
-        for line in range(m.head_line or m.line, m.line + 1):
-            if line != m.line and line not in annotations:
+        for line, col in ((m.line, m.col), (m.directive_line, m.directive_col),
+                          (m.extension_line, m.extension_col), (m.deprecated_line, m.deprecated_col)):
+            if not line or lines[line - 1][:col - 1].strip():
                 continue
             k = line - 1
             while k in own:

@@ -248,8 +248,8 @@ class RuntimeRules:
         names = [k.strip() for k in keys.value.split(",") if k.strip()]
         for i, k in enumerate(names):
             if k.lower() in seen and (seen[k.lower()][1] < values or i < values):
-                self.add("W324", keys, f"ключ «{k}» в {kind}(\"…\") повторяется («{seen[k.lower()][0]}» выше), а значения "
-                                       f"переданы: 1С не даёт ошибки — значение первого затрёт последнее")
+                self.add("W324", keys, f"ключ «{k}» в {kind}(\"…\") повторяется («{seen[k.lower()][0]}» выше). "
+                                       "1С сохранит последнее значение, при пропуске — Неопределено")
                 return
             seen.setdefault(k.lower(), (k, i))
 

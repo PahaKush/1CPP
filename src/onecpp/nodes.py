@@ -195,6 +195,7 @@ class ContinueStmt(Node):
 class IfStmt(Node):
     branches: list[tuple[Node, list[Node]]]
     else_body: list[Node] | None
+    else_line: int = field(default=0, kw_only=True, compare=False, repr=False)
 
 
 @dataclass
@@ -251,6 +252,7 @@ class SwitchStmt(Node):
     expr: Node
     cases: list[tuple[list[Node], list[Node]]]
     default_body: list[Node] | None
+    else_line: int = field(default=0, kw_only=True, compare=False, repr=False)
 
 
 @dataclass
@@ -270,6 +272,7 @@ class ThrowStmt(Node):
 @dataclass
 class VarDecl(Node):
     names: list[tuple[str, bool]]  # (имя, экспорт)
+    comment_end: int | None = field(default=None, kw_only=True, compare=False, repr=False)
     name_positions: tuple[tuple[int, int], ...] = field(default=(), kw_only=True, compare=False, repr=False)
     # Области #Область и ветки #Если вокруг Перем модуля: ((preproc.Region, 0) | (preproc.Block, ветка), …) снаружи
     # внутрь — как FuncDecl.nest
@@ -295,6 +298,7 @@ class Param(Node):
 class FuncDecl(Node):
     is_func: bool
     name: str
+    comment_end: int | None = field(default=None, kw_only=True, compare=False, repr=False)
     params: list[Param]
     body: list[Node]
     export: bool = False
@@ -352,7 +356,7 @@ class Module(Node):
     # Отключённые правила анализатора: строка -> коды («*» — все); строка 0 — весь файл.
     # Заполняет parse() по комментариям «// 1cpp-ignore W301» (onecpp.lint).
     suppress: dict[int, set[str]] = field(default_factory=dict, kw_only=True, compare=False, repr=False)
-    # Сами комментарии «1cpp-ignore»: (строка, колонка, коды | None — код не распознан) — для W001.
+    # Для W001 сохраняем (строка, колонка, коды, ошибочные слова, на строке директивы препроцессора).
     ignore_notes: list = field(default_factory=list, kw_only=True, compare=False, repr=False)
 
 
