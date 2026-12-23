@@ -94,17 +94,6 @@ class _Parser(bsl.Parser):
         if not isinstance(target, (bsl.Name, bsl.Prop, bsl.Index)):
             raise self.error("Слева ожидается переменная, свойство или элемент", start)
 
-    def raise_stmt(self) -> bsl.Raise:
-        if not self.is_op("(", 1):
-            return super().raise_stmt()
-        # Скобки сразу после ВызватьИсключение открывают список аргументов даже при одном аргументе.
-        start = self.eat()
-        args = self.args()
-        if not 1 <= len(args) <= 5:
-            raise self.error("ВызватьИсключение ожидает от 1 до 5 аргументов", start)
-        self.end_stmt()
-        return bsl.Raise(None, args, line=start.line, end=self.last_end(start))
-
     def unary(self) -> bsl.Node:
         if (self.is_op("+") or self.is_op("-")) and (self.is_op("+", 1) or self.is_op("-", 1)):
             raise self.error("После унарного знака ожидается выражение", self.peek())
@@ -175,8 +164,6 @@ def _expr(node: bsl.Node) -> ast.Node:
         case bsl.Tern(cond, then, other):
             return ast.Ternary(_expr(cond), _expr(then), _expr(other), line=line)
         case bsl.New(None, args):
-            if not args or len(args) > 2 or isinstance(args[0], bsl.Skip):
-                raise bsl.BslError("Ожидается Новый(Тип, Параметры)", line)
             return ast.NewDynamic(_args(args), line=line)
         case bsl.New(name, args):
             return ast.NewObj(name, _args(args or []), line=line)

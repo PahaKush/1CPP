@@ -22,13 +22,14 @@ from .ast_utils import (
     directive_key,
     has_statements,
 )
-from .errors import CompileError, line_col, too_deep
+from .errors import DYNAMIC_NEW_ARGS, CompileError, line_col, too_deep
 from .lexer import (
     ASYNC_WORDS,
     AWAIT_WORDS,
     EXECUTE_WORDS,
     KEYWORDS,
     RESERVED_1C,
+    RESERVED_TYPE_NAMES,
     Token,
     normalize_source,
     token_end,
@@ -889,14 +890,20 @@ class Parser:
             return self.at(AwaitExpr(self.parse_unary()), tok)
         return self.parse_postfix(self.parse_primary())
 
-    def parse_args(self) -> list[Node]:
+    def parse_args(self, *, dynamic_new: bool = False) -> list[Node]:
         self.eat("LPAREN", "(")
         args: list[Node] = []
-        if self.cur().type != "RPAREN":
-            args.append(self.parse_arg())
-            while self.cur().type == "COMMA":
+        if dynamic_new or self.cur().type != "RPAREN":
+            while True:
+                arg = self.parse_arg()
+                if dynamic_new and isinstance(arg, SkippedArg):
+                    raise self.error(DYNAMIC_NEW_ARGS)
+                args.append(arg)
+                if self.cur().type != "COMMA":
+                    break
+                if dynamic_new and len(args) == 2:
+                    raise self.error(DYNAMIC_NEW_ARGS)
                 self.eat()
-                args.append(self.parse_arg())
         self.eat("RPAREN", ")")
         return args
 
@@ -964,13 +971,9 @@ class Parser:
         if t == "NEW":
             self.eat()
             if self.cur().type == "LPAREN":  # Новый(ИмяИлиТип, Параметры)
-                args = self.parse_args()
-                if not 1 <= len(args) <= 2 or isinstance(args[0], SkippedArg):
-                    raise self.error("Новый(…) — тип (имя строкой или Тип) и, если нужно, массив параметров "
-                                     "конструктора: Новый(\"Структура\", Параметры)", tok)
-                return self.at(NewDynamic(args), tok)
+                return self.at(NewDynamic(self.parse_args(dynamic_new=True)), tok)
             type_tok = self.cur()
-            if type_tok.type != "IDENT" or type_tok.value.lower() in RESERVED_1C:
+            if type_tok.type != "IDENT" or type_tok.value.lower() in RESERVED_TYPE_NAMES:
                 raise self.error("После Новый ожидалось имя типа")
             self.eat()
             args = self.parse_args() if self.cur().type == "LPAREN" else []

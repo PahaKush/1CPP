@@ -10,10 +10,21 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from .bsl_lexer import (
+    DATE,
+    LINE_BLANKS,
+    NUMBER,
+    WORD,
+    annotation_span,
+    closed_date,
+    number_touches_name,
+    scan_label,
+    scan_string,
+    word_blank_error,
+)
 from .bsl_lexer import Tok as SourceTok
-from .bsl_lexer import annotation_span, scan_label, scan_string
 from .bsl_views import PreprocLine, TokenViews, mark_tokens, next_live
-from .errors import CompileError, too_deep
+from .errors import DYNAMIC_NEW_ARGS, CompileError, raise_arity_error, too_deep
 from .lexer import ASYNC_WORDS, AWAIT_WORDS, normalize_source
 
 # ---------- лексика ----------
@@ -36,9 +47,6 @@ KEYWORDS = {w: kind for kind, words in _KW.items() for w in words.split()}
 BLOCK_END = frozenset({"endif", "elsif", "else", "enddo", "endtry", "except", "endproc", "endfunc"})
 CMP_OPS = ("=", "<>", "<", ">", "<=", ">=")
 
-_BLANK = " \t\f" + chr(0xFEFF) + chr(0xA0)  # пробельные: BOM и неразрывный пробел — тоже
-_WORD = re.compile(r"[^\W\d]\w*")
-_NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?")  # «1000.» 1С принимает
 _OPS = ("<=", ">=", "<>")
 
 
@@ -89,12 +97,12 @@ def tokenize(
         return li + 1, p - starts[li] + 1
 
     def line_start(p: int) -> bool:
-        return text[text.rfind("\n", 0, p) + 1:p].strip(_BLANK) == ""
+        return text[text.rfind("\n", 0, p) + 1:p].strip(LINE_BLANKS) == ""
 
     active = True
     while pos < n:
         c = text[pos]
-        if c == "\n" or c in _BLANK:
+        if c == "\n" or c in LINE_BLANKS:
             pos += 1
             continue
         if not active and c != "#":
@@ -118,9 +126,11 @@ def tokenize(
             pos = end
             continue
         if c == "&":
-            m = _WORD.match(text, pos + 1)
+            m = WORD.match(text, pos + 1)
             if not m:
                 raise BslError("После & ожидается имя директивы", line, col)
+            if message := word_blank_error(text, m.end()):
+                raise BslError(message, line, col)
             end, error = annotation_span(text, m.end())
             if error is not None:
                 message = {'"': "Незакрытая строка в директиве", "'": "Незакрытая дата в директиве"}.get(
@@ -146,11 +156,11 @@ def tokenize(
                 toks.append(Tok("str", string.value, line, col, end_line))
             continue
         if c == "'":
-            end = text.find("'", pos + 1)
-            if end < 0 or "\n" in text[pos:end]:
+            literal = DATE.match(text, pos)
+            if not closed_date(literal.group()):
                 raise BslError("Незакрытый литерал даты", line, col)
-            toks.append(Tok("date", text[pos:end + 1], line, col, line))
-            pos = end + 1
+            toks.append(Tok("date", literal.group(), line, col, line))
+            pos = literal.end()
             continue
         if c == "~":
             end, valid = scan_label(text, pos)
@@ -159,17 +169,16 @@ def tokenize(
             toks.append(Tok("label", text[pos:end], line, col, line))
             pos = end
             continue
-        m = _NUMBER.match(text, pos)
+        number = NUMBER.match(text, pos)
+        m = number or WORD.match(text, pos)
         if m:
-            if _WORD.match(text, m.end()):
+            if number and WORD.match(text, m.end()):
                 raise BslError("Неправильная константа типа Число", line, col)
-            toks.append(Tok("num", m.group(), line, col, line))
-            pos = m.end()
-            continue
-        m = _WORD.match(text, pos)
-        if m:
+            if message := word_blank_error(text, m.end()):
+                raise BslError(message, line, col)
             word = m.group()
-            toks.append(Tok("name", word, line, col, line, KEYWORDS.get(word.lower())))
+            toks.append(Tok("num" if number else "name", word, line, col, line,
+                            None if number else KEYWORDS.get(word.lower())))
             pos = m.end()
             continue
         two = text[pos:pos + 2]
@@ -474,11 +483,19 @@ class Parser:
             raise self.error(f"Ожидается {word}")
         return self.eat()
 
-    def name(self, what: str) -> Tok:
+    def name(self, what: str, *, async_param: bool = False) -> Tok:
         t = self.cur()
         if t.kind != "name" or t.kw is not None:
             raise self.error(f"Ожидается {what}")
+        if (self.in_async or async_param) and t.low in AWAIT_WORDS:
+            raise self.error(f"Ожидается {what}. В асинхронном методе {t.text} — оператор")
         return self.own_name(self.eat())
+
+    def type_name(self) -> Tok:
+        # После Новый 1С читает даже ключевое слово как имя типа.
+        if self.cur().kind != "name":
+            raise self.error("После Новый ожидается имя типа")
+        return self.eat()
 
     def own_name(self, t: Tok) -> Tok:
         return t
@@ -563,7 +580,7 @@ class Parser:
                 if self.is_kw("val"):
                     self.eat()
                     by_val = True
-                pname = self.name("имя параметра")
+                pname = self.name("имя параметра", async_param=is_async)
                 default = None
                 if self.is_op("="):
                     self.eat()
@@ -653,42 +670,44 @@ class Parser:
                 raise self.error("Метод внутри метода: не закрыт предыдущий")
             stmts.append(self.statement())
 
-    def at_stmt_end(self) -> bool:
-        t = self.cur()
-        return (t.kind in ("eof", "pre") or (t.kind == "op" and t.text == ";")
-                or (t.kind == "name" and t.kw in BLOCK_END))
+    @staticmethod
+    def statement_boundary(t: Tok) -> bool:
+        return (t.kind == "eof" or t.kind == "op" and t.text == ";"
+                or t.kind == "name" and t.kw in BLOCK_END)
 
-    def end_stmt(self) -> None:
+    def at_stmt_end(self) -> bool:
+        return self.cur().kind == "pre" or self.statement_boundary(self.cur())
+
+    def continuation(self) -> Tok | None:
+        """Первый токен за директивами, который продолжает оператор хотя бы в одном виде."""
+        if self._continuations is None:
+            # В дереве директивы сохраняются, при поиске продолжения пропускаются.
+            pre = [(i, t.text if t.line == t.end else "", t.line, t.col)
+                   for i, t in enumerate(self.toks) if t.kind == "pre"]
+            self._continuations = mark_tokens(len(self.toks), pre)
+            for j, *_ in pre:
+                self._continuations.dead[j] = True
+        marks = self._continuations
+        positions = {next_live(marks.dead, marks.possible, self.i, mode)
+                     for mode in marks.possible[self.i - 1]}
+        return next((self.toks[k] for k in sorted(positions)
+                     if k < len(self.toks) and not self.statement_boundary(self.toks[k])), None)
+
+    def end_stmt(self, bare: Tok | None = None) -> None:
         if self.is_op(";"):
             self.eat()
-        elif not self.at_stmt_end():
+        elif self.cur().kind == "pre":
+            following = self.continuation()
+            if following is None:
+                return
+            directive = self.cur().text.split()[0]
+            if bare is not None:
+                raise self.error(f"{bare.text} без «;» перед директивой {directive}: 1С директиву вырежет и "
+                                 f"возьмёт выражением следующий оператор (строка {following.line}) — поставьте «;»",
+                                 bare)
+            raise self.error(f"Ожидается ; перед директивой {directive} (следующий оператор, строка {following.line})")
+        elif not self.statement_boundary(self.cur()):
             raise self.error("Ожидается ;")
-
-    def bare_end(self, word: Tok) -> bool:
-        if not self.at_stmt_end():
-            return False
-        if self.cur().kind == "pre":
-            if self._continuations is None:
-                # У парсера директивы идут как токены. Сохраняем их для дерева, при поиске продолжения пропускаем.
-                pre = [(i, t.text if t.line == t.end else "", t.line, t.col)
-                       for i, t in enumerate(self.toks) if t.kind == "pre"]
-                self._continuations = mark_tokens(len(self.toks), pre)
-                for j, *_ in pre:
-                    self._continuations.dead[j] = True
-            marks = self._continuations
-            # После вырезания директив у каждого вида компиляции своё продолжение.
-            positions = {next_live(marks.dead, marks.possible, self.i, mode)
-                         for mode in marks.possible[self.i - 1]}
-            for k in sorted(positions):
-                if k >= len(self.toks):
-                    continue
-                t = self.toks[k]
-                if t.kind == "eof" or t.kind == "op" and t.text == ";" or t.kind == "name" and t.kw in BLOCK_END:
-                    continue
-                raise self.error(f"{word.text} без «;» перед директивой {self.cur().text.split()[0]}: 1С директиву "
-                                 f"вырежет и возьмёт выражением следующий оператор (строка {t.line}) — поставьте «;»",
-                                 word)
-        return True
 
     def check_assignment_target(self, start: Tok, target: Node) -> None:
         """Переводчик проверяет цель по первому токену. Для B018 оставляем дерево даже при B004."""
@@ -718,8 +737,8 @@ class Parser:
             return Try(body, handler, except_line=exc.line, line=t.line, end=end.line)
         if kw == "return":
             self.eat()
-            expr = None if self.bare_end(t) else self.expr()
-            self.end_stmt()
+            expr = None if self.at_stmt_end() else self.expr()
+            self.end_stmt(t if expr is None else None)
             return Return(expr, line=t.line, end=self.last_end(t))
         if kw in ("break", "continue"):
             self.eat()
@@ -753,7 +772,7 @@ class Parser:
             handler = self.expr()
             self.end_stmt()
             return Handler(kw == "addhandler", event, handler, line=t.line, end=self.last_end(t))
-        if self.in_async and t.kind == "name" and t.low in AWAIT_WORDS and not self.is_op("=", 1):
+        if self.in_async and t.kind == "name" and t.low in AWAIT_WORDS:
             target = self.unary()  # Ждать Ф(…); — оператор
         else:
             target = self.postfix(self.primary())  # слева — имя, свойство, элемент или вызов, не выражение
@@ -826,18 +845,16 @@ class Parser:
 
     def raise_stmt(self) -> Raise:
         start = self.eat()
-        if self.bare_end(start):
-            self.end_stmt()
+        if self.at_stmt_end():
+            self.end_stmt(start)
             return Raise(None, line=start.line, end=start.line)
         if self.is_op("("):
-            # ВызватьИсключение(Текст, Категория, Код, Подробности, Причина) — или выражение в скобках
-            save = self.i
             lp = self.cur().line
             args = self.args()
-            if self.at_stmt_end() and (len(args) != 1 or isinstance(args[0], Skip)):
-                self.end_stmt()
-                return Raise(None, args, lp, line=start.line, end=self.last_end(start))
-            self.i = save
+            if message := raise_arity_error(len(args)):
+                raise self.error(message, start)
+            self.end_stmt()
+            return Raise(None, args, lp, line=start.line, end=self.last_end(start))
         expr = self.expr()
         self.end_stmt()
         return Raise(expr, line=start.line, end=self.last_end(start))
@@ -899,22 +916,28 @@ class Parser:
             return Un(t.text, operand, line=t.line, end=operand.end)
         if self.in_async and t.kind == "name" and t.low in AWAIT_WORDS:
             self.eat()
+            if self.cur().kind == "op" and self.cur().text in ("=", ".", "["):
+                raise self.error(f"После оператора {t.text} в асинхронном методе ожидается выражение", t)
             operand = self.unary()
             return Await(operand, line=t.line, end=operand.end)
         return self.postfix(self.primary())
 
-    def args(self) -> list:
+    def args(self, *, dynamic_new: bool = False) -> list:
         self.expect_op("(")
         args: list = []
-        if not self.is_op(")"):
+        if dynamic_new or not self.is_op(")"):
             while True:
                 if self.is_op(",") or self.is_op(")"):
+                    if dynamic_new:
+                        raise self.error(DYNAMIC_NEW_ARGS)
                     t = self.cur()
                     args.append(Skip(line=t.line, end=t.line))
                 else:
                     args.append(self.expr())
                 if not self.is_op(","):
                     break
+                if dynamic_new and len(args) == 2:
+                    raise self.error(DYNAMIC_NEW_ARGS)
                 self.eat()
         self.expect_op(")")
         return args
@@ -956,12 +979,9 @@ class Parser:
             self.eat()
             if self.is_op("("):
                 lp = self.cur().line
-                args = self.args()
+                args = self.args(dynamic_new=True)
                 return New(None, args, lp, line=t.line, end=self.prev().line)
-            tname = self.cur()
-            if tname.kind != "name":
-                raise self.error("После Новый ожидается имя типа")
-            self.eat()
+            tname = self.type_name()
             if self.is_op("("):
                 lp = self.cur().line
                 args = self.args()
@@ -1042,9 +1062,13 @@ def parse_projected(source: list[SourceTok], pre: tuple[PreprocLine, ...] = ()) 
                 tokens.append(Tok("str", scan.value, t.line, t.col, end))
         elif kind == "label" and not t.closed:
             raise BslError("Ожидается метка", t.line, t.col)
-        elif kind is None or kind == "date" and (len(t.text) == 1 or not t.text.endswith("'")):
+        elif kind == "date" and not closed_date(t.text):
+            raise BslError("Незакрытый литерал даты", t.line, t.col)
+        elif kind is None:
             raise BslError(f"Некорректный токен {t.text!r}", t.line, t.col)
         else:
+            if kind == "num" and i + 1 < len(source) and number_touches_name(t, source[i + 1]):
+                raise BslError("Неправильная константа типа Число", t.line, t.col)
             keyword = KEYWORDS.get(t.low) if kind == "name" else None
             tokens.append(Tok(kind, t.text, t.line, t.col, t.line + t.text.count("\n"), keyword))
     line = tokens[-1].end if tokens else 1

@@ -16,14 +16,18 @@ METHOD_WORDS = {"процедура", "функция", "procedure", "function"}
 ASYNC_WORDS = {"асинх", "async"}  # перед Процедура / Функция; в остальных местах — обычное имя
 END_METHOD = {"конецпроцедуры", "конецфункции", "endprocedure", "endfunction"}
 
-LINE_BLANKS = " \t\r\f\v" + chr(0xFEFF) + chr(0xA0)
-TOKEN_RE = re.compile(r"""
-    (?P<ws>[ \t\r\n\f\N{ZERO WIDTH NO-BREAK SPACE}\xa0]+)
+WORD_BLANKS = {"\xa0": "неразрывный пробел", "\v": "вертикальная табуляция", "\f": "перевод страницы"}
+LINE_BLANKS = " \t\r\ufeff" + "".join(WORD_BLANKS)
+WORD = re.compile(r"[^\W\d]\w*")
+NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?")  # 1000. — тоже число, цифры только ASCII
+DATE = re.compile(r"'[^'\n]*'?")
+TOKEN_RE = re.compile(rf"""
+    (?P<ws>[{LINE_BLANKS}\n]+)
   | (?P<comment>//[^\n]*)
-  | (?P<date>'[^'\n]*'?)
-  | (?P<directive>&[^\W\d][\w]*)
-  | (?P<number>[0-9]+(?:\.[0-9]*)?)  # «1000.» — тоже число; [0-9], как у lexer: \d — любые цифры
-  | (?P<ident>[^\W\d][\w]*)
+  | (?P<date>{DATE.pattern})
+  | (?P<directive>&{WORD.pattern})
+  | (?P<number>{NUMBER.pattern})
+  | (?P<ident>{WORD.pattern})
   | (?P<op><=|>=|<>|[-+*/%=<>()\[\].,;?:])
   | (?P<other>.)
 """, re.X | re.S)
@@ -31,19 +35,30 @@ TOKEN_RE = re.compile(r"""
 _LABEL = re.compile(r"~\w*")
 
 
+def word_blank_error(text: str, end: int) -> str | None:
+    """Сразу после слова или числа 1С считает специальный пробел частью токена."""
+    if end < len(text) and (name := WORD_BLANKS.get(text[end])):
+        return f"{name} (U+{ord(text[end]):04X}) сразу после слова или числа. Нужен обычный пробел"
+    return None
+
+
+def closed_date(literal: str) -> bool:
+    return len(literal) > 1 and literal.endswith("'")
+
+
 def scan_label(text: str, pos: int) -> tuple[int, bool]:
     """Метка BSL целиком, включая тильду. Допустимы ~, ~2А и ~Если, цифры только ASCII."""
     end = _LABEL.match(text, pos).end()
     valid = all(c.isalpha() or c in "_0123456789" for c in text[pos + 1:end])
-    return end, valid and not text.startswith("\xa0", end)
+    return end, valid and (end == len(text) or text[end] not in WORD_BLANKS)
 
 
 _STRING_CONTENT = re.compile(r'(?:[^"\n]+|"")*')
-_INDENT = re.compile("[ \t\f\xa0\N{ZERO WIDTH NO-BREAK SPACE}]*")
+_INDENT = re.compile(f"[{LINE_BLANKS}]*")
 EXTENSION_MARKS = frozenset({"удаление", "delete", "конецудаления", "enddelete",
                              "вставка", "insert", "конецвставки", "endinsert"})
 _EXT_MARK = re.compile(r"#[ \t\xa0]*(" + "|".join(sorted(EXTENSION_MARKS)) + r")\b", re.I)
-_PATCH_LINE = re.compile(r"^[ \t\f\v\xa0\ufeff]*(" + _EXT_MARK.pattern + ")", re.I | re.M)
+_PATCH_LINE = re.compile(f"^[{LINE_BLANKS}]*(" + _EXT_MARK.pattern + ")", re.I | re.M)
 _CONTROL = re.compile(r"&(?:ИзменениеИКонтроль|ChangeAndValidate)\b", re.I)
 
 
@@ -127,7 +142,7 @@ def annotation_span(text: str, end: int) -> tuple[int, int | None]:
 
 
 _ANNOTATION_LINE = re.compile(
-    r"""[)",\n='0-9+-]|//|[^\W\d]\w*(?=[ \t\f\xa0]*(?:=|//|\n|,|\)))"""
+    rf"""[)",\n='0-9+-]|//|{WORD.pattern}(?=[{LINE_BLANKS}]*(?:=|//|\n|,|\)))"""
 )
 
 
@@ -159,8 +174,9 @@ def annotation_end(text: str, start: int) -> tuple[int, int | None]:
             continue
         if text[i] == "'":
             # Скобки, кавычки и // внутри литерала даты не меняют границ аннотации.
-            end = TOKEN_RE.match(text, i).end()
-            if end == i + 1 or text[end - 1] != "'":
+            literal = DATE.match(text, i)
+            end = literal.end()
+            if not closed_date(literal.group()):
                 return end, i
             i = end
             continue
@@ -180,6 +196,11 @@ class Tok:
     def __init__(self, kind, text, line, col, *, closed=True):
         self.kind, self.text, self.low, self.line, self.col = kind, text, text.lower(), line, col
         self.closed = closed
+
+
+def number_touches_name(t: Tok, following: Tok | None) -> bool:
+    return (t.kind == "number" and following is not None and following.kind == "ident"
+            and t.line == following.line and t.col + len(t.text) == following.col)
 
 
 def tokenize(text: str, *, comments: list | None = None) -> tuple[list[Tok], list[tuple[int, str, int, int]]]:

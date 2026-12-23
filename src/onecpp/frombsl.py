@@ -65,7 +65,7 @@ from .bsl_parser import (
 from .bsl_views import project_views
 from .errors import CompileError, too_deep
 from .lexer import KEYWORDS as WORDS_1CPP
-from .lexer import RESERVED_PREFIX, RESERVED_SOURCE_NAMES
+from .lexer import RESERVED_PREFIX, RESERVED_SOURCE_NAMES, RESERVED_TYPE_NAMES
 from .platform_data import EXTENSION_ANNOTATIONS
 from .preproc import BRANCH_KINDS, DIRECTIVES, parse_bsl_directive
 
@@ -116,6 +116,12 @@ class Parser(bsl_parser.Parser):
             raise self.error(_reserved_name_message(t), t)
         return t
 
+    def type_name(self) -> Tok:
+        t = super().type_name()
+        if self.for_translation and t.low in RESERVED_TYPE_NAMES:
+            raise self.error(f"Нельзя перевести имя типа «{t.text}» после Новый в 1C++", t)
+        return t
+
     def var_decl(self, *, conditional: bool = False) -> Var:
         if conditional and self.for_translation and not self.split_locals:
             raise self.error("Перем под #Если требует отдельных вариантов метода")
@@ -125,9 +131,9 @@ class Parser(bsl_parser.Parser):
         return decl
 
     def check_default_sign(self, t: Tok) -> None:
-        if self.for_translation and t.kind != "num":
-            raise self.error("После знака в значении по умолчанию ожидается число", t)
         super().check_default_sign(t)
+        if self.for_translation and t.kind != "num":
+            raise self.error("В 1C++ после знака в значении по умолчанию ожидается число", t)
 
     def check_assignment_target(self, start: Tok, target: Node) -> None:
         # Даже у свойства или индекса цепочка должна начинаться с имени. Иначе при обратной
@@ -665,6 +671,11 @@ def _statement_blocks(items: list):
                 yield node.handler
 
 
+def normalized_directive(text: str) -> str:
+    match = re.fullmatch(r"(&\w+)\s*\(\s*\)", text)
+    return match[1] if match and directive_name(text) in COMPILE_DIRECTIVES else text
+
+
 def validate_directives(module: Module) -> None:
     def error(text: str, line: int, message: str) -> BslError:
         col = module.lines[line - 1].find(text.partition("\n")[0]) + 1
@@ -717,9 +728,8 @@ def validate_directives(module: Module) -> None:
                 if i < len(branches) and branches[i] < it.line:
                     raise error(text, line, "Между аннотацией расширения и методом есть ветка #Если")
                 continue
-            if match := re.fullmatch(r"(&\w+)\s*\(\s*\)", text):
-                text = match[1]
-                it.directives[j] = (text, line)
+            text = normalized_directive(text)
+            it.directives[j] = (text, line)
             if text[1:].lower() not in COMPILE_DIRECTIVES:
                 raise error(text, line, f"Аннотация {text} не поддерживается при переводе в 1C++")
             key = directive_key(text[1:])

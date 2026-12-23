@@ -127,7 +127,8 @@ def evaluated_names(text: str | None) -> frozenset[str] | None:
 # Асинх-метода (semantic.check_await_names)
 ASYNC_WORDS = frozenset({"асинх", "async"})
 AWAIT_WORDS = frozenset({"ждать", "await"})
-RESERVED_SOURCE_NAMES = frozenset(KEYWORDS) | RESERVED_1C | EXECUTE_WORDS | ASYNC_WORDS | AWAIT_WORDS
+RESERVED_TYPE_NAMES = frozenset(KEYWORDS) | RESERVED_1C
+RESERVED_SOURCE_NAMES = RESERVED_TYPE_NAMES | EXECUTE_WORDS | ASYNC_WORDS | AWAIT_WORDS
 RESERVED_PREFIX = "_1cpp"
 
 

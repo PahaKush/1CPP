@@ -14,7 +14,19 @@ from itertools import pairwise
 from pathlib import Path
 
 from ..ast_utils import COMPILE_DIRECTIVES, directive_key, directive_name
-from ..bsl_lexer import ASYNC_WORDS, END_METHOD, METHOD_WORDS, Tok, annotation_end, tokenize_normalized
+from ..bsl_lexer import (
+    ASYNC_WORDS,
+    END_METHOD,
+    METHOD_WORDS,
+    WORD,
+    WORD_BLANKS,
+    Tok,
+    annotation_end,
+    closed_date,
+    number_touches_name,
+    tokenize_normalized,
+    word_blank_error,
+)
 from ..bsl_views import PreprocLine, branch_next, mark_module, possible_views, project_views
 from ..configuration import dump_module_kind, family_functions
 from ..context import (
@@ -312,8 +324,9 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
         for i, branches in marks.branches.items():
             pre_at.setdefault(bisect.bisect_left(live, i), []).extend(branches)
         pre = [(bisect.bisect_left(live, i), ptext, line, col) for i, ptext, line, col in pre]
-    # Второй проход использует смещения только для B016 (неразрывный пробел за словом).
-    line_starts = [0] + [m.end() for m in re.finditer(r"\n", norm)] if "\xa0" in norm else None
+    # Второй проход использует смещения только для B016.
+    line_starts = ([0] + [m.end() for m in re.finditer(r"\n", norm)]
+                   if any(c in norm for c in WORD_BLANKS) else None)
 
     reports = _MethodReports()
     unknown = _preproc_diagnostics(marks.conditions) + control
@@ -886,8 +899,7 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
             if group.skip and not group.branches and builtin_rejects_skip(t.low, first=first, count=group.commas + 1):
                 add(t, "B013", f"пропущен аргумент {t.text}(…) — 1С: «Ожидается выражение»; "
                                "эта функция не принимает пропуск в этой позиции")
-        if t.kind == "number" and nx is not None and nx.kind == "ident" and nx.line == t.line \
-                and t.col + len(t.text) == nx.col:
+        if number_touches_name(t, nx):
             add(t, "B025", "Неправильная константа типа Число — отделите имя от числа")
         if t.kind == "directive" and not t.closed:
             _, at = annotation_end(t.text, t.text.index("("))
@@ -899,13 +911,11 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
             out.append(Diagnostic(t.line + offset, col, code, f"незакрытая {problem} в аннотации"))
         elif t.kind == "directive" and facts.declaration_modes[i]:
             out.extend(_annotation_issues(t))
-        # символ сразу за словом — срезом в один символ: norm[end:][:1] копировал бы хвост текста на каждом токене
-        # (check — квадратичный по длине модуля)
-        if line_starts is not None and t.kind in ("ident", "number", "label") and \
-                norm[(end := line_starts[t.line - 1] + t.col - 1 + len(t.text)):end + 1] == "\xa0":
-            add(t, "B016", f"неразрывный пробел (U+00A0) сразу после «{t.text}» — 1С его частью слова считает и не "
-                           "компилирует; нужен обычный пробел")
-        if t.kind == "date" and (len(t.text) == 1 or not t.text.endswith("'")):
+        if line_starts is not None and t.kind in ("ident", "number", "label", "directive"):
+            size = WORD.match(t.text, 1).end() if t.kind == "directive" else len(t.text)
+            if message := word_blank_error(norm, line_starts[t.line - 1] + t.col - 1 + size):
+                add(t, "B016", message)
+        if t.kind == "date" and not closed_date(t.text):
             add(t, "B014", f"литерал даты {t.text} не закрыт — 1С: «Пропущен символ ''' (одинарная кавычка)»; "
                            "закрывающая кавычка — на той же строке")
         elif t.kind == "date":
