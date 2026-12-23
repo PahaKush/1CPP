@@ -46,6 +46,7 @@ from .metadata_types import (
     METADATA_ROOTS,
     PREDEFINED_FOLDERS,
     QUERY_FOLDERS,
+    QUERY_SLICES,
     QUERY_STANDARD,
     invalid_derived_type_name,
 )
@@ -743,7 +744,6 @@ def metadata_type_error(cfg: Configuration, text: str) -> str | None:
 _BALANCE = {"остатки", "balance"}
 _TURNOVERS = {"обороты", "turnovers"}
 _BALANCE_AND_TURNOVERS = {"остаткииобороты", "balanceandturnovers"}
-_SLICES = {"срезпоследних", "slicelast", "срезпервых", "slicefirst"}
 _ACCUMULATION = _BALANCE | _TURNOVERS | _BALANCE_AND_TURNOVERS
 
 
@@ -823,7 +823,7 @@ def _query_fields(root, table, extensions=()):
     suffixes = ()
     if part and folder == "AccumulationRegisters":
         if part not in _ACCUMULATION:
-            return False if part in _SLICES else None
+            return False if part in QUERY_SLICES else None
         register_type = _metadata_property(objects, "RegisterType")
         if register_type not in ("Balance", "Turnovers"):
             return None
@@ -831,7 +831,7 @@ def _query_fields(root, table, extensions=()):
             return False
         suffixes = _resource_suffixes(part, register_type)
     elif part and folder == "InformationRegisters":
-        if part not in _SLICES:
+        if part not in QUERY_SLICES:
             return False if part in _ACCUMULATION else None
         period = _metadata_property(objects, "InformationRegisterPeriodicity")
         if not period:

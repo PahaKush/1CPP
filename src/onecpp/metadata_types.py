@@ -110,3 +110,4 @@ QUERY_STANDARD = {
 }
 QUERY_FOLDERS = {name.lower(): folder for folder, family in FAMILIES.items()
                  if folder in QUERY_STANDARD for name in (family.ru, family.en)}
+QUERY_SLICES = frozenset({"срезпоследних", "slicelast", "срезпервых", "slicefirst"})

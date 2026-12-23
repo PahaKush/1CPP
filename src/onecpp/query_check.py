@@ -8,11 +8,12 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum, auto
+from sys import maxsize
 
 from . import bsl_parser as b
 from . import nodes as c
 from .ast_utils import CALLS, LOOPS, walk
-from .metadata_types import FAMILIES, METADATA_ROOTS
+from .metadata_types import FAMILIES, METADATA_ROOTS, QUERY_FOLDERS, QUERY_SLICES
 from .paths import (
     LoopPaths,
     branch_states,
@@ -131,11 +132,18 @@ class Query(ManagerOwner):
     parsed: tuple | None = None
     inherited_text: bool = field(default=False, compare=False)
     reported: Counter = field(default_factory=Counter, compare=False)
+    syntax: set[int] = field(default_factory=set, compare=False)
     parameters: Parameters = field(default_factory=Parameters, compare=False)
+
+    def __deepcopy__(self, memo):
+        # После разбора текст и пакет запроса заменяются только целиком.
+        return replace(self, manager=deepcopy(self.manager, memo), parameters=deepcopy(self.parameters, memo),
+                       reported=self.reported.copy(), syntax=self.syntax.copy())
 
     def forget_text(self):
         self.text = self.parsed = None
         self.reported.clear()
+        self.syntax.clear()
 
 
 class Columns(Names):
@@ -157,6 +165,43 @@ class Result:
     unload_names: frozenset[str] | None = None
 
 
+@dataclass(slots=True)
+class QueryState:
+    """Состояние одного пути. Имя связано либо с объектом, либо с неизменяемым значением."""
+
+    objects: dict[str | int, ManagerOwner | Names | Result] = field(default_factory=dict)
+    scalars: dict[str, "int | bool | str | Availability | _Template"] = field(default_factory=dict)
+    # None означает проверку самого отсутствующего объекта. Проверка реквизита
+    # у известного объекта не подтверждает наличие виртуальной таблицы.
+    guards: dict[tuple[str, str], frozenset[str] | None] = field(default_factory=dict)
+    unfinished: set[int] = field(default_factory=set)
+
+    def get(self, name):
+        return self.objects.get(name, self.scalars.get(name))
+
+    def counter(self, name):
+        value = self.scalars.get(name)
+        return value if type(value) is int else None
+
+    def bind(self, name, value):
+        self.objects.pop(name, None)
+        self.scalars.pop(name, None)
+        if isinstance(value, (ManagerOwner, Names, Result)):
+            self.objects[name] = value
+        elif value is not None:
+            self.scalars[name] = value
+
+    def clear(self):
+        self.objects.clear()
+        self.scalars.clear()
+        self.guards.clear()
+        self.unfinished.clear()
+
+    def __deepcopy__(self, memo):
+        # Один граф для запросов, менеджеров, параметров и колонок.
+        return QueryState(deepcopy(self.objects, memo), self.scalars.copy(), self.guards.copy(), self.unfinished.copy())
+
+
 def _aliases(env, common):
     """Сравниваем связи по именам, а не по адресам объектов после копирования."""
     groups = {}
@@ -174,7 +219,7 @@ def _aliases(env, common):
     return {key: group for group in groups.values() for key in group}
 
 
-def _shared_values(live):
+def _shared_objects(live):
     """Сначала сверяем связи на всех путях, пока содержимое объектов не менялось."""
     first = live[0]
     common = set(first).intersection(*live[1:])
@@ -201,24 +246,22 @@ def _shared_values(live):
         elif isinstance(value, Names):
             if not all(type(env[key]) is type(value) for env in live):
                 continue
-        elif not all(env[key] == value for env in live):
+        elif not all(type(env[key]) is type(value) and env[key] == value for env in live):
             continue
         shared[key] = value
     return shared
 
 
-def _join(states):
-    """Оставить совпадающие значения и связи на всех путях, доходящих до точки."""
-    live = [s for s in states if s is not None]
-    if len(live) < 2:
-        return live[0] if live else None
-    shared = _shared_values(live)
-    for other in live[1:]:
+def _merge_objects(objects):
+    shared = _shared_objects(objects)
+    for other in objects[1:]:
         for key, value in shared.items():
             if isinstance(value, Query):
                 # Текст мог различаться при том же менеджере. Таблицы изменит только выполнение.
                 if value.text != other[key].text:
                     value.forget_text()
+                else:
+                    value.syntax.update(other[key].syntax)
                 value.parameters.merge(other[key].parameters)
             if isinstance(value, ManagerOwner) and value.manager is not None:
                 value.manager.merge(other[key].manager)
@@ -229,9 +272,37 @@ def _join(states):
     return shared
 
 
+def _join(states):
+    """Оставить совпадающие значения и связи на всех путях, доходящих до точки."""
+    live = [s for s in states if s is not None]
+    if len(live) < 2:
+        return live[0] if live else None
+    first = live[0]
+    scalars = first.scalars.copy()
+    guards = first.guards.copy()
+    unfinished = first.unfinished.copy()
+    for other in live[1:]:
+        for key in list(scalars):
+            value, incoming = scalars[key], other.scalars.get(key)
+            if type(value) is not type(incoming) or value != incoming:
+                del scalars[key]
+        for table in list(guards):
+            if table not in other.guards or (guards[table] is None) != (other.guards[table] is None):
+                del guards[table]
+            elif guards[table] is not None:
+                guards[table] &= other.guards[table]
+        # Продолжение в одной ветке не снимает ошибку на остальных путях.
+        unfinished |= other.unfinished
+    shared = _merge_objects([s.objects for s in live]) if first.objects else {}
+    return QueryState(shared, scalars, guards, unfinished)
+
+
 def _known_text(env):
-    return {key for key, value in env.items()
-            if isinstance(value, str) or isinstance(value, Query) and value.text is not None}
+    if env is None:
+        return {}
+    texts = {key: v for key, v in env.scalars.items() if isinstance(v, str)}
+    texts.update((key, v.text) for key, v in env.objects.items() if isinstance(v, Query) and v.text is not None)
+    return texts
 
 
 def _member(expr):
@@ -360,6 +431,10 @@ def _metadata_find(call, env):
     return None
 
 
+def _undefined(expr):
+    return isinstance(expr, c.UndefLit) or isinstance(expr, b.Lit) and expr.kind == "undef"
+
+
 def _availability_test(expr, env, functions):
     """Объект или реквизит и ветка, в которой требуется его наличие."""
     if isinstance(expr, _NAME):
@@ -372,7 +447,7 @@ def _availability_test(expr, env, functions):
         return functions[expr.name.lower()]
     if isinstance(expr, (b.Bin, c.BinOp)) and expr.op in ("=", "==", "<>", "!="):
         for arg, other in ((expr.left, expr.right), (expr.right, expr.left)):
-            if isinstance(other, c.UndefLit) or isinstance(other, b.Lit) and other.kind == "undef":
+            if _undefined(other):
                 found = _metadata_find(arg, env)
                 if found:
                     return replace(found, positive=expr.op in ("<>", "!="))
@@ -470,6 +545,40 @@ def _bsl_number(node):
     return None
 
 
+def _scalar(node, env):
+    """Флаг или целый счётчик. Вычисляем только простой шаг, без разбора произвольной арифметики."""
+    if isinstance(node, _NAME):
+        value = env.get(node.name.lower())
+        return value if isinstance(value, int) else None
+    if isinstance(node, c.BoolLit):
+        return node.value
+    if isinstance(node, b.Lit) and node.kind in ("true", "false"):
+        return node.kind == "true"
+    if isinstance(node, (b.Bin, c.BinOp, c.AugAssign)) and node.op in ("+", "-"):
+        left, right = (node.target, node.expr) if isinstance(node, c.AugAssign) else (node.left, node.right)
+        if not isinstance(left, _NAME) or not isinstance(right, (c.NumberLit, b.Lit)):
+            return None
+        start, step = _scalar(left, env), _scalar(right, env)
+        if type(start) is not int or type(step) is not int:
+            return None
+        value = start + step if node.op == "+" else start - step
+    else:
+        value = _bsl_number(node) if isinstance(node, b.Node) else literal_number(node)
+    if value is not None and -maxsize <= value <= maxsize and value == int(value):
+        return int(value)
+    return None
+
+
+def _loop_test(cond, env):
+    if isinstance(cond, (b.Bin, c.BinOp)):
+        a, bnd = _scalar(cond.left, env), _scalar(cond.right, env)
+        if a is not None and type(a) is type(bnd):
+            return {"<": a < bnd, "<=": a <= bnd, ">": a > bnd, ">=": a >= bnd,
+                    "=": a == bnd, "==": a == bnd, "!=": a != bnd, "<>": a != bnd}.get(cond.op)
+    value = _scalar(cond, env)
+    return value if isinstance(value, bool) else None
+
+
 class Queries:
     def __init__(self, context, style, methods):
         self.own = {m.name.lower() for m in methods}
@@ -483,12 +592,16 @@ class Queries:
         self.style = style
         self.issues = []
         self.templates = {}
-        self.partial = None
-        self.syntax_positions = []
+        self.confirmed_syntax = set()
+        self.completed_syntax = set()
         self.loops: list[LoopPaths] = []
         self.repeating = False
         self.unstable_text: dict[int, set] = {}
-        self.handlers: list[dict | None] = []
+        self.handlers: list[QueryState | None] = []
+
+    def finish_path(self, env):
+        if env is not None:
+            self.confirmed_syntax.update(env.unfinished)
 
     def possible_failure(self, env):
         """Обработчик видит только факты, общие для всех достигнутых мест исключения."""
@@ -498,7 +611,7 @@ class Queries:
         # _join меняет первый путь. Рабочее состояние и его связи должны остаться нетронутыми.
         if previous is None:
             self.handlers[-1] = deepcopy(env)
-        elif previous:
+        else:
             self.handlers[-1] = _join((previous, env))
 
     def report(self, node):
@@ -550,16 +663,10 @@ class Queries:
         query.parsed = None
         previous = query.reported if extends or replacement is not None else Counter()
         query.reported = Counter()
+        partial = query.syntax
+        query.syntax = set()
         if value is None:
             return
-
-        # Незаконченная проекция или открытая скобка может продолжиться в следующей строке.
-        if extends and self.partial is query:
-            for index in reversed(self.syntax_positions):
-                previous[self.issues[index][2:]] -= 1
-                self.issues[index] = None
-        self.partial = None
-        self.syntax_positions = []
 
         def report(code, message, *, source=None):
             key = code, message
@@ -569,15 +676,30 @@ class Queries:
                 if source is not None:
                     self.templates.setdefault(id(query), []).append((source, len(self.issues) - 1))
                 if code == "W804":
-                    self.partial = query
-                    self.syntax_positions.append(len(self.issues) - 1)
+                    index = len(self.issues) - 1
+                    query.syntax.add(index)
+                    env.unfinished.add(index)
 
         query.parsed = parsed = parse_text(value, report)
+        if extends and partial:
+            # Сохраняем исходную позицию, если та же ошибка осталась после продолжения.
+            for index in partial:
+                issue = self.issues[index]
+                if issue and query.reported[issue[2:]]:
+                    query.syntax.add(index)
+                else:
+                    self.completed_syntax.add(index)
+                    env.unfinished.discard(index)
         if parsed and (self.lookup or self.style):
             def lookup(table):
                 schema = self.lookup(table)
-                if table in env or (schema is False and env.get(table[:2]) == "object"):
+                guard = env.guards.get(table[:2], frozenset())
+                if table in env.guards or (schema is False and guard is None):
                     return None
+                if (schema and guard and len(table) == 3 and table[2] in QUERY_SLICES
+                        and QUERY_FOLDERS.get(table[0]) == "InformationRegisters"):
+                    fields, dims, balances = schema
+                    return fields | guard, dims, balances
                 return schema
 
             for statement in parsed[1]:
@@ -610,7 +732,8 @@ class Queries:
         if isinstance(expr, _PROP):
             if key in _MANAGER:
                 if obj is None and isinstance(expr.obj, _NAME):
-                    obj = env[expr.obj.name.lower()] = ManagerOwner(TempTables(default=None))
+                    obj = ManagerOwner(TempTables(default=None))
+                    env.bind(expr.obj.name.lower(), obj)
                 if isinstance(obj, ManagerOwner):
                     return obj.manager
             if isinstance(obj, Query) and key in ("параметры", "parameters"):
@@ -635,10 +758,11 @@ class Queries:
                 obj.parameters.change(_string(expr.args[0], env), True)
         if isinstance(obj, ManagerOwner) and key in QUERY_EXECUTE_METHODS:
             self.templates.pop(id(obj), None)
-            self.partial = None
             if (not isinstance(obj, Query) or obj.text is None) and obj.manager is not None:
                 obj.manager.reset(unknown=True)
             if isinstance(obj, Query):
+                self.confirmed_syntax.update(obj.syntax)
+                obj.syntax.clear()
                 if self.handlers and obj.manager is not None and obj.parsed and len(obj.parsed[1]) > 1:
                     # Пакет может прерваться между ПОМЕСТИТЬ и УНИЧТОЖИТЬ.
                     # Для всех промежуточных состояний достаточно одной копии с общим менеджером.
@@ -664,11 +788,10 @@ class Queries:
         if isinstance(target, _NAME):
             value = values.get(id(expr))
             if value is None:
-                value = _text_value(expr, env, values=values)
+                value = _scalar(expr, env)
             if value is None:
-                env.pop(target.name.lower(), None)
-            else:
-                env[target.name.lower()] = value
+                value = _text_value(expr, env, values=values)
+            env.bind(target.name.lower(), value)
             return
         if not isinstance(target, (*_PROP, b.Index, c.IndexAccess)):
             return
@@ -693,14 +816,17 @@ class Queries:
             key = _member(target)
             if key in _MANAGER:
                 manager = values.get(id(expr))
-                if not isinstance(manager, TempTables):
+                if _undefined(expr):
+                    manager = None
+                elif not isinstance(manager, TempTables):
                     manager = TempTables(default=None)
                     # Два запроса могут использовать один входной параметр.
-                    if isinstance(expr, _NAME):
-                        env.setdefault(expr.name.lower(), manager)
+                    if isinstance(expr, _NAME) and env.get(expr.name.lower()) is None:
+                        env.bind(expr.name.lower(), manager)
                 if query is None:
                     # Запрос мог прийти из функции. Состав таблиц изменится только при выполнении.
-                    query = env[owner] = ManagerOwner()
+                    query = ManagerOwner()
+                    env.bind(owner, query)
                 if isinstance(query, ManagerOwner):
                     query.manager = manager
             elif isinstance(query, Query) and key in ("текст", "text"):
@@ -756,12 +882,21 @@ class Queries:
                 for arg in args:
                     self.argument(arg, env, values, keeps_keys)
                 if isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() in ("выполнить", "execute", "вычислить", "eval"):
+                    self.finish_path(env)
                     env.clear()
                 # Вызов мог использовать параметры или изменить переданный объект до ошибки.
                 self.possible_failure(env)
         return values
 
-    def condition(self, cond, env):
+    def condition(self, cond, env, *, header=False):
+        if env is None:
+            return None, None
+        if self.loops and not header:
+            # Не проверяем на первом проходе ветку, доступную лишь после изменения счётчика.
+            taken = _loop_test(cond, env)
+            if taken is not None:
+                self.expression(cond, env, convert=True)
+                return (env, None) if taken else (None, env)
         found = _availability_test(cond, env, self.requirements) if self.lookup else None
         # Даже чтение переменной в заголовке может потребовать преобразования типа.
         literal = isinstance(cond, c.BoolLit) or isinstance(cond, b.Lit) and cond.kind in ("true", "false")
@@ -773,45 +908,53 @@ class Queries:
             if schema is False or (schema and found.attribute and found.attribute not in schema[0]):
                 branch = yes if found.positive else env
                 for prefix in (family.ru, family.en):
-                    branch[prefix.lower(), found.name] = "object" if schema is False else "attribute"
+                    table = prefix.lower(), found.name
+                    attrs = branch.guards.get(table) or frozenset()
+                    branch.guards[table] = None if schema is False else attrs | {found.attribute}
         return yes, env
 
     def loop(self, stmt, env):
+        start = len(self.issues)
         first = first_iteration(stmt) if isinstance(stmt, c.Node) else None
         count = literal_iterations(stmt)
         forever = False
+        each = isinstance(stmt, (b.ForEach, c.ForEachStmt))
         if isinstance(stmt, (c.RangeForStmt, c.CForStmt)) and stmt.init is not None:
             env = self.statement(stmt.init, env)
-        if isinstance(stmt, (b.ForEach, c.ForEachStmt)):
+        if each:
             source = stmt.coll if isinstance(stmt, b.ForEach) else stmt.iterable
             rows = self.expression(source, env, convert=True).get(id(source))
             inside, rows = deepcopy((env, rows))
-            key = stmt.var.lower()
-            inside.pop(key, None)
             if isinstance(rows, Result) and rows.kind == "table":
-                inside[key] = Result(rows.columns, "row")
+                # Коллекция вычисляется один раз. Переприсваивание строки не меняет источник.
+                inside.objects[id(stmt)] = rows
         elif isinstance(stmt, (b.ForTo, c.RangeForStmt)):
             if isinstance(stmt, b.ForTo):
                 self.expression(stmt.start, env, convert=True)
-                env.pop(stmt.var.lower(), None)
-                start, stop = _bsl_number(stmt.start), _bsl_number(stmt.stop)
-                if start is not None and stop is not None:
-                    first = start <= stop
-                    count = numeric_iterations(start, stop)
+                env.bind(stmt.var.lower(), _scalar(stmt.start, env))
+                begin, stop = _bsl_number(stmt.start), _bsl_number(stmt.stop)
+                if begin is not None and stop is not None:
+                    first = begin <= stop
+                    count = numeric_iterations(begin, stop)
             self.expression(stmt.stop, env, convert=True)
             inside = deepcopy(env)
         else:
             cond = stmt.cond
-            if isinstance(cond, b.Lit) and cond.kind in ("true", "false"):
-                first = cond.kind == "true"
+            if first is None:
+                first = _loop_test(cond, env)
             forever = (cond is None or isinstance(cond, c.BoolLit) and cond.value
                        or isinstance(cond, b.Lit) and cond.kind == "true")
-            inside, env = self.condition(cond, env)
+            inside, env = self.condition(cond, env, header=True)
 
         if first is False:
             return env
-        start = len(self.issues)
         paths, after, count = self.loop_pass(stmt, inside, count)
+        again = None
+        if after is not None and isinstance(stmt, (b.While, c.WhileStmt, c.CForStmt)):
+            again = _loop_test(stmt.cond, after)
+            self.expression(stmt.cond, after, convert=stmt.cond is not None)
+        mark = len(self.issues)
+        proven = forever or count is not None or again is True and first is True
         if after is not None and self.repeating:
             # Вложенный цикл уже проверяли дважды. Один проход не доказывает
             # итог накопления строки, даже когда вход в тело гарантирован.
@@ -820,39 +963,59 @@ class Queries:
                 if isinstance(value, Query):
                     value.forget_text()
                 elif isinstance(value, str):
-                    del after[key]
-        elif after is not None and (forever or first and count != 1):
+                    del after.scalars[key]
+        elif after is not None and count != 1 and again is not False:
             # Один дополнительный проход независимо от границ и глубины вложенности.
-            mark = len(self.issues)
             self.repeating = True
             repeat = deepcopy(after)
-            if isinstance(stmt, c.ForEachStmt):
-                repeat.pop(stmt.var.lower(), None)
-            more, second, _ = self.loop_pass(stmt, repeat, count)
+            if not proven:
+                # Проход представляет и поздние итерации, например сборку каждой сотой порции.
+                for key, value in after.scalars.items():
+                    if type(value) is int and value != env.counter(key):
+                        del repeat.scalars[key]
+            more, second, remaining = self.loop_pass(stmt, repeat, count)
+            if second is not None and isinstance(stmt, (b.While, c.WhileStmt, c.CForStmt)):
+                self.expression(stmt.cond, second, convert=stmt.cond is not None)
             self.repeating = False
             paths.breaks.extend(more.breaks)
-            known = _known_text(after) if self.loops else set()
-            after = _join([after, second])
+            known = _known_text(after) if self.loops else {}
+            if remaining == 2 or second is None and (again is True or count is not None):
+                # После первого прохода условие ещё истинно. Выйти можно лишь позже.
+                after = second
+            else:
+                after = _join([after, second])
             if known:
-                self.unstable_text[id(stmt)] = known - _known_text(after)
-            seen = set(self.issues[start:mark])
-            for i in range(mark, len(self.issues)):
-                if self.issues[i] in seen or count is None and not forever:
-                    self.issues[i] = None
+                final = _known_text(after)
+                self.unstable_text[id(stmt)] = {k for k in known if known[k] != final.get(k)}
+        # Сам текст проверяем и в возможной ветке. Ошибки исполнения требуют доказанного повтора.
+        seen = set()
+        for i in range(start, len(self.issues)):
+            issue = self.issues[i]
+            if issue in seen or (i >= mark and not proven and issue and issue[2] in ("W801", "W802", "W803", "W805")):
+                self.issues[i] = None
+            seen.add(issue)
         if not self.loops:
             self.unstable_text.clear()
-        return _join(paths.exits(env, after, first=first, forever=forever))
+        exits = paths.exits(env, after, first=first, forever=forever)
+        if each:
+            for state in exits:
+                if state is not None:
+                    state.objects.pop(id(stmt), None)
+        return _join(exits)
 
     def loop_pass(self, stmt, inside, count):
-        self.partial = None
-        # Метка переживает копирование веток. Запись или передача по ссылке
-        # снимет её теми же правилами, что и у обычной переменной.
         counter = None
-        if count and not isinstance(stmt, c.ForEachStmt):
-            counter = (stmt.var if isinstance(stmt, b.ForTo) else loop_variable(stmt)).lower()
-            inside[counter] = id(stmt)
+        if isinstance(stmt, (b.ForEach, c.ForEachStmt)):
+            key = stmt.var.lower()
+            rows = inside.objects.get(id(stmt))
+            inside.bind(key, Result(rows.columns, "row") if rows else None)
+        elif isinstance(stmt, (b.ForTo, c.RangeForStmt, c.CForStmt)):
+            name = stmt.var if isinstance(stmt, b.ForTo) else loop_variable(stmt)
+            if name:
+                counter = name.lower()
+                initial = inside.counter(counter)
         if count is None:
-            for value in inside.values():
+            for value in inside.objects.values():
                 if isinstance(value, Query):
                     value.inherited_text = True
         paths = LoopPaths()
@@ -860,14 +1023,18 @@ class Queries:
         end = self.block(stmt.body, inside)
         self.loops.pop()
         after = _join([end, *paths.continues])
-        if counter:
-            if after is not None and after.get(counter) != id(stmt):
+        if after is not None:
+            if counter and (initial is None or after.counter(counter) != initial):
                 count = None
-            for state in [after, *paths.breaks]:
-                if state is not None and state.get(counter) == id(stmt):
-                    del state[counter]
-        if after is not None and isinstance(stmt, c.CForStmt) and stmt.step is not None:
-            after = self.statement(stmt.step, after)
+            if isinstance(stmt, c.CForStmt):
+                if stmt.step is not None:
+                    after = self.statement(stmt.step, after)
+            elif counter and after.counter(counter) is not None:
+                after.scalars[counter] += 1
+        if counter and initial is not None:
+            for state in paths.breaks:
+                if state.counter(counter) == initial:
+                    del state.scalars[counter]
         return paths, after, count
 
     def block(self, body, env):
@@ -877,14 +1044,12 @@ class Queries:
             if env is None:
                 if not isinstance(stmt, b.Label):
                     continue
-                env = {}
+                env = QueryState()
             env = self.statement(stmt, env)
         self.templates.clear()
         return env
 
     def statement(self, stmt, env):
-        if not isinstance(stmt, (*_ASSIGN, c.AugAssign)):
-            self.partial = None
         if isinstance(stmt, (b.If, c.IfStmt)):
             return _join(branch_states(stmt, env, self.condition, self.block))
         if isinstance(stmt, c.PreprocIf):
@@ -931,15 +1096,18 @@ class Queries:
             query = _text_owner(stmt.target, env)
             if stmt.op == "+" and query is not None:
                 self.set_text(query, stmt.expr, env, values, append=True)
-            elif stmt.op == "+" and isinstance(stmt.target, c.VarRef):
+            elif isinstance(stmt.target, c.VarRef) and (
+                    stmt.op == "+" or stmt.op == "-" and env.counter(stmt.target.name.lower()) is not None):
                 self.assign(stmt.target, stmt, env, values)
             else:
                 target = stmt.target.obj if isinstance(stmt.target, c.PropAccess) else stmt.target
                 if isinstance(target, _NAME):
                     self.forget(target, env)
         elif isinstance(stmt, (b.Return, c.ReturnStmt, b.Raise, c.ThrowStmt)):
+            self.finish_path(env)
             return None
         elif isinstance(stmt, (b.Execute, b.Pre, b.Goto, b.Label)):
+            self.finish_path(env)
             env.clear()
             if isinstance(stmt, b.Execute):
                 self.possible_failure(env)
@@ -947,7 +1115,8 @@ class Queries:
 
     @staticmethod
     def forget(node, env):
-        value = env.pop(node.name.lower(), None)
+        value = env.get(node.name.lower())
+        env.bind(node.name.lower(), None)
         if isinstance(value, Query):
             value.forget_text()
             value.parameters.reset(unknown=True)
@@ -966,9 +1135,10 @@ def query_issues(module, context=None, style=False):
         body = [n for n in module if not isinstance(n, b.MethodDecl)]
     checks = Queries(context, style, methods)
     for method in methods:
-        checks.block(method.body, {})
-    checks.block(body, {})
-    return [issue for issue in checks.issues if issue is not None]
+        checks.finish_path(checks.block(method.body, QueryState()))
+    checks.finish_path(checks.block(body, QueryState()))
+    resolved = checks.completed_syntax - checks.confirmed_syntax
+    return [issue for i, issue in enumerate(checks.issues) if issue is not None and i not in resolved]
 
 
 def bsl_queries(toks, pre=(), *, context=None, style=False):
