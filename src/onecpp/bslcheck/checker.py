@@ -21,7 +21,9 @@ from ..context import (
     ALL_MODES,
     ALL_VIEWS,
     BSL_CONTEXTS,
+    COMMAND_REMOTE_CLIENTS,
     DEFAULT_METHOD_DIRECTIVES,
+    FORM_REMOTE_CLIENTS,
     NO_CONTEXT_DIRECTIVES,
     U_SIDES,
     ModuleContext,
@@ -68,6 +70,7 @@ from .declarations import (
     _Header,
     _masks_meet,
     _method_header,
+    _next_in_view,
     _placement,
     _var_names,
 )
@@ -198,9 +201,8 @@ class _MethodReports:
     views: dict[tuple[Tok, bool], tuple[str, str]] = field(default_factory=dict)
     sides: list[tuple[str, str, str | None, Tok]] = field(default_factory=list)
     unknown_calls: dict[Tok, Diagnostic] = field(default_factory=dict)
-    remote: dict[str, tuple[tuple[str, int, int, bool] | None, bool]] = field(default_factory=dict)
     hidden_form_methods: dict[str, set[str]] = field(default_factory=dict)
-    form_calls: list[tuple[Tok, str, bool, int | None, bool]] = field(default_factory=list)
+    form_calls: list[tuple[Tok, str]] = field(default_factory=list)
 
     def declare(self, name: Tok, is_function: bool, body: str | None, header: str | None) -> None:
         key = (name, is_function and name.low in EXPRESSION_ONLY_CALLS)
@@ -229,15 +231,7 @@ class _MethodReports:
             issues.append(Diagnostic(t.line, t.col, "B020",
                                      f"метод {t.text} уже доступен через сервер — 1С: «Процедура или функция "
                                      f"с указанным именем уже определена ({t.text})»"))
-        # Серверный метод мог встретиться только в другой проекции. Проверяем его до B027.
-        for token, modes, shared, count, statement in self.form_calls:
-            remote = self.remote.get(token.low)
-            if remote and (not shared or remote[1]) and _masks_meet("TW", modes):
-                if remote[0] and count is not None:
-                    def report(t, code, message):
-                        issues.append(Diagnostic(t.line, t.col, code, message))
-                    _check_signature(report, token, remote[0], statement, count, False)
-                modes = "".join(k for k in modes if k not in "TW")
+        for token, modes in self.form_calls:
             if any(k in self.hidden_form_methods.get(token.low, ()) for k in modes):
                 issues.append(Diagnostic(token.line, token.col, "B027",
                                          f"метод формы с &НаКлиентеНаСервере недоступен для прямого вызова — "
@@ -338,29 +332,23 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
             members.extend(Diagnostic(*row) for row in bsl_queries(stream, branches, context=config, style=query_style))
         return members
 
-    if pre_at and marks.possible == marks.certain:
+    if pre_at and marks.determined:
         slices = list(possible_views(raw_toks, marks, module_views))
         out = list(unknown)
+        remote, server_sides = _remote_headers(toks, pre, kind, module_views, slices)
         for sl in slices:
             size = len(sl.toks)
             masks = [sl.modes] * size
-            syntax = _check_tokens(sl.toks, kind, extern, norm, line_starts, sl.modes, masks, masks, {}, reports)
+            syntax, remote = _check_tokens(sl.toks, kind, extern, norm, line_starts, sl.modes, masks, masks, {},
+                                           reports, remote=remote)
             out.extend(syntax)
             out.extend(view_diagnostics(sl.toks, sl.modes, syntax))
-        if kind.directives and "S" in module_views and _masks_meet(module_views, "TW"):
-            # Клиент видит отдельную проекцию серверных объявлений. Тела в ней не проверяются.
-            remote = project_views(toks, pre, "S", symbols={"S": remote_symbols(kind.command)})
-            if remote and not any("S" in sl.modes and sl.toks == remote[0].toks for sl in slices):
-                stream = remote[0].toks
-                masks = ["S"] * len(stream)
-                server = _MethodReports()
-                _collect_facts(stream, kind, "S", masks, masks, {}, server)
-                reports.sides = [h for h in reports.sides if h[1] != "S"] + server.sides
-                reports.remote = server.remote
+        if server_sides is not None:
+            reports.sides = [h for h in reports.sides if h[1] != "S"] + server_sides
         out.extend(reports.diagnostics(out, kind.command))
         return _aggregate(out, kind.common)
 
-    out = _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports)
+    out, _ = _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports)
     if pre_at:
         for sl in possible_views(raw_toks, marks, module_views):
             branch_lines = tuple((bisect.bisect_left(sl.orig_indices, i), text, line, col)
@@ -370,6 +358,31 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
         out.extend(view_diagnostics(toks, module_views, out))
     out.extend(reports.diagnostics(out, kind.command))
     return _aggregate(unknown + out, kind.common)
+
+
+def _remote_headers(toks, pre, kind, modes, slices):
+    """Заголовки, видимые клиенту после препроцессора. Тела в этих проекциях не проверяем."""
+    if not kind.directives:
+        return None, None
+    servers = COMMAND_REMOTE_CLIENTS if kind.command else FORM_REMOTE_CLIENTS
+    symbols = {k: remote_symbols(kind.command, k) for k, (clients, shared) in servers.items()
+               if k in modes and _masks_meet(modes, clients + shared)}
+    if not symbols:
+        return None, None
+    streams = project_views(toks, pre, "".join(symbols), symbols=symbols)
+    if streams is None:
+        return {}, []
+    # Если все нужные серверные виды входят в первую проекцию и видят те же токены,
+    # её проверка сразу даст сигнатуры для остальных проекций и стороны для B020.
+    if len(streams) == 1 and symbols.keys() <= set(slices[0].modes) and streams[0].toks == slices[0].toks:
+        return None, None
+    remote = {}
+    server = _MethodReports()
+    for sl in streams:
+        masks = [sl.modes] * len(sl.toks)
+        facts = _collect_facts(sl.toks, kind, sl.modes, masks, masks, {}, server)
+        remote.update(facts.remote)
+    return remote, server.sides if "S" in symbols else None
 
 
 @dataclass(slots=True)
@@ -460,6 +473,7 @@ class _TokenFacts:
     invalid_targets: set[int] = field(default_factory=set)
     # None — своё имя, но однозначной сигнатуры нет.
     methods: dict[str, _LocalMethod | None] = field(default_factory=dict)
+    remote: dict[tuple[str, str], _LocalMethod | None] = field(default_factory=dict)
     module_vars: dict[str, tuple[set[str], set[str]]] = field(default_factory=dict)
     conflicts: set[int] = field(default_factory=set)
     without_module_vars: dict[int, set[str]] = field(default_factory=dict)
@@ -470,6 +484,40 @@ class _TokenFacts:
     misplaced_var: list[int] = field(default_factory=list)
     late_methods: list[int] = field(default_factory=list)
     only_methods: list[tuple[int, str]] = field(default_factory=list)
+
+    def declare_method(self, name, signature, kind, body_views, sides):
+        shared = "".join(k for k in body_views if sides[k] in NO_CONTEXT_DIRECTIVES)
+        local = _LocalMethod(body_views, shared, signature) if signature else None
+        self.methods[name] = None if name in self.methods else local
+        if kind.directives and not kind.command:
+            for server in FORM_REMOTE_CLIENTS:
+                if server in body_views and server_header_visible(sides[server], command=False):
+                    key = (server, name)
+                    self.remote[key] = None if key in self.remote else local
+
+    def visible_signatures(self, name, i, current):
+        """Для каждого вида сначала ищем свой метод, затем серверный. Остаток проверит платформа."""
+        method = self.method_of[i]
+        shared = self.without_module_vars.get(method, ())
+        signatures = []
+        local = self.methods.get(name)
+        if local is not None:
+            uncovered = local.uncovered(current, shared)
+            if uncovered != current:
+                signatures.append(local.signature)
+                current = uncovered
+        if current and self.remote and method not in self.with_both_sides:
+            for server, (clients, no_context) in FORM_REMOTE_CLIENTS.items():
+                remote = self.remote.get((server, name))
+                if remote is None:
+                    continue
+                allowed = no_context if server in remote.shared else ""
+                uncovered = "".join(k for k in current if k not in (allowed if k in shared else clients))
+                if uncovered != current:
+                    if remote.signature not in signatures:
+                        signatures.append(remote.signature)
+                    current = uncovered
+        return signatures, current
 
 
 def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) -> _TokenFacts:
@@ -610,7 +658,7 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
             name = i + 1
             if name < n and toks[name].kind == "ident":
                 # У формы &НаКлиентеНаСервере оставляет заголовок, но не имя для вызова.
-                hidden = (kind.directives and not kind.command and not pre_at and active
+                hidden = (kind.directives and not kind.command and active
                           and all(sides[k] == "наклиентенасервере" for k in active))
                 where = body_views if known_module and pm is not None and not hidden else None
                 token = toks[name]
@@ -622,27 +670,18 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                 facts.name_pos[name] = True
                 # Заголовок проверяется до выбора стороны тела метода.
                 header = _method_header(toks, views, name, views[i], module_views, bool(pre_at))
-                scopes = {k: sides[k] for k in facts.declaration_modes[i] or "" if k not in U_SIDES or k in body_views}
-                header.scopes = header_scopes(scopes, kind.directives)
+                scopes = {k: sides[k] for k in header_views or ""}
+                header.scopes = header_scopes(scopes, kind)
                 facts.headers[i] = header
                 # Полная проекция уже отобрала ветви заголовка и вызова. При неопределённом
                 # условии или конфликте одноимённых методов не выбираем сигнатуру наугад.
-                if hidden:
+                if hidden and not pre_at:
                     reports.hidden_form_methods.setdefault(token.low, set()).update(active)
                 elif pre_at:
                     facts.methods[token.low] = None
                 else:
-                    callable_here = body_views
-                    if kind.directives and not kind.command and "S" in active:
-                        callable_here += "".join(k for k in active if k in "TW" and
-                                                 sides[k] in ("насервере", "насерверебезконтекста"))
                     sig = header.signature(toks, t.low in ("function", "функция"))
-                    shared = "".join(k for k in callable_here if sides[k] in NO_CONTEXT_DIRECTIVES)
-                    local = _LocalMethod(callable_here, shared, sig) if sig else None
-                    facts.methods[token.low] = None if token.low in facts.methods else local
-                    if (kind.directives and not kind.command and "S" in active
-                            and server_header_visible(sides["S"], command=False)):
-                        reports.remote[token.low] = (None if token.low in reports.remote else sig, "S" in shared)
+                    facts.declare_method(token.low, sig, kind, body_views, sides)
                 for j in range(i + 1, header.end):
                     statement_boundary(j)
                     facts.eff[j] = (None if method_ctx is None or views[j] != certain[j]
@@ -724,11 +763,11 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
     return facts
 
 
-def _module_rules(add, toks, kind, views, pre_at, facts: _TokenFacts):
+def _module_rules(add, toks, kind, views, certain, pre_at, facts: _TokenFacts):
     for i in facts.async_bad:
         add(toks[i], "B007", "Недопустимое объявление асинхронной процедуры или функции "
                              "в серверном коде или внешнем соединении")
-    for i in _rethrow_outside_handler(toks, facts.stmt_start, pre_at):
+    for i in _rethrow_outside_handler(toks, facts.stmt_start, views, certain, pre_at):
         add(toks[i], "B008", RETHROW_MESSAGE)
     for i in facts.misplaced_var:
         add(toks[i], "B011", f"Перем после оператора или метода — 1С: «{VAR_PLACE}»")
@@ -819,17 +858,19 @@ def _annotation_issues(t: Tok) -> list[Diagnostic]:
     return errors
 
 
-def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports
-                  ) -> list[Diagnostic]:
+def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports, *, remote=None
+                  ) -> tuple[list[Diagnostic], dict[tuple[str, str], _LocalMethod | None]]:
     n = len(toks)
     facts = _collect_facts(toks, kind, module_views, views, certain, pre_at, reports)
+    if remote is not None:
+        facts.remote = remote
     # --- проход 2: правила ---
     out: list[Diagnostic] = []
 
     def add(t, code, msg, kind_="", missing=""):
         out.append(Diagnostic(t.line, t.col, code, msg, t.text if kind_ else "", kind_, missing))
 
-    _module_rules(add, toks, kind, views, pre_at, facts)
+    _module_rules(add, toks, kind, views, certain, pre_at, facts)
 
     for i, t in enumerate(toks):
         prev = toks[i - 1] if i else None
@@ -921,7 +962,7 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
                                        "присвоить значение переменной")
         if t.kind == "ident" and t.low not in KEYWORDS and not facts.name_pos[i] and not after_dot:
             _platform_rule(add, toks, i, kind, extern, facts, reports)
-    return out
+    return out, facts.remote
 
 
 def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
@@ -944,28 +985,25 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
     if i + 1 < len(toks) and toks[i + 1].text == "(":
         sig = CATALOG_MANAGER_SIGNATURES.get(t.low) if kind.catalog_manager or kind.contexts is None else None
         current = facts.declaration_modes[i]
-        shared = facts.without_module_vars.get(facts.method_of[i], ())
-        if t.low in facts.methods:
-            local = facts.methods[t.low]
-            if local is None or not current or facts.method_of[i] in facts.with_both_sides:
+        own = t.low in facts.methods
+        if own and (facts.methods[t.low] is None or not current or facts.method_of[i] in facts.with_both_sides):
+            return
+        if current and (own or facts.remote):
+            signatures, current = facts.visible_signatures(t.low, i, current)
+            for signature in signatures:
+                _signature_rule(add, t, i, signature, facts.stmt_start[i], toks, facts.groups[i + 1])
+            if not current:
                 return
-            uncovered = local.uncovered(current, shared)
-            if uncovered != current:
-                _signature_rule(add, t, i, local.signature, facts.stmt_start[i], toks, facts.groups[i + 1])
-            if not uncovered:
-                return
-            current = uncovered
             if where:
                 where = _declaration_modes(where, current)
-            # Одноимённый метод другой стороны не скрывает вызов платформы здесь.
-            if t.low not in ctx_data.methods and sig is None and (not kind.directives or kind.command):
-                return
+        if own and t.low not in ctx_data.methods and sig is None and (not kind.directives or kind.command):
+            return
         if sig is None and t.low in family_functions(kind.own):
             return
         info = ctx_data.methods.get(t.low) if sig is None else None
         if info is not None:
             _context_rule(add, t, where, info[1], "m")
-            if t.low in facts.methods and not any(available_in(info[1], k) for k in current):
+            if own and not any(available_in(info[1], k) for k in current):
                 return
         sig = sig or platform_signatures().get(t.low)
         if t.low in ("дата", "date"):
@@ -980,11 +1018,7 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
         if (kind.directives and not kind.command and sig is None and info is None
                 and facts.method_of[i] not in facts.with_both_sides and _masks_meet("TWKS", current)):
             modes = "".join(k for k in current if k in "TWKS")
-            group = facts.groups[i + 1]
-            count = None
-            if group.end is not None and not group.branches:
-                count = 0 if group.end == i + 2 else group.commas + 1
-            reports.form_calls.append((t, modes, all(k in shared for k in modes), count, facts.stmt_start[i]))
+            reports.form_calls.append((t, modes))
         return
     form_property = kind.directives and t.low in FORM_CONTEXT_VALUES
     if form_property and not kind.command and (
@@ -1084,7 +1118,7 @@ def _operand_end(t: Tok | None, before: Tok | None = None) -> bool:
     return t.text in (")", "]")
 
 
-def _rethrow_outside_handler(toks: list[Tok], stmt_start: list[bool],
+def _rethrow_outside_handler(toks: list[Tok], stmt_start: list[bool], views: list[str], certain: list[str],
                              pre_at: dict[int, list[str]]) -> list[int]:
     bad: list[int] = []
     stack: list[str] = []
@@ -1121,12 +1155,15 @@ def _rethrow_outside_handler(toks: list[Tok], stmt_start: list[bool],
                 stack.pop()
             else:
                 broken = True
-        elif t.low in RAISE_WORDS and stmt_start[i] and not broken:
-            k = branch_next(i + 1, len(toks), pre_at)
-            k = i + 1 if k is None else k
-            nx = toks[k] if k < len(toks) else None
-            if (nx is None or nx.text == ";" or nx.low in BLOCK_END) and (not stack or stack[-1] != "catch"):
-                bad.append(i)
+        elif t.low in RAISE_WORDS and stmt_start[i] and not broken and (not stack or stack[-1] != "catch"):
+            # В резервном потоке и сам оператор, и его продолжение должны быть достоверны в одном виде.
+            for mode in certain[i] if pre_at else ("",):
+                k = _next_in_view(views, i + 1, mode) if mode else i + 1
+                if mode and k < len(toks) and mode not in certain[k]:
+                    continue
+                if k == len(toks) or toks[k].text == ";" or toks[k].low in BLOCK_END:
+                    bad.append(i)
+                    break
     return bad
 
 

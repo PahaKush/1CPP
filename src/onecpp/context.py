@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .ast_utils import compile_side, directive_key
 from .preproc import CONTEXTS, guard_active
@@ -233,7 +233,7 @@ class ModuleContext:
 
     def view_symbols(self, method=None):
         side = directive_key(method.directive) if method and method.directive else None
-        return view_symbols(self.form, self.is_command, side)
+        return view_symbols(self.directives_split, self.is_command, side)
 
     def active_views(self, method=None):
         """Препроцессор заголовка и тела видит один набор символов для каждой директивы."""
@@ -283,6 +283,12 @@ class ModuleContext:
                                      object_properties_known=self.object_properties_known,
                                      manager_methods_only=self.manager_methods_only, global_common=self.global_common)
 
+    def syntax_context(self) -> ModuleContext:
+        """Проекции для объявлений и сигнатур. Имена конфигурации проверяются в исходных видах."""
+        kind = self.module_kind()
+        modes = kind.projection_modes(kind.modes)
+        return self if modes == self.modes else replace(self, modes=modes)
+
 
 FORM_ONLY_DIRECTIVES = frozenset({"насерверебезконтекста", "наклиентенасерверебезконтекста", "наклиентенасервере"})
 NO_CONTEXT_DIRECTIVES = FORM_ONLY_DIRECTIVES - {"наклиентенасервере"}
@@ -327,17 +333,25 @@ def directive_compiled(directive: str | None, client: bool, server: bool, split:
     return on_client and client or on_server and server
 
 
-def header_scopes(sides: dict[str, str | None], split: bool) -> set[tuple[str, bool]]:
-    """Области проверки повторных имён. В K форма проверяет бесконтекстные методы отдельно."""
-    if not split:
+def header_scopes(sides: dict[str, str | None], kind: ModuleKind) -> set[tuple[str, bool]]:
+    """Имя занимает место в активных видах метода. Параметры проверяются и в остальных."""
+    if not (kind.directives or kind.common):
         return {(k, False) for k in sides}
-    return {(k, (k == "K" or k in U_SIDES) and side in NO_CONTEXT_DIRECTIVES) for k, side in sides.items()
-            if not (k == "K" and side == "наклиенте")}
+    return {(k, (k == "K" or k in U_SIDES) and side in NO_CONTEXT_DIRECTIVES)
+            for k, side in sides.items()
+            if not (kind.directives and not kind.command and side == "наклиентенасервере")
+            and method_views(side, k, kind.directives, command=kind.command)}
 
 
-def remote_symbols(command: bool) -> frozenset[str]:
-    """При поиске серверного заголовка с клиента 1С не задаёт НаСервере, у команды также и Сервер."""
-    return frozenset() if command else frozenset({"Сервер"})
+# Клиенты серверного заголовка при вызове из формы с контекстом и без него.
+# В мобильном приложении только вызов с контекстом использует МобильноеПриложениеСервер.
+FORM_REMOTE_CLIENTS = {"S": ("TWcM", "TWcMA"), "B": ("A", "")}
+COMMAND_REMOTE_CLIENTS = {"S": ("TW", "")}
+
+
+def remote_symbols(command: bool, server: str = "S") -> frozenset[str]:
+    """При поиске заголовка с клиента 1С задаёт только вид сервера, у команды и он отсутствует."""
+    return frozenset() if command else frozenset({COMPILATION_VIEWS[server]})
 
 
 def server_header_visible(side: str | None, *, command: bool) -> bool:

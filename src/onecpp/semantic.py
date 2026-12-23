@@ -20,6 +20,8 @@ from .ast_utils import same as same
 from .ast_utils import transform as transform
 from .context import (
     CHECK_MODES,
+    COMMAND_REMOTE_CLIENTS,
+    FORM_REMOTE_CLIENTS,
     NO_CONTEXT_DIRECTIVES,
     VIEW_SYMBOLS,
     ModuleContext,
@@ -82,8 +84,13 @@ from .symbols import local_names as local_names
 
 def method_table(module: Module, context: ModuleContext | None = None) -> dict[str, FuncDecl]:
     """Имя -> первый вариант по тексту. Проверка повторов по видам компиляции заголовков."""
+    if context is not None:
+        kind = context.module_kind()
+        context = context.syntax_context()
+
     def scopes(m):
-        return header_scopes({k: form_side(m) for k, _ in context.active_views(m)}, context.directives_split)
+        side = directive_key(m.directive) if m.directive else None
+        return header_scopes({k: side for k, _ in context.active_views(m)}, kind)
 
     def overlap(a, b):
         if context is None:
@@ -91,18 +98,17 @@ def method_table(module: Module, context: ModuleContext | None = None) -> dict[s
         return not scopes(a).isdisjoint(scopes(b))
 
     table: dict[str, FuncDecl] = {}
-    variants: dict[tuple[str, bool], list[FuncDecl]] = {}
+    variants: dict[str, list[FuncDecl]] = {}
     for m in module.methods:
         key = m.name.lower()
-        # Отдельная группа заголовков команды. Тела БезКонтекста в команде не компилируются.
-        hidden = context is not None and context.is_command and form_side(m) in NO_CONTEXT_DIRECTIVES
-        seen = variants.setdefault((key, hidden), [])
+        if context is not None and context.is_command and form_side(m) in NO_CONTEXT_DIRECTIVES:
+            continue
+        seen = variants.setdefault(key, [])
         if any(overlap(m, prev) for prev in seen):
             hint = " (одно имя в двух ветках, которые могут компилироваться вместе)" if m.preproc else ""
             raise CompileError(f"Метод {m.name} уже объявлен{hint}", m.line, m.col)
         seen.append(m)
-        if not hidden:
-            table.setdefault(key, m)
+        table.setdefault(key, m)
     return table
 
 
@@ -363,7 +369,7 @@ def check_calls(module: Module, table: dict[str, FuncDecl], context: ModuleConte
     stmt_calls = {id(n.expr) for n in walk(module) if isinstance(n, ExprStmt) and isinstance(n.expr, FuncCall)}
     # Без описателя допустимы обе проверенные сигнатуры: диапазон менеджера включает глобальный.
     manager_signatures = CATALOG_MANAGER_SIGNATURES if context is None or not context.complete or context.catalog_manager else {}
-    for call in resolve_calls(module, context):
+    for call in resolve_calls(module, context.syntax_context() if context else None):
         n = call.node
         key = n.name.lower()
         if key in resolved:  # Динамический текст проверяет эти вызовы по сигнатурам загруженной программы.
@@ -749,24 +755,31 @@ def read_analysis(module: Module, extern=frozenset(), context: ModuleContext | N
     return undefined, sorted(own.values(), key=lambda n: (n.line, n.col))
 
 
-def method_callable_modes(m: FuncDecl, context: ModuleContext, split: bool) -> set[str]:
-    if context.inferred_form and form_side(m) == "наклиентенасервере":
+def method_callable_modes(m: FuncDecl, context: ModuleContext, split: bool, *, shared: bool = False) -> set[str]:
+    side = form_side(m)
+    if shared and side not in NO_CONTEXT_DIRECTIVES:
+        return set()
+    if context.inferred_form and side == "наклиентенасервере":
         # По одним директивам нельзя исключить команду, где метод доступен для вызова.
         modes = {k for k, _ in context.active_views(m)}
     else:
         modes = {k for k, _ in method_modes(None, m, context, split)}
-    if split and "S" in context.modes:
+    if split:
         kinds = (False, True) if context.inferred_form else (context.is_command,)
-        if any(server_header_visible(form_side(m), command=command) and guard_active(m.preproc, remote_symbols(command))
-               for command in kinds):
-            modes.update(k for k in context.modes if k in "TW")
+        for command in kinds:
+            if not server_header_visible(side, command=command):
+                continue
+            servers = COMMAND_REMOTE_CLIENTS if command else FORM_REMOTE_CLIENTS
+            for server, (clients, no_context) in servers.items():
+                if server in context.modes and guard_active(m.preproc, remote_symbols(command, server)):
+                    modes.update(k for k in (no_context if shared else clients) if k in context.modes)
     return modes
 
 
-def _callable_variants(variants: list[FuncDecl], context: ModuleContext, split: bool):
+def _callable_variants(variants: list[FuncDecl], context: ModuleContext, split: bool, shared: bool):
     hidden_client_modes: set[str] = set()
     for m in variants:
-        modes = method_callable_modes(m, context, split)
+        modes = method_callable_modes(m, context, split, shared=shared)
         if context.is_command:
             side = form_side(m)
             if side in NO_CONTEXT_DIRECTIVES:
@@ -799,7 +812,7 @@ def resolve_calls(module: Module, context: ModuleContext | None, *, for_checks: 
     variants = method_variants(module)
     split = directives_split(module, context)
     if context is not None:
-        declared = {name: list(_callable_variants(group, context, split)) for name, group in variants.items()}
+        declared = {}
         views = {id(m): method_modes(module, m, context, split, for_checks=for_checks)
                  for m in (*module.methods, None)}
     for n, conds, caller in call_sites(module):
@@ -813,8 +826,10 @@ def resolve_calls(module: Module, context: ModuleContext | None, *, for_checks: 
         functions = context.shared_functions if shared and context.shared_functions is not None else context.functions
         uncovered = set(active)
         own = []
-        for v, modes in declared.get(key, ()):
-            if shared and form_side(v) not in NO_CONTEXT_DIRECTIVES or n.exported_only and not v.export:
+        if key in variants and (key, shared) not in declared:
+            declared[key, shared] = list(_callable_variants(variants[key], context, split, shared))
+        for v, modes in declared.get((key, shared), ()):
+            if n.exported_only and not v.export:
                 continue
             if not modes.isdisjoint(active):
                 own.append(v)
@@ -823,7 +838,8 @@ def resolve_calls(module: Module, context: ModuleContext | None, *, for_checks: 
         # Свой метод может подменять платформу лишь в части видов. В остальных действует её сигнатура.
         fallback = False
         if own and uncovered and (info := platform_context().methods.get(key)):
-            fallback = any(available_in(info[1], k) and (not context.complete or k not in missing) for k in uncovered)
+            fallback = any(k in CHECK_MODES and available_in(info[1], k) and (not context.complete or k not in missing)
+                           for k in uncovered)
         yield ResolvedCall(n, bool(active), tuple(own), missing, fallback)
 
 

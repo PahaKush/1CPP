@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .bsl_lexer import ASYNC_WORDS, END_METHOD, EXTENSION_MARKS, METHOD_WORDS, Tok
-from .context import ALL_VIEWS, BSL_CONTEXTS, VIEW_SYMBOLS, ModuleKind
+from .context import ALL_VIEWS, BSL_CONTEXTS, SHARED_VIEW_SYMBOLS, VIEW_SYMBOLS, ModuleKind
 from .errors import CompileError
 from .preproc import BSL_DIRECTIVES, evaluate, parse_bsl_directive
 
@@ -60,6 +60,12 @@ class TokenViews:
     conditions: list[PreprocLine]
     condition_errors: list[CompileError]
     branch_lines: list[PreprocLine]
+    # У двух активных директив перед общим заголовком тело входит в проекцию дважды.
+    repeated: dict[str, tuple[int, ...]] = field(default_factory=dict)
+
+    @property
+    def determined(self) -> bool:
+        return self.possible == self.certain
 
 
 @dataclass(slots=True)
@@ -106,49 +112,80 @@ def mark_tokens(n: int, pre: list[PreprocLine], modes: str = ALL_VIEWS, *, symbo
         length = interval.end - interval.start
         span = slice(interval.start, interval.end)
         dead[span] = [interval.deleted] * length
-        possible[span] = [interval.possible] * length
-        certain[span] = [interval.certain] * length
+        # Удалённый оператор ни в одном виде не участвует и не имеет продолжения.
+        possible[span] = ["" if interval.deleted else interval.possible] * length
+        certain[span] = ["" if interval.deleted else interval.certain] * length
     return TokenViews(dead, possible, certain, branches, conditions, errors, branch_lines)
 
 
-def mark_module(toks: list[Tok], pre: list[PreprocLine], modes: str, kind: ModuleKind) -> TokenViews:
-    """У формы условия вокруг и внутри бесконтекстного метода проверяются с его символами."""
-    default = kind.view_symbols()
-    marks = mark_tokens(len(toks), pre, modes, symbols=default)
-    if not pre or not kind.directives or kind.command:
-        return marks
-
-    shared = None
-    start = body_symbols = None
+def _form_parts(toks, marks, mode, kind, symbols):
+    """Целые методы с выбранной в этом потоке директивой. Вне методов действует контекст формы."""
+    ordinary = symbols == kind.view_symbols()
+    pending = []
     annotations = []
+    in_method = False
     previous = None
     for i, t in enumerate(toks):
-        if marks.dead[i]:
+        if marks.dead[i] or mode not in marks.possible[i]:
             continue
-        # Директива, выбранная отдельной веткой перед общим заголовком, неоднозначна.
-        if start is not None and body_symbols is None and i in marks.branches:
-            start = None
-            annotations.clear()
-        if body_symbols is not None:
+        pending.append(i)
+        if in_method:
             if t.low in END_METHOD and previous != ".":
-                if shared is None:
-                    shared = mark_tokens(len(toks), pre, modes, symbols=body_symbols)
-                span = slice(start, i + 1)
-                marks.possible[span] = shared.possible[span]
-                marks.certain[span] = shared.certain[span]
-                start = body_symbols = None
+                if kind.view_symbols(annotations) == symbols:
+                    yield pending
+                pending = []
+                annotations.clear()
+                in_method = False
         elif t.kind == "directive":
-            if start is None:
-                start = i
             annotations.append((t.text, t.line))
-        elif start is not None and t.low not in ASYNC_WORDS:
-            symbols = kind.view_symbols(annotations)
-            if t.low in METHOD_WORDS and symbols != default:
-                body_symbols = symbols
-            else:
-                start = None
+        elif t.low in METHOD_WORDS and previous != ".":
+            in_method = True
+        elif t.low not in ASYNC_WORDS:
+            if ordinary:
+                yield pending
+            pending = []
             annotations.clear()
         previous = t.text
+    if pending and ordinary:
+        yield pending
+
+
+def mark_module(toks: list[Tok], pre: list[PreprocLine], modes: str, kind: ModuleKind) -> TokenViews:
+    """В форме каждый метод выбирается с символами своей директивы, включая условие над заголовком."""
+    default = kind.view_symbols()
+    marks = mark_tokens(len(toks), pre, modes, symbols=default)
+    if not pre or not kind.directives or kind.command or not any(
+            t.kind == "directive" and kind.view_symbols([(t.text, t.line)]) == SHARED_VIEW_SYMBOLS for t in toks):
+        return marks
+
+    shared = mark_tokens(len(toks), pre, modes, symbols=SHARED_VIEW_SYMBOLS)
+    if marks.possible == shared.possible and marks.certain == shared.certain:
+        return marks
+    possible = [""] * len(toks)
+    certain = [""] * len(toks)
+    for mode in modes:
+        # Ветви могут оставить ноль, один или два варианта одного заголовка.
+        # Объединяем по началу объявления, чтобы не склеить две директивы перед общим телом.
+        parts = [(part, source) for source, symbols in ((marks, default), (shared, SHARED_VIEW_SYMBOLS))
+                 for part in _form_parts(toks, source, mode, kind, symbols)]
+        parts.sort(key=lambda pair: pair[0][0])
+        order = []
+        repeated = False
+        for indices, source in parts:
+            if order and indices[0] <= order[-1]:
+                repeated = True
+            order.extend(indices)
+            for i in indices:
+                if mode not in possible[i]:
+                    possible[i] += mode
+                if mode in source.certain[i] and mode not in certain[i]:
+                    certain[i] += mode
+        if repeated:
+            marks.repeated[mode] = tuple(order)
+    marks.possible, marks.certain = possible, certain
+    if marks.repeated and not marks.determined:
+        # Резервный проход привязывает ветви к единственному вхождению исходного токена.
+        marks.repeated.clear()
     return marks
 
 
@@ -158,7 +195,7 @@ def module_projections(toks: list[Tok], pre: list[PreprocLine], modes: str, kind
     if not kind.directives or not pre:
         return project_views(toks, pre, modes)
     marks = mark_module(toks, pre, modes, kind)
-    return list(possible_views(toks, marks, modes)) if marks.possible == marks.certain else None
+    return list(possible_views(toks, marks, modes)) if marks.determined else None
 
 
 def project_views(toks: list[Tok], pre: list[PreprocLine], modes: str = ALL_VIEWS, *,
@@ -272,7 +309,9 @@ def possible_views(toks: list[Tok], marks: TokenViews, modes: str) -> Iterator[T
     """Резервные потоки: все возможные ветки в каждом виде и ни одного удалённого токена."""
     groups: dict[tuple[int, ...], str] = {}
     for mode in modes:
-        indices = tuple(i for i, mask in enumerate(marks.possible) if not marks.dead[i] and mode in mask)
+        indices = marks.repeated.get(mode)
+        if indices is None:
+            indices = tuple(i for i, mask in enumerate(marks.possible) if not marks.dead[i] and mode in mask)
         groups[indices] = groups.get(indices, "") + mode
     for indices, views in groups.items():
         yield TokenSlice(views, [toks[i] for i in indices], indices)
