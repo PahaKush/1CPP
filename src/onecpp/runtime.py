@@ -625,8 +625,8 @@ def check_length(n: int | Decimal, what: str) -> None:
         raise EmulatorLimit(f"{what} длиннее {MAX_STRING:,} символов — предел эмулятора".replace(",", " "))
 
 
-def _utf16_length(text: str) -> int:
-    # ВМ уже хранит суррогатные пары. При прямом вызове из Python они могут быть одним символом.
+def utf16_length(text: str) -> int:
+    """Символ вне BMP занимает две единицы UTF-16. В строке ВМ пары уже учтены в len."""
     if text.isascii():
         return len(text)
     return len(text) + sum(1 for _ in _ASTRAL.finditer(text))
@@ -634,10 +634,10 @@ def _utf16_length(text: str) -> int:
 
 def join_limited(parts: Iterable[str], separator: str, what: str) -> str:
     length = 0
-    separator_length = _utf16_length(separator)
+    separator_length = utf16_length(separator)
     out = StringIO()
     for i, part in enumerate(parts):
-        length += _utf16_length(part) + (separator_length if i else 0)
+        length += utf16_length(part) + (separator_length if i else 0)
         check_length(length, what)
         if i and separator:
             out.write(separator)

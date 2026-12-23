@@ -136,6 +136,13 @@ _END = re.compile(r"\s*")
 _READ = "ЗначениеИзСтрокиВнутр"
 
 
+def _valid_field_name(name: str) -> bool:
+    """В потоке имя проверяется целиком по кодам UTF-16. Цифры допускаются только десятичные."""
+    if not name or name[0].isdecimal():
+        return False
+    return all(ord(c) <= 0xFFFF and (c == "_" or c.isalpha() or c.isdecimal()) for c in name)
+
+
 def _read_number(atom: str) -> Decimal:
     match = _NUMBER.fullmatch(atom)
     if match is None:
@@ -299,9 +306,9 @@ class _Reader:
                 value = self.value()
                 self.expect("}")
                 if structure:
-                    if not isinstance(key, str):
-                        raise ValueError
-                    result.insert(key, value)
+                    name = rt.present(key)
+                    if _valid_field_name(name):
+                        result.insert(name, value)
                 else:
                     result.data[rt.map_key(key)] = [key, value]
         self.expect("}")

@@ -12,9 +12,10 @@ from . import nodes as ast
 from . import preproc
 from .ast_utils import check_placement
 from .lexer import EXPRESSION_ONLY_CALLS, date_value
-from .runtime import EmulatorLimit
+from .runtime import EmulatorLimit, utf16_length
 
 _BINARY = {"И": "&&", "Или": "||", "=": "==", "<>": "!="}
+_MAX_FRAGMENT_UNITS = 65_536
 
 
 # Эти два оператора существуют только в BSL фрагмента, вне грамматики 1C++.
@@ -114,10 +115,14 @@ class _Parser(bsl.Parser):
 
 
 def parse_fragment(text: str, *, execute: bool) -> ast.Module:
-    """Разобрать весь текст до исполнения. Для Вычислить создаём единственный неявный возврат."""
-    operation = "Выполнить" if execute else "Вычислить"
-    if len(text) > 65536:
-        raise EmulatorLimit(f"{operation}: длина текста больше 65536")
+    """Лимит в единицах UTF-16 относится ко всему исходному тексту до разбора и отбора веток."""
+    # Уточняем длину, только если результат зависит от числа символов вне BMP.
+    size = len(text)
+    if _MAX_FRAGMENT_UNITS // 2 < size <= _MAX_FRAGMENT_UNITS:
+        size = utf16_length(text)
+    if size > _MAX_FRAGMENT_UNITS:
+        operation = "Выполнить" if execute else "Вычислить"
+        raise EmulatorLimit(f"{operation}: длина текста больше {_MAX_FRAGMENT_UNITS} единиц UTF-16")
     tokens, _, _, marks = bsl.tokenize(text, directive=_Directives() if "#" in text else None)
     if marks or any(t.kind == "dir" for t in tokens):
         raise bsl.BslError("Недопустимая директива в динамическом тексте")

@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
-from .ast_utils import CALLS, LOOPS, byref_cells, chain_head, directive_key, switch_needs_snapshot, walk
+from .ast_utils import CALLS, LOOPS, byref_cells, chain_head, switch_needs_snapshot, walk
 from .context import directives_split
 from .dynamic_bsl import Goto, Label, parse_fragment
 from .errors import CompileError, too_deep
@@ -72,6 +72,7 @@ from .semantic import (
     check_calls,
     check_constructors,
     first_reads,
+    form_side,
     method_table,
     prepare,
     sees_var,
@@ -111,7 +112,7 @@ class MethodInfo:
     entry: int = 0
     exit: int = 0
     locals: list[str] = field(default_factory=list)
-    mod_slots: tuple[int, ...] = ()  # номера ячеек Перем, видимых из Вычислить
+    mod_slots: tuple[int, ...] = ()  # ячейки Перем, видимые методу и его динамическому BSL
     origin: tuple[str, str] | None = None
     is_async: bool = False
 
@@ -263,15 +264,15 @@ class BytecodeCompiler:
 
     # ---------- переменные ----------
 
+    def module_slot(self, key: str) -> int | None:
+        return None if key in self.scope.explicit else self.mod_slots.get(key)
+
     def load_var(self, name: str, comment: str) -> None:
         """В методе имя из Перем модуля — LdModVar, если его не перекрыл параметр
         или локальный Перем. Переменные тела модуля, заведённые присваиванием,
         в методах не видны, как и в 1С."""
-        key = name.lower()
-        in_method = self.scope is not self.module_scope
-        if key not in self.scope.explicit and key in self.mod_slots:
-            # в теле модуля — та же ячейка, а клиентская Перем формы — своя (0&Имя): у серверной может быть то же имя
-            self.emit("LdModVar" if in_method else "LdVar", self.mod_slots[key], comment)
+        if (slot := self.module_slot(name.lower())) is not None:
+            self.emit("LdModVar", slot, comment)
         elif self.is_global(name):
             # Символы, Метаданные… без своей Перем или параметра — свойство глобального контекста, а не переменная:
             # присваивание его не заводит (в 1С — «Поле объекта недоступно для записи»), Перем модуля с таким
@@ -284,9 +285,7 @@ class BytecodeCompiler:
         """Имя — свойство глобального контекста (LdGlb), а не переменная: без своей Перем или параметра, и не Перем
         модуля, видимая в методе."""
         key = name.lower()
-        if key not in self.scope.explicit and key in self.mod_slots:
-            return False
-        return key in GLOBAL_CONTEXT_1C and key not in self.scope.explicit
+        return key in GLOBAL_CONTEXT_1C and key not in self.scope.explicit and key not in self.mod_slots
 
     # ---------- выражения ----------
 
@@ -474,7 +473,7 @@ class BytecodeCompiler:
         param = next((p for p in self.decl.params if p.name.lower() == key), None)
         if param is not None:
             return not param.by_val
-        return key not in self.scope.explicit and key in self.mod_slots
+        return self.module_slot(key) is not None
 
     def stash(self, node: Node, base: str, force: bool = False) -> Node:
         """Вычисляет node один раз в скрытую переменную (для += и Выбор); force — и переменную: её значение сейчас."""
@@ -794,14 +793,12 @@ class BytecodeCompiler:
         kind = {BoolLit: "Истина" if getattr(d, "value", False) else "Ложь", UndefLit: "Неопределено", NullLit: "NULL"}
         return ParamInfo(p.name, p.by_val, None, kind[type(d)])
 
-    def visible_slots(self, m: FuncDecl | None) -> dict[str, int]:
-        """Ячейки Перем модуля, которые видит метод (semantic.sees_var; тело модуля — все): при двух с одним именем
-        (&НаКлиенте и &НаСервере) — серверная, эмулятор выполняет код внешнего соединения."""
+    def visible_slots(self, m: FuncDecl) -> dict[str, int]:
+        """Для метода с доступом к обеим сторонам при совпадении имён выбираем серверную ячейку."""
         out: dict[str, int] = {}
         for client in (False, True):
             for decl, slots in self.module_decls:
-                if (decl.directive is not None and directive_key(decl.directive) == "наклиенте") == client \
-                        and sees_var(decl, m, self.form):
+                if (form_side(decl) == "наклиенте") == client and sees_var(decl, m, self.form):
                     for k, i in slots.items():
                         out.setdefault(k, i)
         return out
@@ -849,7 +846,7 @@ class BytecodeCompiler:
         for decl in module.variables:
             if not guard_active(decl.preproc, VM_SYMBOLS):
                 continue
-            client = self.form and decl.directive is not None and directive_key(decl.directive) == "наклиенте"
+            client = self.form and form_side(decl) == "наклиенте"
             self.module_decls.append((decl, {name.lower(): self.module_scope.get(f"0&{name}" if client else name,
                                                                                 explicit=True)
                                              for name, _ in decl.names}))
@@ -862,7 +859,8 @@ class BytecodeCompiler:
         for decl, info in zip(module.methods, self.methods, strict=True):
             self.compile_method(decl, info)
         self.decl = None
-        self.mod_slots = self.visible_slots(None)
+        # Тело работает в серверном кадре. Его Перем уже в scope, клиентские 0&Имя скрыты.
+        self.mod_slots = {}
         self.scope = self.module_scope
         self.tmp_depth = 0
         main_entry = self.here()
@@ -942,10 +940,10 @@ def compile_expression(text: str, program: Program, method: MethodInfo | None, *
         compiler = _FragmentCompiler()
         names = outer if outer is not None else (method.locals if method else program.main_locals)
         compiler.scope = Scope(names)
-        for i in method.mod_slots if method else range(len(program.main_locals)):
-            name = program.main_locals[i].removeprefix("0&")
-            if not name.startswith("0"):
-                compiler.mod_slots[name.lower()] = i
+        # У тела все открытые имена уже в Scope. Только метод получает доступ к другим ячейкам.
+        if method is not None:
+            for i in method.mod_slots:
+                compiler.mod_slots[program.main_locals[i].removeprefix("0&").lower()] = i
         # Имя компоновщика не является именем BSL. Параметр или Перем перекрывает
         # квалификатор модуля, но собственные методы по-прежнему видны без точки.
         compiler.exports = {n.lower(): {} for n in program.linked_modules
