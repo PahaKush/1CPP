@@ -22,7 +22,7 @@ from .ast_utils import (
     directive_key,
     has_statements,
 )
-from .errors import DYNAMIC_NEW_ARGS, CompileError, line_col, too_deep
+from .errors import DYNAMIC_NEW_ARGS, CompileError, line_col, raise_arity_error, too_deep
 from .lexer import (
     ASYNC_WORDS,
     AWAIT_WORDS,
@@ -96,6 +96,8 @@ KEYWORD_TYPES = frozenset(KEYWORDS.values())
 SOFT_KEYWORDS = frozenset({"SWITCH", "CASE"})
 # Перед границей блока или директивой у голого Возврат / ВызватьИсключение пропущен разделитель.
 STMT_END = frozenset({"SEMI", "RBRACE", "EOF", "PREPROC"})
+UNMATCHED_REGION = ("#КонецОбласти без #Область в этом блоке: область должна начинаться и кончаться в "
+                    "одном блоке { … } (и в одной ветке #Если)")
 # С чего начинается операнд Ждать. Вне async fn Ждать — имя, как в 1С; внутри — только оператор (check_await_names)
 EXPR_START = frozenset({"NUMBER", "STRING", "ISTRING", "DATE", "IDENT", "TRUE", "FALSE", "UNDEF", "NULL", "NEW",
                         "LPAREN", "LBRACE", "OP_NOT", *SOFT_KEYWORDS})
@@ -110,8 +112,7 @@ def check_regions(stmts: list) -> None:
             if s.name is not None:
                 stack.append(s)
             elif not stack:
-                raise CompileError("#КонецОбласти без #Область в этом блоке: область должна начинаться и кончаться в "
-                                   "одном блоке { … } (и в одной ветке #Если)", s.line, s.col)
+                raise CompileError(UNMATCHED_REGION, s.line, s.col)
             else:
                 stack.pop()
     if stack:
@@ -121,10 +122,10 @@ def check_regions(stmts: list) -> None:
 
 
 class Parser:
-    def __init__(self, tokens: list[Token], code: str = "", comments: list | None = None):
+    def __init__(self, tokens: list[Token], code: str = "", comments: list | None = None, *, normalized=False):
         self.tokens = tokens
         self.pos = 0
-        self.code = normalize_source(code)
+        self.code = code if normalized else normalize_source(code)
         self.comments = comments  # комментарии из выражений внутри $"…{}" (для «// 1cpp-ignore»)
         self.in_method = False
         self.in_async = False
@@ -242,9 +243,7 @@ class Parser:
                 if guard:
                     raise self.error("#КонецОбласти здесь закрыл бы область, открытую снаружи #Если: области и #Если "
                                      "вокруг методов должны быть вложены, а не пересекаться", tok)
-                self.eat()
-                body.append(self.at(RegionMark(None), tok))
-                return
+                raise self.error(UNMATCHED_REGION, tok)
             if guard or self.preproc_holds_methods(any(not isinstance(s, RegionMark) for s in body)):
                 if kind == "region":
                     self.parse_region_methods(variables, methods, body, guard)
@@ -455,6 +454,7 @@ class Parser:
         extension = None
         extension_line = extension_col = 0
         directive = None
+        duplicate = None
         directive_line = directive_col = 0
         word = "Устарела"
         while self.cur().type == "ANNOTATION":
@@ -477,11 +477,8 @@ class Parser:
                 continue
             if name.lower() in COMPILE_DIRECTIVES:
                 if directive is not None:
-                    k = 0
-                    while self.peek(k).type == "ANNOTATION":
-                        k += 1
-                    what = "Перем" if self.peek(k).type == "VAR" else "метода"
-                    raise self.error(f"У {what} уже есть директива &{directive}", tok)
+                    duplicate = duplicate or tok
+                    continue
                 directive = COMPILE_DIRECTIVES[name.lower()]
                 directive_line, directive_col = tok.line, tok.col
                 continue
@@ -498,6 +495,9 @@ class Parser:
                 text = text_tok.value.strip()
                 text_line = text_tok.line + text_tok.value.count("\n", 0, text_tok.value.find(text))
             deprecated, word = text, DEPRECATED_WORDS[name.lower()]
+        if duplicate:
+            what = "Перем" if self.cur().type == "VAR" else "метода"
+            raise self.error(f"У {what} уже есть директива &{directive}", duplicate)
         if self.cur().type == "PREPROC":
             raise self.error("Аннотация должна стоять непосредственно перед объявлением. "
                              "Перенесите её внутрь #Область или в каждую ветку #Если", head)
@@ -643,13 +643,12 @@ class Parser:
                     # При повторном разборе выражения не дублировать комментарии из интерполяции.
                     start, n_comments = self.pos, len(self.comments or ())
                     args = self.parse_args()
-                    if len(args) != 1 or isinstance(args[0], SkippedArg):
-                        if not args or isinstance(args[0], SkippedArg):
-                            raise self.error("ВызватьИсключение(…): первый аргумент — текст ошибки, его не пропускают",
-                                             tok)
-                        if len(args) > 5:  # Текст, Категория, КодОшибки, ДополнительныеСведения, Причина
-                            raise self.error("Слишком много фактических параметров: у ВызватьИсключение(…) их не "
-                                             "больше 5", tok)
+                    if message := raise_arity_error(len(args)):
+                        raise self.error(message, tok)
+                    if isinstance(args[0], SkippedArg):
+                        raise self.error("ВызватьИсключение(…): первый аргумент — текст ошибки, его не пропускают",
+                                         tok)
+                    if len(args) != 1:
                         self.end_stmt()
                         return self.at(ThrowStmt(None, args), tok)
                     self.pos = start
@@ -1052,7 +1051,9 @@ class Parser:
             # Комментарии внутри {} тоже собираются: «// 1cpp-ignore» в многострочном выражении интерполяции.
             tokens = tokenize(src, base_pos=offset, full_code=full, comments=self.comments)
             # У вложенного выражения те же правила разбора и тот же метод, включая async.
-            sub = type(self)(tokens, full, self.comments)
+            if tokens[0].type == "EOF":
+                raise CompileError("Пустое выражение {} в интерполированной строке", *line_col(full, offset - 1))
+            sub = type(self)(tokens, full, self.comments, normalized=True)
             sub.in_method, sub.in_async = self.in_method, self.in_async
             expr = sub.parse_expr()
             if sub.cur().type != "EOF":
@@ -1112,7 +1113,7 @@ def suppressions(comments: list, code: str, annotations: set[int] | frozenset = 
             notes.append((line, col, set(), [m.group(1)], line in preproc))
             continue
         rest = m.group(2).strip()
-        dash = re.search(r"[—–]|(?:^|\s)-(?:\s|$)", rest)
+        dash = re.search(r"[—–]|(?:^|\s)--?(?:\s|$)", rest)
         words = [w for w in re.split(r"[\s,;]+", rest[: dash.start()] if dash else rest) if w]
         codes = {w for w in words if re.fullmatch(r"[EWIB]\d{3}", w)}  # B — bslcheck в onecpp check (B005, B006)
         bad = [w for w in words if w not in codes]
@@ -1124,7 +1125,7 @@ def suppressions(comments: list, code: str, annotations: set[int] | frozenset = 
             continue
         if m.group(1) == "1cpp-ignore-file":
             target = 0
-        elif lines[line - 1][: col - 1].strip():
+        elif line not in annotations and lines[line - 1][: col - 1].strip():
             target = line  # комментарий в конце строки кода
         else:
             target = line + 1
@@ -1148,12 +1149,14 @@ def parse(code: str) -> Module:
     except RecursionError:
         # $"{$"{…}"}" и скобки в условии #Если тысячами — разбор вложенного в лексере
         raise too_deep(1, 1) from None
-    parser = Parser(tokens, code, comments)
+    parser = Parser(tokens, code, comments, normalized=True)
     try:
         module = parser.parse_module()
     except RecursionError:
         tok = parser.cur()  # где разбор был, когда кончился стек
         raise too_deep(tok.line, tok.col) from None
+    # Комментарии из подстановок добавлены при разборе выражений после внешних.
+    comments.sort()
     preproc = {t.line for t in parser.tokens if t.type == "PREPROC"}
     module.suppress, module.ignore_notes = suppressions(comments, code, annotation_lines(parser.tokens), preproc)
     in_docs = method_docs(module, comments, code)
@@ -1163,8 +1166,8 @@ def parse(code: str) -> Module:
     module.header = [text for line, _, text in comments
                      if line < first and line not in in_docs and not IGNORE_RE.match(text)]
     lines = code.split("\n")
-    module.comments = sorted((line, text, not lines[line - 1][: col - 1].strip()) for line, col, text in comments
-                             if line >= first and line not in in_docs and not IGNORE_RE.match(text))
+    module.comments = [(line, text, not lines[line - 1][: col - 1].strip()) for line, col, text in comments
+                       if line >= first and line not in in_docs and not IGNORE_RE.match(text)]
     return module
 
 

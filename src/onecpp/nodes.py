@@ -319,8 +319,7 @@ class FuncDecl(Node):
     # как в БСП; по нему подсказки Конфигуратора и EDT и ссылки «см.»
     doc: list = field(default_factory=list, compare=False, repr=False)
     doc_lines: tuple[int, ...] = field(default=(), kw_only=True, compare=False, repr=False)
-    # Строка первой аннотации (&НаКлиенте, &Устарела) — описание метода ищется над ней; 0 — аннотаций нет (строка line).
-    # Полем, а не атрибутом: replace() (lowering.lower, transform) атрибут потерял бы
+    # Строка первой аннотации или 0. Строки описания над аннотациями и заголовком хранятся в doc_lines.
     head_line: int = field(default=0, compare=False, repr=False)
     directive_line: int = field(default=0, compare=False, repr=False)
     directive_col: int = field(default=0, kw_only=True, compare=False, repr=False)

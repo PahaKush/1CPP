@@ -287,18 +287,19 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
 
 
 def check_await_names(m: FuncDecl) -> None:
-    named: list[tuple[str, Node]] = [(p.name, p) for p in m.params]
+    named = [(p.name, (p.line, p.col)) for p in m.params]
     for n in walk(m.body):
         if isinstance(n, VarDecl):
-            named += [(name, n) for name, _ in n.names]
+            named.extend((name, n.name_positions[i] if i < len(n.name_positions) else (n.line, n.col))
+                         for i, (name, _) in enumerate(n.names))
         elif isinstance(n, VarRef):
-            named.append((n.name, n))
+            named.append((n.name, (n.line, n.col)))
         elif isinstance(n, ForEachStmt):
-            named.append((n.var, n))
+            named.append((n.var, (n.line, n.col)))
     for name, at in named:
         if name.lower() in AWAIT_WORDS:
             raise CompileError(f"{name} в async fn — оператор, не имя: 1С такой метод не компилирует («Ожидается "
-                               f"выражение»); переименуйте", at.line, at.col)
+                               f"выражение»); переименуйте", *at)
 
 
 def check_constructors(module: Module) -> None:
