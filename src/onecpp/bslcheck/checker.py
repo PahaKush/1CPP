@@ -33,9 +33,7 @@ from ..context import (
     ALL_MODES,
     ALL_VIEWS,
     BSL_CONTEXTS,
-    COMMAND_REMOTE_CLIENTS,
     DEFAULT_METHOD_DIRECTIVES,
-    FORM_REMOTE_CLIENTS,
     NO_CONTEXT_DIRECTIVES,
     U_SIDES,
     ModuleContext,
@@ -45,6 +43,7 @@ from ..context import (
     header_scopes,
     method_views,
     module_var_views,
+    remote_clients,
     remote_symbols,
     server_header_visible,
 )
@@ -58,6 +57,7 @@ from ..platform_data import (
     THIS_OBJECT,
     available_in,
     common_value_modes,
+    extra_declaration_conflict,
     listed_in,
     module_var_conflict,
     platform_context,
@@ -377,7 +377,7 @@ def _remote_headers(toks, pre, kind, modes, slices):
     """Заголовки, видимые клиенту после препроцессора. Тела в этих проекциях не проверяем."""
     if not kind.directives:
         return None, None
-    servers = COMMAND_REMOTE_CLIENTS if kind.command else FORM_REMOTE_CLIENTS
+    servers = remote_clients(kind.command)
     symbols = {k: remote_symbols(kind.command, k) for k, (clients, shared) in servers.items()
                if k in modes and _masks_meet(modes, clients + shared)}
     if not symbols:
@@ -502,13 +502,13 @@ class _TokenFacts:
         shared = "".join(k for k in body_views if sides[k] in NO_CONTEXT_DIRECTIVES)
         local = _LocalMethod(body_views, shared, signature) if signature else None
         self.methods[name] = None if name in self.methods else local
-        if kind.directives and not kind.command:
-            for server in FORM_REMOTE_CLIENTS:
-                if server in body_views and server_header_visible(sides[server], command=False):
+        if kind.directives:
+            for server in remote_clients(kind.command):
+                if server in body_views and server_header_visible(sides[server], command=kind.command):
                     key = (server, name)
                     self.remote[key] = None if key in self.remote else local
 
-    def visible_signatures(self, name, i, current):
+    def visible_signatures(self, name, i, current, command):
         """Для каждого вида сначала ищем свой метод, затем серверный. Остаток проверит платформа."""
         method = self.method_of[i]
         shared = self.without_module_vars.get(method, ())
@@ -520,7 +520,7 @@ class _TokenFacts:
                 signatures.append(local.signature)
                 current = uncovered
         if current and self.remote and method not in self.with_both_sides:
-            for server, (clients, no_context) in FORM_REMOTE_CLIENTS.items():
+            for server, (clients, no_context) in remote_clients(command).items():
                 remote = self.remote.get((server, name))
                 if remote is None:
                     continue
@@ -721,9 +721,8 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                     active = "".join(c for c in scope_views if c in mask)
                     by_side.update(active)
                     by_branch.update(c for c in module_views if c in mask)
-                    # Дополнительные синтаксические проекции не подтверждают доступность имени.
                     known = kind.modes is not None or kind.contexts is not None
-                    modes = _declaration_modes(ALL_MODES, active) if known else None
+                    modes = active if known else None
                     if active and module_var_conflict(toks[j].low, modes, kind.attrs, kind.directives,
                                                       kind.object_properties_known, object_module=kind.object_module):
                         facts.conflicts.add(j)
@@ -999,7 +998,7 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
         if own and (facts.methods[t.low] is None or not current or facts.method_of[i] in facts.with_both_sides):
             return
         if current and (own or facts.remote):
-            signatures, current = facts.visible_signatures(t.low, i, current)
+            signatures, current = facts.visible_signatures(t.low, i, current, kind.command)
             for signature in signatures:
                 _signature_rule(add, t, i, signature, facts.stmt_start[i], toks, facts.groups[i + 1])
             if not current:
@@ -1107,11 +1106,10 @@ def _method_name_rule(t: Tok, func: bool, where: str | None, header_views: str |
     info = ctx_data.methods.get(t.low)
     if info is None or not where or t.low not in signatures:
         return None
-    available = info[1]
     where = "".join("U" if k in U_SIDES else k for k in where)
     # толстый клиент обычного приложения не проверяется (как у _context_rule)
     clash = "".join(c for c in where if c != "K" and (
-        listed_in(available, c) or not available and c in CONTEXTS))
+        listed_in(info[1], c) or not info[1] and c in CONTEXTS or extra_declaration_conflict(info[0], c)))
     if not clash:
         return None
     return (f"«{t.text}» — метод глобального контекста в «{_ctx_text(clash, syntax=True)}», своим методом там так назвать нельзя — "

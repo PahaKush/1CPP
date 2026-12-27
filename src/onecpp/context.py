@@ -346,7 +346,12 @@ def header_scopes(sides: dict[str, str | None], kind: ModuleKind) -> set[tuple[s
 # Клиенты серверного заголовка при вызове из формы с контекстом и без него.
 # В мобильном приложении только вызов с контекстом использует МобильноеПриложениеСервер.
 FORM_REMOTE_CLIENTS = {"S": ("TWcM", "TWcMA"), "B": ("A", "")}
-COMMAND_REMOTE_CLIENTS = {"S": ("TW", "")}
+COMMAND_REMOTE_CLIENTS = {"S": ("TWcMA", "")}
+
+
+def remote_clients(command: bool) -> dict[str, tuple[str, str]]:
+    """У команды все клиенты видят один и тот же заголовок без символов сервера."""
+    return COMMAND_REMOTE_CLIENTS if command else FORM_REMOTE_CLIENTS
 
 
 def remote_symbols(command: bool, server: str = "S") -> frozenset[str]:

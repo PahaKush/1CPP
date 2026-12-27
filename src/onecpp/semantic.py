@@ -20,10 +20,8 @@ from .ast_utils import same as same
 from .ast_utils import transform as transform
 from .context import (
     CHECK_MODES,
-    COMMAND_REMOTE_CLIENTS,
-    FORM_REMOTE_CLIENTS,
+    FORM_CLIENT_SIDES,
     NO_CONTEXT_DIRECTIVES,
-    VIEW_SYMBOLS,
     ModuleContext,
     directive_compiled,
     directives_split,
@@ -31,7 +29,7 @@ from .context import (
     header_scopes,
     inferred_form_views,
     method_views,
-    module_var_views,
+    remote_clients,
     remote_symbols,
     server_header_visible,
 )
@@ -62,6 +60,7 @@ from .platform_data import (
     GLOBAL_FUNCTION_NAMES_1C,
     THIS_OBJECT,
     available_in,
+    extra_declaration_conflict,
     module_var_conflict,
     platform_context,
     platform_signature,
@@ -191,8 +190,9 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
     с именем переменной модуля допустим — он её перекрывает. Делят ли директивы Перем по сторонам — по описателю
     (directives_split: форма и команда — да, модуль объекта — нет), без него — по директивам в тексте."""
 
-    if context is not None:
-        if context.module_kind().methods_only:
+    kind = context.module_kind() if context is not None else None
+    if kind is not None:
+        if kind.methods_only:
             check_methods_only(module, context)
         if (context.form or context.kind in ("Form", "CommandModule")) and "S" in context.modes:
             check_client_headers(module, context)
@@ -210,7 +210,8 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
     # и в непересекающихся ветках препроцессора.
     declared: dict[str, list[VarDecl]] = {}
     form = directives_split(module, context)
-    kinds = method_modes(module, None, context, form) if context is not None else []
+    syntax = context.syntax_context() if context is not None else None
+    kinds = syntax.active_views() if syntax is not None else []
     viewed: dict[str, set[str]] = {}
 
     def side(d: VarDecl) -> str | None:
@@ -218,12 +219,9 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
 
     for d in module.variables:
         modes = None
-        if context is not None:
+        if kind is not None:
             modes = "".join(k for k, symbols in kinds if guard_active(d.preproc, symbols))
-            if form:
-                modes = module_var_views(side(d), modes, form_declaration=True)
-            else:
-                modes = method_views(side(d), modes, False)
+            modes = kind.variable_views(side(d), modes)
             for name, _ in d.names:
                 seen = viewed.setdefault(name.lower(), set())
                 if not seen.isdisjoint(modes):
@@ -264,15 +262,19 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
         if m.is_async:
             check_await_names(m)
         key = m.name.lower()
-        if builtin_arity(key) is not None or key in GLOBAL_PROCEDURES or key in GLOBAL_FUNCTION_NAMES_1C:
-            if context is not None:
-                if not context.active_views(m):
-                    continue
-                if key not in EXPRESSION_ONLY_CALLS:
-                    info = platform_context().methods.get(key)
-                    if not any(info is None or available_in(info[1], k)
-                               for k, _ in method_modes(module, m, context, form)):
-                        continue
+        conflict = builtin_arity(key) is not None or key in GLOBAL_PROCEDURES or key in GLOBAL_FUNCTION_NAMES_1C
+        if syntax is not None:
+            info = platform_context().methods.get(key)
+            if not conflict and info is None:
+                continue
+            if key in EXPRESSION_ONLY_CALLS:
+                conflict = conflict and bool(syntax.active_views(m))
+            else:
+                active = method_modes(module, m, syntax, form)
+                base = conflict and any(k in CHECK_MODES and (info is None or available_in(info[1], k))
+                                        for k, _ in active)
+                conflict = base or info is not None and any(extra_declaration_conflict(info[0], k) for k, _ in active)
+        if conflict:
             raise CompileError(
                 f"{m.name} — функция глобального контекста 1С, свой метод так назвать нельзя (в 1С — «Ожидается "
                 f"имя функции» или «Процедура или функция с указанным именем уже определена»)",
@@ -769,8 +771,7 @@ def method_callable_modes(m: FuncDecl, context: ModuleContext, split: bool, *, s
         for command in kinds:
             if not server_header_visible(side, command=command):
                 continue
-            servers = COMMAND_REMOTE_CLIENTS if command else FORM_REMOTE_CLIENTS
-            for server, (clients, no_context) in servers.items():
+            for server, (clients, no_context) in remote_clients(command).items():
                 if server in context.modes and guard_active(m.preproc, remote_symbols(command, server)):
                     modes.update(k for k in (no_context if shared else clients) if k in context.modes)
     return modes
@@ -784,8 +785,7 @@ def _callable_variants(variants: list[FuncDecl], context: ModuleContext, split: 
             side = form_side(m)
             if side in NO_CONTEXT_DIRECTIVES:
                 # Первое объявление в ветке команды может скрыть серверный вызов из клиента.
-                hidden_client_modes.update(k for k in context.modes
-                                           if k in "TW" and guard_active(m.preproc, VIEW_SYMBOLS[k]))
+                hidden_client_modes.update(k for k, _ in context.active_views(m) if k in FORM_CLIENT_SIDES)
             elif side == "насервере":
                 modes -= hidden_client_modes
         yield m, modes

@@ -73,6 +73,19 @@ WEB_UNAVAILABLE_MEASURED = frozenset({
 })
 MEASURED_METHOD_CONTEXT = {"получитьобщуюформу": "SKX"}
 
+# /CheckConfig 8.3.27.2342, конфликты объявлений в дополнительных проекциях.
+# Обе стороны U видят также серверные имена. Не расширяет доступность при чтении.
+_EXTRA_DECLARATIONS = {
+    "сообщить": "UMAB", "стрдлина": "UMAB", "символы": "UMAB",
+    "справочники": "UB", "документы": "UB", "данныеформывзначение": "UB",
+    "метаданные": "UB", "обходрезультатазапроса": "UB",
+    "кодвозвратадиалога": "UMA", "режимдиалогавопрос": "UMA", "параметрзапуска": "UMA", "показатьвопрос": "UMA",
+}
+
+
+def extra_declaration_conflict(ru: str, mode: str) -> bool:
+    return ("U" if mode in ("c", "s") else mode) in _EXTRA_DECLARATIONS.get(ru.lower(), "")
+
 
 @lru_cache(maxsize=1)
 def platform_members() -> dict[str, TypeMembers]:
@@ -217,7 +230,8 @@ def module_var_conflict(name: str, modes: str | None, attrs: frozenset[str], for
     if not modes:
         return None
     info = platform_context().values.get(key)
-    if (info and any(platform_value_available(key, info[-1], mode) for mode in modes)
+    if (info and any(platform_value_available(key, info[-1], mode) or extra_declaration_conflict(info[0], mode)
+                     for mode in modes)
             or not info and key in GLOBAL_CONTEXT_1C):
         return "свойство глобального контекста 1С"
     # O объединяет разные виды объектов. Например, у внешней обработки нет Ссылка.

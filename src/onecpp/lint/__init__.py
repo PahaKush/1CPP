@@ -119,11 +119,12 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
     kind = (config.module_kind() if config is not None else context if isinstance(context, ModuleKind)
             else context_kind(context) if context else UNKNOWN)
     if transpiled is None:
-        if config is None and kind.command:
-            config = standalone_context("command")
-        module = prepare(module, config, extern=extern)
+        # Синтетический контекст нужен для генерации команды. Сам по себе он
+        # не означает, что вызывающий уже проверил чтения имён через E100/W100.
+        generation = standalone_context("command") if config is None and kind.command else config
+        module = prepare(module, generation, extern=extern)
         # вид модуля без описателя — по --context, как у onecpp bsl --context: делят ли директивы клиент и сервер
-        t = BSLTranspiler(context=config, form=None if config is not None or kind is UNKNOWN else kind.directives)
+        t = BSLTranspiler(context=generation, form=None if generation is not None or kind is UNKNOWN else kind.directives)
         transpiled = (t, t.transpile(module))
     if isinstance(module, Prepared):
         if config is module.context:

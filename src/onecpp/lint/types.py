@@ -239,7 +239,7 @@ class Types:
             hidden.update(cell.name.lower() for call in scope.nodes if isinstance(call, (FuncCall, MethodCall))
                           for arg in written_arguments(call, self.variants) for cell in byref_cells(arg)
                           if isinstance(cell, VarRef))
-            modes = method_modes(self.module, scope.method, ctx, ctx.form, for_checks=False)
+            modes = method_modes(self.module, scope.method, ctx, ctx.directives_split, for_checks=False)
             self.external_types.update(metadata_results(scope.body, scope.nodes, ctx, shadow,
                                                         "".join(k for k, _ in modes), self.variants, local=scope.declared))
             for n in scope.nodes:
