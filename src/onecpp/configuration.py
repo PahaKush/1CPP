@@ -179,21 +179,24 @@ def _child(node, name: str):
     return next((child for child in node if _local(child) == name), None)
 
 
-def _object_names(path: Path) -> frozenset[str]:
-    """Реквизиты (у задач — и адресации, у планов счетов — и признаки учёта) и табличные части; не колонки и команды."""
+def _child_names(path: Path, tags: tuple[str, ...], owner: str | None = None) -> Iterator[str]:
+    """Имена непосредственных дочерних объектов с исходным написанием в выгрузке."""
     root = _xml_root(path)
-    if root is None or not len(root):
-        return frozenset()
+    if root is None or not len(root) or owner and _local(root[0]) != owner:
+        return
     children = _child(root[0], "ChildObjects")
-    out = set()
     for item in (children if children is not None else []):
-        if _local(item) not in ("Attribute", "TabularSection", "AddressingAttribute", "AccountingFlag"):
+        if _local(item) not in tags:
             continue
         properties = _child(item, "Properties")
         name = _child(properties, "Name") if properties is not None else None
         if name is not None and name.text and name.text.strip():
-            out.add(name.text.strip().lower())
-    return frozenset(out)
+            yield name.text.strip()
+
+
+def _object_names(path: Path) -> frozenset[str]:
+    tags = ("Attribute", "TabularSection", "AddressingAttribute", "AccountingFlag")
+    return frozenset(name.lower() for name in _child_names(path, tags))
 
 
 _XML_SCALARS = {"xs:string": "Строка", "xs:decimal": "Число", "xs:boolean": "Булево", "xs:datetime": "Дата"}
@@ -217,19 +220,6 @@ def _attribute_types(path: Path) -> dict[str, str]:
         elif key.startswith(("cfg:catalogref.", "cfg:documentref.")):
             out[name] = key[4:]
     return out
-
-
-def _enum_values(path: Path) -> frozenset[str]:
-    """Значения перечисления из XML объекта (ChildObjects/EnumValue)."""
-    root = _xml_root(path)
-    children = _child(root[0], "ChildObjects") if root is not None and len(root) else None
-    out = set()
-    for item in (children if children is not None else []):
-        properties = _child(item, "Properties") if _local(item) == "EnumValue" else None
-        name = _child(properties, "Name") if properties is not None else None
-        if name is not None and name.text and name.text.strip():
-            out.add(name.text.strip().lower())
-    return frozenset(out)
 
 
 def _form_data(root) -> tuple[frozenset[str], frozenset[str]]:
@@ -620,7 +610,7 @@ def metadata_member(cfg: Configuration, base: str, key: str, count: int | None, 
     if folder not in ("Catalogs", "Documents") or not name:
         return None
     stem = _metadata_objects(cfg.path, folder)[0].get(name)
-    if not stem or any(name in _metadata_objects(path, folder)[0] for path in cfg.extensions):
+    if not stem or any(_metadata_paths(cfg.extensions, folder, name, directories=True)):
         return None
     prefix = FAMILIES[folder].en.lower()
     if kind == prefix + "ref" and count == 0 and key in ("пустая", "isempty"):
@@ -937,9 +927,9 @@ def _accounting_without_dimensions(roots: tuple[Path, ...], name: str) -> bool:
 
 @lru_cache(maxsize=4096)
 def _manager_members(path: Path) -> frozenset[str]:
-    folder = path.parent.name
+    folder = _GROUPS_BY_NAME.get(path.parent.name.lower(), path.parent.name)
     if folder == "Enums":
-        return _enum_values(path.with_suffix(".xml"))
+        return frozenset(n.lower() for n in _child_names(path.with_suffix(".xml"), ("EnumValue",)))
     if folder in PREDEFINED_FOLDERS:
         return _xml_names(_xml_root(path / "Ext" / "Predefined.xml"))
     return MANAGER_PROPERTIES.get(folder, frozenset())
@@ -1137,9 +1127,9 @@ def module_own(
         if extension is not None:
             own |= _object_names(extension.with_suffix(".xml"))
     elif kind == "ManagerModule":
-        own |= _xml_names(_xml_root(folder / "Ext" / "Predefined.xml"))
-        if group == "enums":  # значения перечисления — свойства его менеджера: Добавить(АктВыполненныхРабот)
-            own |= _enum_values(folder.parent / f"{folder.name}.xml")
+        own |= _manager_members(folder)
+        if extension is not None:
+            own |= _manager_members(extension)
     elif kind == "ServiceModule":
         # операции веб-сервиса, методы HTTP-сервиса — их вызывает платформа со своими параметрами; у WebSocket-клиента
         # — события его модуля
@@ -1267,8 +1257,18 @@ def _module_folders(roots: tuple[Path, ...], kind: str, rel: Path) -> Iterator[P
     group, name, *child = rel.parts
     paths = _metadata_paths(roots, group, name, directories=True)
     if child:
-        group, name = child
-        paths = _metadata_paths(tuple(paths), group, name, directories=True)
+        for parent in paths:
+            found = next(_module_folders((parent,), kind, Path(*child)), None)
+            if found is not None:
+                yield found
+            elif kind == "CommandModule" and child[0] == "Commands" and group in FAMILIES:
+                # У первой команды может быть только запись в ChildObjects владельца.
+                names = _child_names(parent.with_suffix(".xml"), ("Command",), FAMILIES[group].en)
+                for actual in names:
+                    if actual.lower() == child[1].lower():
+                        yield parent / "Commands" / actual
+                        break
+        return
     family = FAMILIES.get(group)
     if family and kind.removesuffix("Module") in family.suffixes:
         tag = family.en
@@ -1351,9 +1351,9 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
             if bsl_path is None:
                 raise ValueError(f"{stem}: в выгрузке {cfg.path} нет {rel.as_posix()}")
             folder = _extension_folder(bsl_path, kind, rel, cfg)
-        elif bsl_path is not None and kind in ("ObjectModule", "Form"):
+        elif bsl_path is not None and kind in ("ObjectModule", "Form", "ManagerModule"):
             source = _extension_folder(bsl_path, kind, rel, cfg)
-            if source != folder and (kind == "Form" or source.with_suffix(".xml").is_file()):
+            if source != folder and (kind != "ObjectModule" or source.with_suffix(".xml").is_file()):
                 extension = source
         kind_modes = KIND_MODES[kind]
         form = kind == "Form"

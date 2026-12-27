@@ -16,7 +16,7 @@ from .ast_utils import transform, walk
 from .configuration import standalone_context
 from .context import ModuleContext
 from .errors import CompileError, too_deep
-from .lexer import normalize_newlines, read_source
+from .lexer import normalize_newlines, read_source, tokenize
 from .lint import config_errors, configuration_warnings, lint, platform_rules
 from .lint.style import style_warnings
 from .lowering import lower
@@ -31,7 +31,7 @@ from .nodes import (
     Node,
     VarRef,
 )
-from .parser import parse
+from .parser import Parser, parse
 from .preproc import OSCRIPT_SYMBOLS, VM_SYMBOLS, Block, Region, guard_active, guard_text
 from .semantic import (
     Prepared,
@@ -92,7 +92,7 @@ class Linked:
         if not self.names:
             return text
         mods = "|".join(re.escape(n) for n in sorted(self.names, key=len, reverse=True))
-        return re.sub(rf"(?<!\w)({mods}){SEPARATOR}(?=\w)", r"\1.", text)
+        return re.sub(rf"(?<!\w)({mods}){SEPARATOR}(?=\w)", r"\1.", text, flags=re.I)
 
     def qualified(self, module: str, method: str) -> str:
         """Имя метода в склеенном модуле: Модуль__Метод (как объявлен, с регистром объявления)."""
@@ -118,7 +118,8 @@ def local_names(m: FuncDecl) -> set[str]:
 def _position_fields(cls: type[Node]) -> tuple[str, ...]:
     """Дополнительные координаты узла. *_line — строка, *_position — пара (строка, колонка),
     множественное число — кортеж таких значений. Общие line и ends есть у всех узлов."""
-    return tuple(f.name for f in fields(cls) if f.name.endswith(("_line", "_lines", "_position", "_positions")))
+    return tuple(f.name for f in fields(cls)
+                 if f.name == "comment_end" or f.name.endswith(("_line", "_lines", "_position", "_positions")))
 
 
 def _shift_lines(tree: FuncDecl, offset: int, blocks: dict[Block | Region, Block | Region]):
@@ -186,6 +187,15 @@ def _module_sites(module: Module, ctx: ModuleContext | None, modules: set[str], 
     return sites, visible
 
 
+def _check_module_name(name: str) -> None:
+    try:
+        word = Parser(tokenize(name)).ident()
+    except CompileError:
+        word = None
+    if word is None or word.value != name:
+        raise LinkError(name, f"Недопустимое имя общего модуля «{name}»: нужен идентификатор 1C++")
+
+
 def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = False,
          context_for: Callable[[str, Module], ModuleContext | None] | None = None) -> Linked:
     """{имя общего модуля: исходник 1C++} -> склеенный модуль. Ошибка — LinkError с именем модуля.
@@ -209,6 +219,8 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
         try:
             module = parse(sources[name])
             ctx = context_for(name, module) if for_check and context_for is not None else None
+            if ctx is None or ctx.kind in ("", "Common"):
+                _check_module_name(name)
             check_declarations(module, ctx)
             if ctx is None or ctx.kind not in ("Common", "CommandModule"):
                 check_methods_only(module, ctx)
