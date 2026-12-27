@@ -81,6 +81,15 @@ def directed_syntax_modes(modes: str) -> str:
     return modes + "".join(k for k in extra if k not in modes)
 
 
+def syntax_modes(modes: str, kind: str, split: bool) -> str:
+    """Виды разбора до разделения управляемого толстого клиента на стороны."""
+    if split:
+        return directed_syntax_modes(modes)
+    if kind == "Common":
+        return modes + "".join(k for k in extra_common_views(modes) if k not in modes)
+    return modes
+
+
 def bsl_contexts(modes: str) -> str:
     """Виды компиляции (буквы CHECK_MODES) -> контексты bslcheck (без веб-клиента)."""
     return "".join(c for c in BSL_CONTEXTS if c in modes)
@@ -141,11 +150,7 @@ class ModuleKind:
                    split: bool, catalog_manager: bool = False, object_properties_known: bool = False,
                    manager_methods_only: bool = False, global_common: bool | None = None) -> ModuleKind:
         """Из описания модуля выгрузки или явного контекста в режимы синтаксической проверки BSL."""
-        syntax = modes
-        if split:
-            syntax = directed_syntax_modes(modes)
-        elif kind == "Common":
-            syntax += "".join(k for k in extra_common_views(modes) if k not in modes)
+        syntax = syntax_modes(modes, kind, split)
         return cls(bsl_contexts(modes) or None, split, "S" if split else None, own, attrs,
                    common=kind == "Common", modes=syntax, command=kind == "CommandModule",
                    catalog_manager=catalog_manager, object_module=kind == "ObjectModule",
@@ -260,7 +265,7 @@ class ModuleContext:
         if m is None:
             return self.outer_names
         own = self.own_for(m)
-        if not self.app_vars:
+        if not self.app_vars and not self.app_var_modes:
             return own
         views = method_views(m.directive, self.modes, self.directives_split, command=self.is_command)
         active = {k for k, _ in self.active_views(m) if k in views}
@@ -270,6 +275,9 @@ class ModuleContext:
         """Экспортные переменные приложения, доступные хотя бы в одном из видов тела."""
         if not self.app_var_modes:
             return self.app_vars
+        # Обе стороны формы и команды используют один модуль приложения в U.
+        if not active.isdisjoint(U_SIDES):
+            active = active | {"U"}
         return frozenset(n for n, modes in self.app_var_modes.items() if not active.isdisjoint(modes))
 
     @property

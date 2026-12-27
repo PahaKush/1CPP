@@ -41,7 +41,10 @@ def member_type(expr, types: dict[str, str | None], returns, active: str, extern
 
 def _result_type(body, outer):
     """Все пути возвращают результат одного конструктора. Неполная ветка оставляет тип неизвестным."""
-    pending = [body]
+    start = 0
+    while start < len(body) and isinstance(body[start], bsl_parser.Var):
+        start += 1
+    pending = [body[start:] if start else body]
     found = set()
     while pending:
         block = pending.pop()

@@ -238,7 +238,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
                 if not active:
                     continue
         local = {name.lower() for item in body if isinstance(item, bsl_parser.Var) for name, _ in item.names}
-        if config is not None and config.app_vars:
+        if config is not None:
             params.update(config.app_vars_for(set(active)) - local)
         if not kind.directives or side not in NO_CONTEXT_DIRECTIVES:
             visible = {name for name, scopes in module_vars.items()
@@ -246,6 +246,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
             params.update((visible | kind.attrs) - local)
         types: dict[str, str | None] = {}
         nodes = list(bsl_parser.nodes(body))
+        by_value = {p.name.lower() for p in method.params if p.by_val} if method else set()
         external = {}
         if qualified:
             # В справочнике экспорта известны только виды полной проверки конфигурации.
@@ -253,7 +254,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
             shadow = {p.name.lower() for p in method.params} if method else set()
             shadow.update(module_vars)
             shadow.update(local)
-            external.update(metadata_results(body, nodes, config, shadow, checked, own, local=local))
+            external.update(metadata_results(body, nodes, config, shadow, checked, own, local=local | by_value))
             hidden = params | shadow
             hidden.update(n.target.name.lower() for n in nodes
                           if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name))
@@ -267,7 +268,6 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
                         result = config.common_result(mod, n.name.lower(), len(n.args), checked)
                         if result:
                             external[id(n)] = result
-        by_value = {p.name.lower() for p in method.params if p.by_val} if method else set()
         guarded = _guarded_receivers(body, nodes, params - by_value, own)
         statements = {id(n.expr) for n in nodes if isinstance(n, bsl_parser.CallStmt)}
         pending = {}

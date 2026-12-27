@@ -11,7 +11,7 @@ from . import bsl_parser as b
 from . import nodes as c
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .metadata_types import METADATA_ROOTS
-from .platform_data import global_argument_effects
+from .platform_data import THIS_OBJECT, global_argument_effects
 
 _NAMES = (b.Name, c.VarRef)
 _METHODS = (b.Method, c.MethodCall)
@@ -35,7 +35,9 @@ def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
         nodes = tuple(nodes)
     roots = {name: folder for name, folder in METADATA_ROOTS.items() if folder in ("Catalogs", "Documents")}
     roots.update(ctx.attribute_types)
-    if not any(isinstance(n, _NAMES) and n.name.lower() in roots for n in nodes):
+    object_names = THIS_OBJECT if ctx.kind == "ObjectModule" and ctx.attribute_types else frozenset()
+    root_names = roots.keys() | object_names
+    if not any(isinstance(n, _NAMES) and n.name.lower() in root_names for n in nodes):
         return {}
     direct = {id(stmt) for stmt in body if isinstance(stmt, _ASSIGN)}
     writes = set()
@@ -61,10 +63,11 @@ def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
                 elif isinstance(arg, (b.Tern, c.Ternary)):
                     args.extend((arg.then, arg.other))
 
-    # Локальная Перем скрывает одноимённый реквизит или коллекцию менеджеров,
-    # но её собственный тип можно установить по единственной прямой записи.
+    # Локальная Перем и параметр Знач скрывают реквизит или коллекцию менеджеров.
+    # Их собственный тип можно установить по единственной прямой записи.
     hidden = shadow | writes | blocked
     known = {key: t for key, t in roots.items() if key not in hidden}
+    object_names = object_names - hidden
     blocked.update((shadow | ctx.outer_names) - local)
     cache = {}
     results = {}
@@ -80,7 +83,11 @@ def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
             count = len(node.args) if isinstance(node, _METHODS) else None
             key = (node.method if isinstance(node, c.MethodCall) else
                    node.prop if isinstance(node, c.PropAccess) else node.name)
-            t = ctx.metadata_member(t, key.lower(), count, active) if t else None
+            if count is None and isinstance(node.obj, _NAMES) and node.obj.name.lower() in object_names:
+                # Одноимённый параметр скрывает Цена, но не ЭтотОбъект.Цена.
+                t = ctx.attribute_types.get(key.lower())
+            else:
+                t = ctx.metadata_member(t, key.lower(), count, active) if t else None
             cache[id(node)] = t
         return t
 

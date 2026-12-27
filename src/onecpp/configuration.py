@@ -34,6 +34,7 @@ from .context import (
     ModuleKind,
     extra_common_views,
     method_views,
+    syntax_modes,
     this_object_modes,
 )
 from .lexer import EXECUTE_WORDS, encoding_error, normalize_newlines, read_utf8
@@ -980,8 +981,8 @@ def _read_configuration(root: Path, extensions: tuple[Path, ...]) -> Configurati
     app = set()
     app_functions: dict[str, str] = {}
     app_var_modes: dict[str, str] = {}
-    # Управляемое приложение выполняет экспорт и в толстом управляемом клиенте.
-    for f, modes in (("ManagedApplicationModule.bsl", "TWU"), ("OrdinaryApplicationModule.bsl", "K"),
+    # Условные экспорты мобильных клиентов проверяем с их собственными символами.
+    for f, modes in (("ManagedApplicationModule.bsl", "TWUMA"), ("OrdinaryApplicationModule.bsl", "K"),
                      ("ExternalConnectionModule.bsl", "X")):
         variables, methods = _export_names(_read(root / "Ext" / f), modes)
         for name, available in variables.items():
@@ -1372,8 +1373,12 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
     base = cfg.names_by_mode(common=kind == "Common")
     this_object = this_object_modes(kind, kind_modes, is_global=is_global, catalog_manager=catalog_manager)
     names = _context_names(base, own | assumed, kind_modes, this_object)
+    # B018 проверяет также дополнительные проекции. Для записи имён в 1C++
+    # сохраняем базовые виды модуля, как у names_by_mode.
+    syntax = syntax_modes(kind_modes, kind, directed)
     app_modes = {n: available for n in cfg.app_vars
-                 if (available := "".join(k for k in kind_modes if k in cfg.app_var_modes.get(n, ALL_MODES)))}
+                 if (available := "".join(k for k in syntax if k in cfg.app_var_modes.get(n, ALL_MODES)))}
+    app_vars = frozenset(n for n, available in app_modes.items() if any(k in kind_modes for k in available))
     extension_headers = None
     if found_in_dump:
         file = {"Common": "Module", "Form": "Form/Module", "ServiceModule": "Module"}.get(kind, kind)
@@ -1386,7 +1391,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
                     | frozenset(n for n, visible in cfg.global_functions.items() if visible)
                     | frozenset(n for n, visible in cfg.app_functions.items() if visible) | own | own_functions)
     return ModuleContext(kind_modes, names, form, title, callable_names, base, functions, config_names, directed, kind,
-                         own, frozenset(app_modes), handlers, app_var_modes=app_modes,
+                         own, app_vars, handlers, app_var_modes=app_modes,
                          script_variant=cfg.script_variant,
                          query_fields=cfg.query_fields,
                          server_calls=cfg.server_calls,

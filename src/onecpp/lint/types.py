@@ -240,8 +240,9 @@ class Types:
                           for arg in written_arguments(call, self.variants) for cell in byref_cells(arg)
                           if isinstance(cell, VarRef))
             modes = method_modes(self.module, scope.method, ctx, ctx.directives_split, for_checks=False)
+            local = scope.declared | {name for name, p in scope.params.items() if p.by_val}
             self.external_types.update(metadata_results(scope.body, scope.nodes, ctx, shadow,
-                                                        "".join(k for k, _ in modes), self.variants, local=scope.declared))
+                                                        "".join(k for k, _ in modes), self.variants, local=local))
             for n in scope.nodes:
                 if isinstance(n, MethodCall) and isinstance(n.obj, VarRef):
                     mod = n.obj.name.lower()
