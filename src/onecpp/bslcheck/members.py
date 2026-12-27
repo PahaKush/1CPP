@@ -14,12 +14,12 @@ from typing import TYPE_CHECKING
 from .. import bsl_parser
 from ..ast_utils import compile_side
 from ..bsl_lexer import Tok
-from ..bsl_results import QUERY_METHODS, member_type, returned_types
+from ..bsl_results import member_type, query_chain, returned_types
 from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKind, method_views
 from ..lexer import EVALUATE_WORDS
 from ..metadata_flow import metadata_results, written_arguments
 from ..metadata_types import METADATA_ROOTS
-from ..platform_data import platform_members, platform_type_names, preserves_args
+from ..platform_data import QUERY_TYPES, platform_members, platform_type_names, preserves_args
 from .diagnostics import Diagnostic
 
 if TYPE_CHECKING:
@@ -60,13 +60,23 @@ def _shared_types(paths):
     return {key: t for key, t in live[0].items() if all(path.get(key) == t for path in live[1:])}
 
 
-def _guarded_receivers(body, nodes, outer, own):
+def _guarded_receivers(body, nodes, outer, own, queries, dependents, assigned_type):
     """Тип получателя в точке обращения. Переход на метку может обойти проверку."""
     b = bsl_parser
     # В резервном потоке Pre разделяет несовместимые пути. Их нельзя обходить как один блок.
-    if not any(isinstance(n, (b.If, b.ForTo)) for n in nodes) or any(isinstance(n, (b.Goto, b.Label, b.Pre)) for n in nodes):
+    if not queries and not any(isinstance(n, (b.If, b.ForTo)) for n in nodes):
+        return {}
+    if any(isinstance(n, (b.Goto, b.Label, b.Pre)) for n in nodes):
         return {}
     facts = {}
+
+    def forget(state, key):
+        # Смена источника снимает уточнение по всей цепочке запроса на этом пути.
+        pending = [key]
+        while pending:
+            name = pending.pop()
+            if state.pop(name, None) is not None:
+                pending.extend(dependents.get(name, ()))
 
     def inspect(expr, state, *, writes_only=False):
         if not state:
@@ -89,15 +99,15 @@ def _guarded_receivers(body, nodes, outer, own):
                 calls.append(n)
                 for arg in written_arguments(n, own):
                     for x in _bsl_byref_names(arg):
-                        state.pop(x.name.lower(), None)
+                        forget(state, x.name.lower())
         for use in uses:
             key = use.obj.name.lower()
             if key in state and (key not in outer or all(call is use for call in calls)):
-                facts[id(use)] = state[key]
+                facts[id(use.obj)] = state[key]
         if calls:
             written.update(outer.intersection(state))
         for key in written:
-            state.pop(key, None)
+            forget(state, key)
 
     def visit(block, state):
         for i, stmt in enumerate(block):
@@ -126,7 +136,7 @@ def _guarded_receivers(body, nodes, outer, own):
                     inspect(stmt.cond, state)
                 elif isinstance(stmt, b.ForEach):
                     inspect(stmt.coll, state)
-                    state.pop(stmt.var.lower(), None)
+                    forget(state, stmt.var.lower())
                 else:
                     inspect(stmt.start, state)
                     # К вычислению верхней границы счётчику уже присвоено начало.
@@ -134,14 +144,22 @@ def _guarded_receivers(body, nodes, outer, own):
                     if (key not in outer or key in state) and _literal_type(stmt.start) == "Число":
                         state[key] = "Число"
                     else:
-                        state.pop(key, None)
+                        forget(state, key)
                     inspect(stmt.stop, state)
-                    state.pop(key, None)
+                    forget(state, key)
                 # Повторный вход и выход возможны после любой итерации.
                 inspect(stmt.body, state, writes_only=True)
                 visit(stmt.body, state.copy())
             else:
-                inspect(stmt, state)
+                if isinstance(stmt, b.Assign) and isinstance(stmt.target, b.Name):
+                    key = stmt.target.name.lower()
+                    inspect(stmt.value, state)
+                    t = assigned_type(stmt.value, state) if key in queries else None
+                    forget(state, key)
+                    if t:
+                        state[key] = t
+                else:
+                    inspect(stmt, state)
                 if isinstance(stmt, (b.Return, b.Raise, b.Break, b.Continue)):
                     return None
             if state is None:
@@ -184,6 +202,8 @@ def _literal_type(value):
 
 def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None, pre: tuple[PreprocLine, ...] = ()
                   ) -> list[Diagnostic]:
+    """B018 по AST BSL. Для цепочки запроса нужен тип в точке чтения, для прочих локальных
+    значений обычно требуется согласие всех записей. У реквизита тип может задать сама схема."""
     type_names = platform_type_names()
     # Не разбираем каждый модуль с литералами. Достаточно совпадения имени
     # слева от «=» и перед точкой, область и правую часть проверим на дереве.
@@ -268,39 +288,46 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
                         result = config.common_result(mod, n.name.lower(), len(n.args), checked)
                         if result:
                             external[id(n)] = result
-        guarded = _guarded_receivers(body, nodes, params - by_value, own)
+
+        def assigned_type(expr, state, active=active, external=external):
+            return _literal_type(expr) or member_type(expr, state, returns, active, external)
+
         statements = {id(n.expr) for n in nodes if isinstance(n, bsl_parser.CallStmt)}
-        pending = {}
+        queries = set()
+        dependents = {}
         for n in nodes:
             if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name):
                 key = n.target.name.lower()
                 if key not in params:
-                    # Тип запроса может быть снят записью ниже. Проверяем цепочку
-                    # после всех записей, только для однократного присваивания.
-                    if (isinstance(n.value, bsl_parser.Method) and n.value.name.lower() in QUERY_METHODS
-                            and id(n.value) not in external and key not in types and key not in pending):
-                        pending[key] = n.value
+                    # Наличие присваивания на каждом пути проверит обход веток.
+                    source, chain = query_chain(n.value, external)
+                    if chain:
+                        queries.add(key)
+                        if isinstance(source, bsl_parser.Name):
+                            dependents.setdefault(source.name.lower(), set()).add(key)
                         continue
-                    t = _literal_type(n.value) or member_type(n.value, {}, returns, active, external)
-                    types[key] = t if key not in pending and types.get(key, t) == t else None
+                    t = assigned_type(n.value, {})
+                    if t in QUERY_TYPES:
+                        queries.add(key)
+                    types[key] = t if types.get(key, t) == t else None
             elif isinstance(n, (bsl_parser.ForEach, bsl_parser.ForTo)):
                 types[n.var.lower()] = None
             elif isinstance(n, bsl_parser.Execute) or isinstance(n, bsl_parser.Call) and n.name.lower() in EVALUATE_WORDS:
                 types.clear()
-                guarded.clear()
-                pending.clear()
                 break
             elif isinstance(n, (bsl_parser.Call, bsl_parser.Method)):
                 for arg in written_arguments(n, own):
                     for x in _bsl_byref_names(arg):
                         types[x.name.lower()] = None
-        for key, value in pending.items():
-            if key not in types:
-                types[key] = member_type(value, types, returns, active, external)
+        else:
+            # Не восстанавливаем из будущих записей ни результат, ни сам запрос.
+            for key in queries:
+                types.pop(key, None)
+            external.update(_guarded_receivers(body, nodes, params - by_value, own, queries, dependents, assigned_type))
         for n in nodes:
             if not isinstance(n, (bsl_parser.Method, bsl_parser.Prop)):
                 continue
-            t = guarded.get(id(n)) or member_type(n.obj, types, returns, active, external)
+            t = member_type(n.obj, types, returns, active, external)
             if t in ("Число", "Строка", "Булево", "Дата"):
                 add(n, f"Значение не является значением объектного типа ({n.name}): здесь {t}")
                 continue

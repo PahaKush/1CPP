@@ -8,35 +8,38 @@ from __future__ import annotations
 from . import bsl_parser
 from .ast_utils import compile_side
 from .context import ModuleKind, method_views
-from .platform_data import QUERY_RESULT_TYPES, platform_type_names
+from .platform_data import QUERY_CHAIN_METHODS, QUERY_RESULT_TYPES, platform_type_names
 
-QUERY_METHODS = frozenset(name for _, name in QUERY_RESULT_TYPES)
+
+def query_chain(expr, external):
+    """Экспорт общего модуля может сам называться Выбрать."""
+    chain = []
+    while isinstance(expr, bsl_parser.Method) and not (external and id(expr) in external):
+        name = expr.name.lower()
+        if name not in QUERY_CHAIN_METHODS:
+            break
+        chain.append(name)
+        expr = expr.obj
+    return expr, chain
 
 
 def member_type(expr, types: dict[str, str | None], returns, active: str, external=None) -> str | None:
+    expr, chain = query_chain(expr, external)
     if external and id(expr) in external:
-        return external[id(expr)]
-    if isinstance(expr, bsl_parser.New) and expr.type_name:
-        return platform_type_names().get(expr.type_name.lower())
-    if isinstance(expr, bsl_parser.Name):
-        return types.get(expr.name.lower())
-    if isinstance(expr, bsl_parser.Method):
-        chain = []
-        while isinstance(expr, bsl_parser.Method):
-            name = expr.name.lower()
-            if name not in QUERY_METHODS:
-                return None
-            chain.append(name)
-            expr = expr.obj
-        kind = member_type(expr, types, returns, active, external)
-        for name in reversed(chain):
-            kind = QUERY_RESULT_TYPES.get((kind, name))
-        return kind
-    if isinstance(expr, bsl_parser.Call) and (result := returns.get(expr.name.lower())):
-        name, modes, required, total = result
-        if required <= len(expr.args) <= total and all(mode in modes for mode in active):
-            return name
-    return None
+        kind = external[id(expr)]
+    elif isinstance(expr, bsl_parser.New) and expr.type_name:
+        kind = platform_type_names().get(expr.type_name.lower())
+    elif isinstance(expr, bsl_parser.Name):
+        kind = types.get(expr.name.lower())
+    elif isinstance(expr, bsl_parser.Call) and (result := returns.get(expr.name.lower())):
+        kind, modes, required, total = result
+        if not required <= len(expr.args) <= total or any(mode not in modes for mode in active):
+            return None
+    else:
+        return None
+    for name in reversed(chain):
+        kind = QUERY_RESULT_TYPES.get((kind, name))
+    return kind
 
 
 def _result_type(body, outer):

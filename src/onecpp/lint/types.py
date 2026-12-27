@@ -52,6 +52,7 @@ from ..platform_data import (
     GLOBAL_CONTEXT_1C,
     METHOD_RESULT_TYPES,
     PROPERTY_RESULT_TYPES,
+    QUERY_TYPES,
     global_write_error,
     platform_members,
 )
@@ -380,7 +381,8 @@ class Types:
             for call in receivers.get(name, ()):
                 lost.extend(a.name.lower() for a in self.overwritten(call, types))
 
-    def expr_type(self, e: Node, known: dict, deps: set[str] | None = None) -> str | None:
+    def expr_type(self, e: Node, known: dict, deps: set[str] | None = None,
+                  reads: dict[int, str] | None = None) -> str | None:
         """Тип значения выражения, если он один: литерал и Новый (literal_type), функция платформы, метод значения
         известного типа. В deps попадают только имена, от типов которых зависит результат."""
         if id(e) in self.external_types:
@@ -392,25 +394,29 @@ class Types:
             key = e.name.lower()
             if deps is not None:
                 deps.add(key)
-            return known.get(key)
-        if isinstance(e, BinOp) and e.op in ("+", "-") and self.expr_type(e.left, known, deps) == "Дата":
-            right = self.expr_type(e.right, known, deps)
+            kind = known.get(key)
+            if reads is not None and (kind in QUERY_TYPES or reads.get(id(e)) in QUERY_TYPES):
+                # Для цепочки запроса важен тип в момент чтения, в том числе его потеря.
+                return reads.get(id(e))
+            return kind
+        if isinstance(e, BinOp) and e.op in ("+", "-") and self.expr_type(e.left, known, deps, reads) == "Дата":
+            right = self.expr_type(e.right, known, deps, reads)
             if right == "Число":
                 return "Дата"
             if right == "Дата" and e.op == "-":
                 return "Число"
         if isinstance(e, PropAccess):
-            return PROPERTY_RESULT_TYPES.get((self.expr_type(e.obj, known, deps), e.prop.lower()))
+            return PROPERTY_RESULT_TYPES.get((self.expr_type(e.obj, known, deps, reads), e.prop.lower()))
         if isinstance(e, FuncCall) and self.user_method(e) is not None:
             results = {self.result_types.get(id(m)) for m in self.bound[id(e)]}
             return results.pop() if len(results) == 1 else None
         if isinstance(e, FuncCall):
             key = rt.BUILTIN_ALIASES.get(e.name.lower(), e.name.lower())
             if key == "base64строка" and len(e.args) == 1:
-                return "Строка" if self.expr_type(e.args[0], known, deps) == "ДвоичныеДанные" else None
+                return "Строка" if self.expr_type(e.args[0], known, deps, reads) == "ДвоичныеДанные" else None
             return FUNCTION_RESULT_TYPES.get(key)
         if isinstance(e, MethodCall):
-            base = self.expr_type(e.obj, known, deps)
+            base = self.expr_type(e.obj, known, deps, reads)
             key = rt.METHOD_ALIASES.get(e.method.lower(), e.method.lower())
             if base == "РезультатЗапроса" and key == "выгрузить":
                 return None if e.args else "ТаблицаЗначений"  # с обходом по группировкам — дерево значений
@@ -451,7 +457,7 @@ class Types:
         def type_of(obj: Node) -> str | None:
             if id(obj) in flow.excluded_reads or flow.audit and id(obj) in flow.audit.empty_receivers:
                 return None  # Защищённое чтение или уже выдан W604.
-            return read_types.get(id(obj)) or self.expr_type(obj, local_types)
+            return read_types.get(id(obj)) or self.expr_type(obj, local_types, reads=flow.read_types)
 
         def text(side: Node) -> bool:
             return isinstance(side, VarRef) and side.name.lower() in texts

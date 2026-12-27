@@ -78,7 +78,7 @@ def _form_rules(a, scope, ctx, side):
 
 def performance_rules(a, scope, types, flow):
     def kind(e):
-        return flow.read_types.get(id(e)) or a.expr_type(e, types)
+        return flow.read_types.get(id(e)) or a.expr_type(e, types, reads=flow.read_types)
 
     def server_call(callee):
         if ctx and callee.origin and callee.origin[0].lower() in ctx.server_calls:

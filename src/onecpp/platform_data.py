@@ -408,6 +408,8 @@ QUERY_RESULT_TYPES = {
     **{(kind, name): "ВыборкаИзРезультатаЗапроса"
        for kind in ("РезультатЗапроса", "ВыборкаИзРезультатаЗапроса") for name in ("выбрать", "select")},
 }
+QUERY_TYPES = frozenset(kind for kind, _ in QUERY_RESULT_TYPES)
+QUERY_CHAIN_METHODS = frozenset(name for _, name in QUERY_RESULT_TYPES)
 METHOD_RESULT_TYPES = QUERY_RESULT_TYPES | {
     (kind, method): result
     for kind, methods, result in (

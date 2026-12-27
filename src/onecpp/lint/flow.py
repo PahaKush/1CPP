@@ -44,7 +44,13 @@ from ..nodes import (
     WhileStmt,
 )
 from ..paths import LoopPaths, branch_states, first_iteration, literal_iterations
-from ..platform_data import global_argument_effects, method_argument_outputs, platform_type_names
+from ..platform_data import (
+    QUERY_CHAIN_METHODS,
+    QUERY_TYPES,
+    global_argument_effects,
+    method_argument_outputs,
+    platform_type_names,
+)
 from ..preproc import evaluate, exhaustive
 from ..semantic import method_modes
 from .audit import (
@@ -204,7 +210,9 @@ class Flow:
         self.written = written  # где-то в области получают значение
         self.types = types if types is not None else {}
         self.track_types = not isinstance(analyzer, Probe) and (
-            analyzer.audit or analyzer.performance or any(one_var_call(n, FILLED) for n in scope.nodes))
+            analyzer.audit or analyzer.performance or not QUERY_TYPES.isdisjoint(self.types.values())
+            or any(one_var_call(n, FILLED) or isinstance(n, MethodCall) and n.method.lower() in QUERY_CHAIN_METHODS
+                   for n in scope.nodes))
         self.read_types: dict[int, str] = {}
         self.excluded_reads: set[int] = set()
         self.audit = Audit(analyzer, self.types) if not isinstance(analyzer, Probe) and analyzer.audit else None
@@ -415,7 +423,7 @@ class Flow:
         if (isinstance(e, UnaryOp) and e.op == "!" or
                 isinstance(e, BinOp) and e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||")):
             return "Булево"
-        return self.a.expr_type(e, self.types)
+        return self.a.expr_type(e, self.types, reads=self.read_types)
 
     def read(self, e: Node | None, state):
         """Вычислить выражение слева направо: проверить чтения, вернуть состояние после (переданные
