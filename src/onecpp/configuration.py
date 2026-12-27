@@ -36,7 +36,7 @@ from .context import (
     method_views,
     this_object_modes,
 )
-from .lexer import EXECUTE_WORDS, normalize_newlines
+from .lexer import EXECUTE_WORDS, encoding_error, normalize_newlines, read_utf8
 from .metadata_types import (
     ACCOUNTING_EXT_DIMENSIONS,
     DERIVED_TYPES,
@@ -149,12 +149,11 @@ def platform_value_names(common: bool = False) -> dict[str, frozenset[str]]:
 def _read(path: Path) -> str:
     """Необязательный файл выгрузки. Смещение ошибки считаем от начала файла, включая BOM."""
     try:
-        return path.read_text(encoding="utf-8").removeprefix("\ufeff")
+        return read_utf8(path)
     except FileNotFoundError:
         return ""
     except UnicodeDecodeError as e:
-        raise OSError(f"{path}: файл не в кодировке UTF-8 (байт 0x{e.object[e.start]:02X} "
-                      f"на смещении {e.start})") from None
+        raise OSError(f"{path}: {encoding_error(e)}") from None
 
 
 def _xml_names(root, tags=("Name",)) -> frozenset[str]:

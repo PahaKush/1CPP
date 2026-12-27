@@ -152,18 +152,26 @@ def normalize_source(code: str) -> str:
     return normalize_newlines(code.removeprefix("\ufeff"))
 
 
+def read_utf8(path, *, keep_newlines: bool = False) -> str:
+    """Смещение ошибки отсчитывается от начала файла, включая байты BOM."""
+    from pathlib import Path
+
+    text = Path(path).read_bytes().decode("utf-8").removeprefix("\ufeff")
+    return text if keep_newlines else normalize_newlines(text)
+
+
+def encoding_error(e: UnicodeDecodeError) -> str:
+    return f"файл не в кодировке UTF-8 (байт 0x{e.object[e.start]:02X} на смещении {e.start})"
+
+
 def read_source(path, *, keep_newlines: bool = False) -> str:
     """Текст модуля 1C++ или BSL из файла: UTF-8, с BOM или без (так выгружает Конфигуратор). Другая кодировка —
     OSError с понятным текстом (командная строка: «файл: …», код 2), а не трассировка UnicodeDecodeError; замена
     испорченных байт молча меняла бы текст (И = 1; в cp1251 — уже не И)."""
-    from pathlib import Path
-
     try:
-        with Path(path).open(encoding="utf-8-sig", newline="" if keep_newlines else None) as source:
-            return source.read()
+        return read_utf8(path, keep_newlines=keep_newlines)
     except UnicodeDecodeError as e:
-        raise OSError(f"файл не в кодировке UTF-8 (байт 0x{e.object[e.start]:02X} на смещении {e.start}): модули "
-                      f"1C++ и BSL читаются в UTF-8") from None
+        raise OSError(f"{encoding_error(e)}: модули 1C++ и BSL читаются в UTF-8") from None
 
 
 def decode_string(raw: str) -> str:

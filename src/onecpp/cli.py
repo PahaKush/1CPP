@@ -553,14 +553,14 @@ def main(argv: list[str] | None = None) -> int:
         _error(f"{path}: --extern: {e}")
         return 2
     common = a.command == "check" and a.module == "common"
-    if a.command == "check" and Path(path).is_dir():
-        return _check_dir(Path(path), a.strict, a.info, extern, a.context, a.config,
-                          extensions=a.metadata_extension, audit=a.audit, performance=a.performance,
-                          queries=a.queries, query_style=a.query_style, style=a.style)
-    if a.command == "run" and Path(path).is_dir():
-        return _run_dir(Path(path), a)
     ctx = None
     try:
+        if a.command in ("check", "run") and Path(path).is_dir():
+            if a.command == "run":
+                return _run_dir(Path(path), a)
+            return _check_dir(Path(path), a.strict, a.info, extern, a.context, a.config,
+                              extensions=a.metadata_extension, audit=a.audit, performance=a.performance,
+                              queries=a.queries, query_style=a.query_style, style=a.style)
         source = read_source(path)
         module = parse(source)
         form = None
