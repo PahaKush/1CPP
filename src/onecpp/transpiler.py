@@ -711,6 +711,7 @@ class BSLTranspiler:
         # Перем модуля в #Область и #Если (ОписаниеПеременных в БСП, под «#Если Сервер … Тогда» в модуле объекта):
         # директивы остаются открытыми — методы продолжают ту же вложенность, как в исходном тексте
         trailing = {line: text for line, text, own in self.comments if not own}
+        comments_by_line = {line: text for line, text, _ in self.comments} if module.variables else {}
 
         def boundaries(previous, following, fallback=0):
             return [SrcLine(text + (" " + trailing[line] if line in trailing else ""), line or fallback)
@@ -730,11 +731,18 @@ class BSLTranspiler:
             transitions = boundaries(guard, v.nest, v.line)
             last = v.comment_end if v.comment_end is not None else v.line
             tail = trailing.get(last) if last >= v.line else None
-            decl = [SrcLine(self.emit_var_decl(v) + (" " + tail if tail else ""), v.line)]
+            decl = []
             if v.directive:
-                decl.insert(0, SrcLine(f"&{v.directive}", v.directive_line or v.line))
-                if self.comments and v.directive_line and v.directive_line < v.line:
-                    decl = self.place_comments(decl, [c for c in self.comments if v.directive_line <= c[0] < v.line])
+                line = v.directive_line or v.line
+                note = trailing.get(line) if line < v.line else None
+                decl.append(SrcLine(f"&{v.directive}" + (" " + note if note else ""), line))
+            if comments_by_line:
+                # Промежуточные пояснения свёрнутого списка остаются перед объявлением.
+                start = v.directive_line + 1 if v.directive_line and v.directive_line < v.line else v.line
+                stop = last if tail else last + 1
+                decl.extend(SrcLine(comments_by_line[i], i) for i in range(start, stop)
+                            if i in comments_by_line)
+            decl.append(SrcLine(self.emit_var_decl(v) + (" " + tail if tail else ""), v.line))
             var_lines.extend(transitions)
             var_lines.extend(decl)
             guard = v.nest

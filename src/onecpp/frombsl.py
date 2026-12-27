@@ -385,13 +385,12 @@ class Printer:
         self.gap(s.line, level)
         pad = self.pad(level)
         if isinstance(s, Pre):
+            self.last = max(self.last, s.end)
             if s.end > s.line:
                 self.out.extend(s.text.split("\n"))
-                self.last = s.end
                 return
             directive, sep, comment = s.text.partition("//")
             self.out.append(directive.replace("\xa0", " ") + sep + comment)
-            self.last = s.line
             return
         if isinstance(s, If):
             self.if_stmt(s, level)
@@ -512,7 +511,7 @@ class Printer:
                 self.out.append(text + (" " + comments.pop(0) if comments else ""))
             self.out.extend(comments)
             has_side |= side
-            self.last = end
+            self.last = max(self.last, end)
 
     def module(self) -> str:
         for it in self.m.items:
@@ -587,7 +586,7 @@ def _conditional_methods(module: Module) -> Module:
     edits: list[tuple[int, int, list[str]]] = []
     for i, method in enumerate(items):
         dirs = getattr(method, "directives", ())
-        start = dirs[0][1] if dirs else method.line
+        start = _declaration_start(method)
         j = i
         if dirs and i and start < items[i - 1].line:
             # Области не выбирают ветку. Оставляем аннотации вместе с комментариями перед объявлением.
@@ -640,7 +639,7 @@ def _local_variants(module: Module) -> Module:
                 depth -= 1
             elif depth and isinstance(stmt, Var):
                 # Один выбор в начале тела. В каждой версии остаются исходный заголовок и общий хвост.
-                start = method.directives[0][1] if method.directives else method.line
+                start = _declaration_start(method)
                 bounds = [s for s in method.body if isinstance(s, Pre)]
                 # Отдельные области общего хвоста копируются вместе с операторами.
                 while _pre_kind(bounds[-1]) in ("region", "endregion"):
@@ -677,6 +676,10 @@ def _apply_edits(module: Module, edits: list, *, split_locals: bool = False) -> 
     return _rewritten(module, [*result, *lines[cursor:]], edits[0][0] + 1, split_locals=split_locals)
 
 
+def _declaration_start(node: Node) -> int:
+    return node.directives[0][1] if getattr(node, "directives", ()) else node.line
+
+
 def _normalize_regions(items: list) -> None:
     """Область перед ИначеЕсли или Иначе, закрытая в теле ветки, начинается сразу после заголовка.
     Условия и операторы остаются на своих местах. Иные пересечения проверяет validate_directives."""
@@ -689,8 +692,16 @@ def _normalize_regions(items: list) -> None:
         for left, right in pairwise(bodies):
             if not left or _pre_kind(left[-1]) != "region":
                 continue
-            if next((_pre_kind(s) for s in right if isinstance(s, Pre)), None) == "endregion":
-                right.insert(0, left.pop())
+            depth = 0
+            for stmt in right:
+                kind = _pre_kind(stmt)
+                if kind == "region":
+                    depth += 1
+                elif kind == "endregion":
+                    if not depth:
+                        right.insert(0, left.pop())
+                        break
+                    depth -= 1
 
 
 def _statement_blocks(items: list):
@@ -843,8 +854,9 @@ def _separate_module(module: Module) -> Module:
             first = previous if previous in parent else min(parent, default=1)
             targets.add(first)
         first = min(targets)
-        if node.line <= cursor and previous != first:
-            raise BslError("При разделении секций нужны отдельные строки объявлений и операторов", node.line, 1)
+        start = _declaration_start(node)
+        if start <= cursor and previous != first:
+            raise BslError("При разделении секций нужны отдельные строки объявлений и операторов", start, 1)
         parts[first].extend(module.lines[cursor:node.end])
         for other in targets - {first}:
             parts[other].append(node.text.partition("//")[0].rstrip())
