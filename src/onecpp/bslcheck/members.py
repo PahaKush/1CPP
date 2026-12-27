@@ -64,7 +64,7 @@ def _guarded_receivers(body, nodes, outer, own):
     """Тип получателя в точке обращения. Переход на метку может обойти проверку."""
     b = bsl_parser
     # В резервном потоке Pre разделяет несовместимые пути. Их нельзя обходить как один блок.
-    if not any(isinstance(n, b.If) for n in nodes) or any(isinstance(n, (b.Goto, b.Label, b.Pre)) for n in nodes):
+    if not any(isinstance(n, (b.If, b.ForTo)) for n in nodes) or any(isinstance(n, (b.Goto, b.Label, b.Pre)) for n in nodes):
         return {}
     facts = {}
 
@@ -131,7 +131,7 @@ def _guarded_receivers(body, nodes, outer, own):
                     inspect(stmt.start, state)
                     # К вычислению верхней границы счётчику уже присвоено начало.
                     key = stmt.var.lower()
-                    if key in state and _literal_type(stmt.start) == "Число":
+                    if (key not in outer or key in state) and _literal_type(stmt.start) == "Число":
                         state[key] = "Число"
                     else:
                         state.pop(key, None)

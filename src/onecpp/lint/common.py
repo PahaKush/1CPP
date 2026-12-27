@@ -690,7 +690,7 @@ PROCEEDS = frozenset({"fall", "inner", "throw"})  # исходы, после к�
 def outcomes(stmts, in_try: bool = False, nested: bool = False) -> set[str]:
     """Чем может кончиться блок в теле цикла (W312): exit — выход из цикла (Возврат, Прервать этого цикла,
     ВызватьИсключение вне Попытка в цикле), cont — Продолжить этого цикла, inner — Прервать или Продолжить вложенного
-    цикла (дальше — код после него), throw — ВызватьИсключение в Попытка (дальше — обработчик), fall — дошёл до конца."""
+    цикла (дальше — код после него), throw — исключение в Попытка (дальше — обработчик), fall — дошёл до конца."""
     res: set[str] = set()
     for s in stmts or []:
         if isinstance(s, ReturnStmt):
@@ -711,7 +711,20 @@ def outcomes(stmts, in_try: bool = False, nested: bool = False) -> set[str]:
             # ошибка может случиться в любом операторе тела — обработчик возможен всегда
             o = outcomes(s.body, True, nested) - {"throw"} | outcomes(s.handler, in_try, nested)
         else:
-            o = {"fall", "throw"} if in_try and any(isinstance(x, CALLS) for x in walk(s)) else {"fall"}
+            o = {"fall"}
+        if in_try and not isinstance(s, (TryStmt, PreprocIf)):
+            # Вложенные блоки уже учтены со своими обработчиками. Проверяем
+            # только сам оператор, включая условия и выражение Возврат.
+            if isinstance(s, IfStmt):
+                expr = [cond for cond, _ in s.branches]
+            elif isinstance(s, SwitchStmt):
+                expr = [s.expr, *(values for values, _ in s.cases)]
+            elif isinstance(s, LOOPS):
+                expr = [getattr(s, name) for name in child_fields(type(s)) if name != "body"]
+            else:
+                expr = s
+            if may_raise(expr):
+                o.add("throw")
         res |= o - {"fall"}
         if "fall" not in o:
             return res

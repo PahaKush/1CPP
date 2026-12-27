@@ -99,6 +99,8 @@ def first_iteration(s: Node) -> bool | None:
         return s.cond.value
     if not isinstance(s, CForStmt):
         return None
+    if s.cond is None:
+        return True
     bounds = cfor_bounds(s)
     if bounds is None:
         return None
@@ -108,6 +110,7 @@ def first_iteration(s: Node) -> bool | None:
 
 def cfor_delta(step, var: str):
     """Шаг Для (;;) числом: i++, i += 2, i = i - 1 (i-- — AugAssign «-» 1); иначе None."""
+    var = var.lower()
     if isinstance(step, AugAssign) and isinstance(step.target, VarRef) and step.target.name.lower() == var \
             and step.op in "+-" and (k := literal_number(step.expr)) is not None:
         return k if step.op == "+" else k.copy_negate()
@@ -142,7 +145,7 @@ def literal_iterations(stmt):
         step = 1
     elif isinstance(stmt, CForStmt) and (bounds := cfor_bounds(stmt)):
         start, op, stop = bounds
-        step = cfor_delta(stmt.step, stmt.init.target.name.lower())
+        step = cfor_delta(stmt.step, stmt.init.target.name)
     else:
         return None
     return numeric_iterations(start, stop, op, step)
