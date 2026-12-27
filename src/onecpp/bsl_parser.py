@@ -20,6 +20,7 @@ from .bsl_lexer import (
     number_touches_name,
     scan_label,
     scan_string,
+    unclosed_annotation,
     word_blank_error,
 )
 from .bsl_lexer import Tok as SourceTok
@@ -75,6 +76,11 @@ class Comment:
 
 class BslError(CompileError):
     pass
+
+
+def _annotation_error(mark: str, line: int, col: int) -> BslError:
+    what = {'"': "строка", "'": "дата", "(": "скобка"}[mark]
+    return BslError(f"Незакрытая {what} в директиве", line, col)
 
 
 def tokenize(
@@ -133,9 +139,7 @@ def tokenize(
                 raise BslError(message, line, col)
             end, error = annotation_span(text, m.end())
             if error is not None:
-                message = {'"': "Незакрытая строка в директиве", "'": "Незакрытая дата в директиве"}.get(
-                    text[error], "Незакрытая скобка в директиве")
-                raise BslError(message, *where(error))
+                raise _annotation_error(text[error], *where(error))
             toks.append(Tok("dir", text[pos:end], line, col, where(end - 1)[0]))
             pos = end
             continue
@@ -528,6 +532,8 @@ class Parser:
                 dirs.append((t.text, t.line))
                 self.eat()
             elif self.is_op(";"):
+                if dirs:
+                    raise self.error("После директивы ожидается объявление, а не ;", t)
                 self.eat()
             elif self.is_kw("var"):
                 items.append(self.var_decl())
@@ -696,7 +702,7 @@ class Parser:
             following = self.continuation()
             if following is None:
                 return
-            directive = self.cur().text.split()[0]
+            directive = "#" + next(iter(self.cur().text[1:].split()), "")
             if bare is not None:
                 raise self.error(f"{bare.text} без «;» перед директивой {directive}: 1С директиву вырежет и "
                                  f"возьмёт выражением следующий оператор (строка {following.line}) — поставьте «;»",
@@ -1055,6 +1061,8 @@ def parse_projected(source: list[SourceTok], pre: tuple[PreprocLine, ...] = ()) 
                 tokens[-1].end = end
             else:
                 tokens.append(Tok("str", scan.value, t.line, t.col, end))
+        elif kind == "dir" and not t.closed:
+            raise _annotation_error(*unclosed_annotation(t))
         elif kind == "label" and not t.closed:
             raise BslError("Ожидается метка", t.line, t.col)
         elif kind == "date" and not closed_date(t.text):

@@ -61,6 +61,7 @@ from .platform_data import (
     THIS_OBJECT,
     available_in,
     extra_declaration_conflict,
+    function_annotation_error,
     module_var_conflict,
     platform_context,
     platform_signature,
@@ -259,6 +260,9 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
                 if signature.by_value != tuple(p.by_val for p in m.params):
                     raise CompileError(f"Список параметров метода {m.name} не соответствует методу {target} "
                                        "(количество или Знач)", m.line, m.col)
+        if m.extension and m.is_func and (message := function_annotation_error(m.extension[0])):
+            if syntax is None or syntax.active_views(m):
+                raise CompileError(message, m.extension_line, m.extension_col or m.col)
         if m.is_async:
             check_await_names(m)
         key = m.name.lower()

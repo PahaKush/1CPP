@@ -198,6 +198,14 @@ class Tok:
         self.closed = closed
 
 
+def unclosed_annotation(t: Tok) -> tuple[str, int, int]:
+    """Незакрытая кавычка или скобка в многострочной аннотации и её координаты."""
+    _, at = annotation_end(t.text, t.text.index("("))
+    offset = t.text.count("\n", 0, at)
+    col = at - t.text.rfind("\n", 0, at) if offset else t.col + at
+    return t.text[at], t.line + offset, col
+
+
 def number_touches_name(t: Tok, following: Tok | None) -> bool:
     return (t.kind == "number" and following is not None and following.kind == "ident"
             and t.line == following.line and t.col + len(t.text) == following.col)

@@ -21,10 +21,10 @@ from ..bsl_lexer import (
     WORD,
     WORD_BLANKS,
     Tok,
-    annotation_end,
     closed_date,
     number_touches_name,
     tokenize_normalized,
+    unclosed_annotation,
     word_blank_error,
 )
 from ..bsl_views import PreprocLine, branch_next, mark_module, possible_views, project_views
@@ -58,6 +58,7 @@ from ..platform_data import (
     available_in,
     common_value_modes,
     extra_declaration_conflict,
+    function_annotation_error,
     listed_in,
     module_var_conflict,
     platform_context,
@@ -575,6 +576,10 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
         statement_boundary(i)
         t = toks[i]
         facts.method_of[i] = in_method
+        # Ошибку после аннотации выдаёт B026. Не начинать здесь тело модуля для B011.
+        if t.text == ";" and i and toks[i - 1].kind == "directive" and not pre_at:
+            i += 1
+            continue
         if expect_start:
             facts.stmt_start[i] = True
             expect_start = False
@@ -901,15 +906,22 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
         if number_touches_name(t, nx):
             add(t, "B025", "Неправильная константа типа Число — отделите имя от числа")
         if t.kind == "directive" and not t.closed:
-            _, at = annotation_end(t.text, t.text.index("("))
+            mark, line, col = unclosed_annotation(t)
             code, problem = {
                 '"': ("B009", "строка"), "'": ("B014", "дата"), "(": ("B026", "скобка"),
-            }[t.text[at]]
-            offset = t.text.count("\n", 0, at)
-            col = at - t.text.rfind("\n", 0, at) if offset else t.col + at
-            out.append(Diagnostic(t.line + offset, col, code, f"незакрытая {problem} в аннотации"))
+            }[mark]
+            out.append(Diagnostic(line, col, code, f"незакрытая {problem} в аннотации"))
         elif t.kind == "directive" and facts.declaration_modes[i]:
             out.extend(_annotation_issues(t))
+            if nx is not None and nx.text == ";" and not pre_at:
+                add(nx, "B026", "после директивы ожидается объявление без промежуточной точки с запятой")
+        if i in facts.headers and t.low in ("function", "функция") and not pre_at:
+            j = i - 2 if prev and prev.low in ASYNC_WORDS else i - 1
+            while j >= 0 and toks[j].kind == "directive":
+                annotation = toks[j]
+                if annotation.closed and (message := function_annotation_error(directive_name(annotation.text))):
+                    out.append(Diagnostic(annotation.line, annotation.col + 1, "B026", message))
+                j -= 1
         if line_starts is not None and t.kind in ("ident", "number", "label", "directive"):
             size = WORD.match(t.text, 1).end() if t.kind == "directive" else len(t.text)
             if message := word_blank_error(norm, line_starts[t.line - 1] + t.col - 1 + size):

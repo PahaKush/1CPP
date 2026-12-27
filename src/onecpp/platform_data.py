@@ -24,6 +24,12 @@ EDIT_ANNOTATIONS = frozenset({"изменениеиконтроль", "changeand
 EXTENSION_ANNOTATIONS = BEFORE_AFTER_ANNOTATIONS | EDIT_ANNOTATIONS | {"вместо", "around"}
 
 
+def function_annotation_error(name: str) -> str | None:
+    if name.lower() in BEFORE_AFTER_ANNOTATIONS:
+        return f"Аннотацию &{name} нельзя применять к функциям"
+    return None
+
+
 # ---------- таблицы API платформы (data/*.txt) ----------
 
 

@@ -44,6 +44,9 @@ def preproc_condition(text: str) -> str | None:
     if not text.startswith("#"):
         with_hash = "#" + text
         text = with_hash if BSL_DIRECTIVES.get(_directive_word(with_hash)) in ("if", "elif") else "#Если " + text
+        text = text.partition("//")[0].rstrip(" \t")
+        if not re.search(r"\b(?:тогда|then)$", text, re.I):
+            text += " Тогда"
     return _condition_views(text, _LEGACY_SYMBOLS)
 
 

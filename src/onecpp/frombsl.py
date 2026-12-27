@@ -67,7 +67,7 @@ from .bsl_views import project_views
 from .errors import CompileError, too_deep
 from .lexer import KEYWORDS as WORDS_1CPP
 from .lexer import RESERVED_PREFIX, RESERVED_SOURCE_NAMES, RESERVED_TYPE_NAMES
-from .platform_data import EXTENSION_ANNOTATIONS
+from .platform_data import EXTENSION_ANNOTATIONS, function_annotation_error
 from .preproc import BRANCH_KINDS, DIRECTIVES, parse_bsl_directive
 
 __all__ = [
@@ -767,6 +767,8 @@ def validate_directives(module: Module) -> None:
                 target = bsl_parser.extension_target(text)
                 if extension or not target:
                     raise error(text, line, "Ожидается одна аннотация расширения с именем метода")
+                if it.is_func and (message := function_annotation_error(directive_name(text))):
+                    raise error(text, line, message)
                 extension = True
                 i = bisect_right(branches, line)
                 if i < len(branches) and branches[i] < it.line:
