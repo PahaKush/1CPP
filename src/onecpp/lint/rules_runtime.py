@@ -194,7 +194,7 @@ class RuntimeRules:
                     if bad:
                         self.add("W204", n.args[0], f"Ошибка при вызове конструктора (Структура): неправильное имя ключа «{bad[0]}»")
                 elif n.args and (rule := COLLECTION_CONSTRUCTORS.get(n.type_name.lower())):
-                    if literal_type(n.args[0]) not in (None, rule.argument):
+                    if rule.argument and literal_type(n.args[0]) not in (None, rule.argument):
                         self.add("W204", n.args[0], f"Ошибка при вызове конструктора ({kind}). "
                                                     f"Ожидается {rule.argument}")
                 elif kind == "ФиксированнаяСтруктура" and n.args:

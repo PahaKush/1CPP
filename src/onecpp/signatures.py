@@ -15,14 +15,18 @@ CALLBACK_RUNNERS = frozenset({"выполнитьобработкуоповещ�
 
 class CollectionConstructor(NamedTuple):
     counts: tuple[int, ...]
-    argument: str
+    argument: str | None
     message: str
 
 
 # Статический Новый проверяет число аргументов до исполнения, тип — при вызове.
 COLLECTION_CONSTRUCTORS = {
-    name.lower(): CollectionConstructor(counts, argument, f"Конструктор не найден для Новый {name}. {hint} {argument}")
+    name.lower(): CollectionConstructor(counts, argument, f"Конструктор не найден для Новый {name}. {hint}"
+                                        + (f" {argument}" if argument else ""))
     for ru, en, counts, hint, argument in (
+        ("ТаблицаЗначений", "ValueTable", (0,), "Уберите аргументы", None),
+        ("СписокЗначений", "ValueList", (0,), "Уберите аргументы", None),
+        ("ДеревоЗначений", "ValueTree", (0,), "Уберите аргументы", None),
         ("Соответствие", "Map", (0, 1), "Допустим один необязательный аргумент", "ФиксированноеСоответствие"),
         ("ФиксированныйМассив", "FixedArray", (1,), "Нужен один аргумент", "Массив"),
         ("ФиксированноеСоответствие", "FixedMap", (1,), "Нужен один аргумент", "Соответствие"),

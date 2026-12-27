@@ -729,8 +729,9 @@ class Types:
         elif t in ("Массив", "ФиксированныйМассив") and (isinstance(n.index, StringLit) or index_type == "Строка"):
             label = n.index.value if isinstance(n.index, StringLit) else getattr(n.index, "name", index_type)
             self.add("W201", n, f"Поле объекта не обнаружено ({label}): у массива индекс — число")
-        elif t in ("Массив", "ФиксированныйМассив") and index is not None and index < 0:
-            self.add("W201", n, f"{rt.INDEX_ERR}: индекс {index} меньше 0 (последний элемент — М[М.ВГраница()])")
+        elif t in INDEXED_BY_NUMBER and index is not None and index < 0:
+            last = "М.ВГраница()" if t in ("Массив", "ФиксированныйМассив") else "М.Количество() - 1"
+            self.add("W201", n, f"{rt.INDEX_ERR}: индекс {index} меньше 0 (последний элемент — М[{last}])")
         elif t in ("Массив", "ФиксированныйМассив") and (index_type in ("Булево", "Неопределено", "NULL", "Дата")
                                 or index_type in COLLECTIONS or platform_method_table(index_type) is not None):
             self.add("W201", n, "Получение элемента по индексу для значения не определено: у массива индекс — число")
