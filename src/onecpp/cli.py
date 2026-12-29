@@ -11,6 +11,7 @@
                [--file-root КАТАЛОГ [--allow-write]] [--http-scenario ФАЙЛ] [арг ...]
     onecpp test файл.1cpp|модуль.bsl|каталог [--list | --watch] [--format text|json|junit] [-k ИМЯ] [--tag ТЕГ] [--exclude-tag ТЕГ]
                 [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ] [--http-scenario ФАЙЛ]
+    onecpp verify файл.1cpp|модуль.bsl|каталог [--strict] [--format text|json|junit]  анализ, запросы и тесты
     onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
                                                                     проверки (common — общий модуль: без Перем и тела)
     onecpp check каталог [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] то же для конфигурации: <Имя>.1cpp —
@@ -18,11 +19,11 @@
     onecpp bslcheck модуль.bsl|каталог … [--context …] [--config ВЫГРУЗКА]    проверка BSL
     onecpp frombsl модуль.bsl [-o модуль.1cpp]                 перевод BSL в 1C++
 
-check принимает --style, --audit и --performance. Для проверки запросов в check и bslcheck
-выберите --queries или --query-style с дополнительными рекомендациями.
---config ВЫГРУЗКА задаёт каталог XML для bsl, check, bslcheck и run в эмуляторе.
-bsl и check проверяют имена и вызовы по данным конфигурации (E100, E101).
-Для check, bslcheck и run укажите --metadata-extension ВЫГРУЗКА для каждого расширения.
+check и verify принимают --style, --audit и --performance. В verify проверка запросов
+включена всегда. В check и bslcheck выберите --queries или --query-style.
+--config ВЫГРУЗКА задаёт каталог XML для bsl, check, bslcheck, verify и run в эмуляторе.
+bsl, check и verify проверяют имена и вызовы по данным конфигурации (E100, E101).
+Для check, bslcheck, verify и run укажите --metadata-extension ВЫГРУЗКА для каждого расширения.
 
 --extern ФАЙЛ — имена глобального контекста конфигурации, которых нет среди
 проверяемых модулей: общие модули на BSL (МойОбщийМодуль), Перем … Экспорт
@@ -35,18 +36,15 @@ check показывает и B005, B006 bslcheck по BSL транслятор�
 &НаКлиентеНаСервереБезКонтекста, в команде (--context command) — &НаКлиентеНаСервере.
 В общем модуле они остаются без директивы. Без подсказок модуль с директивами считается формой.
 
-run выполняет программу в эмуляторе байт-кода (vm, по умолчанию) или в
-OneScript (oscript) — настоящей среде BSL с полной стандартной библиотекой.
-У run нет предела шагов по умолчанию, у test предел 2 млн на случай. --max-steps N
-останавливает его после N операций, OneScript --timeout С — через С секунд (по
-умолчанию 120). bsl --check проверяет результат через oscript -check (строже
-1С-предупреждений транспилятора: чтение неопределённой переменной — ошибка).
+run выполняет программу в ВМ. Для отдельного файла 1C++ доступен --engine oscript.
+Предел --max-steps N по умолчанию у test и verify равен 2 млн операций на случай,
+у run ограничения нет. Для OneScript --timeout задаётся в секундах (по умолчанию 120).
+bsl --check проверяет результат через oscript -check.
 
-Ошибки печатаются как «файл:строка[:колонка]: текст» — строки исходника 1C++,
-в том числе для ошибок из OneScript. Коды: 2 — ошибка компиляции, 1 — ошибка
-выполнения, 3 — нарушение модели байт-кода (ошибка компилятора), 4 — предел
-эмулятора (функции или типа нет в эмуляторе, превышен --max-steps, глубина вызовов, длина строки) или OneScript
-(--timeout), 130 — прервано Ctrl+C. Предупреждения — в stderr.
+Коды выхода. 0 — успех, 1 — ошибка выполнения, сбой проверки или блокирующее
+предупреждение, 2 — ошибка входных данных, компиляции или пустая выборка,
+3 — нарушение модели байт-кода, 4 — ограничение ВМ или таймаут OneScript,
+130 — прервано Ctrl+C. Для отчётов test и verify используйте --format json или junit.
 """
 
 from __future__ import annotations
@@ -200,7 +198,7 @@ def _module_config_context(cfg, stem: str, context: str | None, module=None, *, 
 
 def _source_diagnostics(module, source, ctx, a, extern):
     """Проверка отдельного исходника, в том числе модуля выгрузки в смешанном каталоге."""
-    from .lint import lint, platform_rules
+    from .lint import lint, merge_platform_diagnostics, platform_rules
     from .semantic import check_methods_only, prepare
 
     common = a.module == "common"
@@ -213,10 +211,7 @@ def _source_diagnostics(module, source, ctx, a, extern):
     diags = lint(prepared, info=a.info, extern=extern, form=form,
                  audit=a.audit, performance=a.performance, queries=a.queries, query_style=a.query_style, style=a.style)
     platform = platform_rules(prepared, source, a.context, extern=extern)
-    if ctx is not None:
-        unknown_calls = {(d.line, d.col) for d in diags if d.code == "E101"}
-        platform = [d for d in platform if d.code != "B006" or (d.line, d.col) not in unknown_calls]
-    return sorted(diags + platform, key=lambda d: (d.line, d.col, d.code))
+    return merge_platform_diagnostics(diags, platform)
 
 
 def _check_dir(path: Path, a, extern: frozenset[str]) -> int:
@@ -543,6 +538,41 @@ def _print_result(result, *, cached=False):
             _print(f"  {message}")
 
 
+def _verify_diagnostics(path, files, sources, source, a):
+    """Статический анализ того же снимка, который пойдёт в ВМ."""
+    from . import bslcheck
+    from .configuration import read_configuration, standalone_context
+    from .linker import check_modules
+    from .testing import Finding
+
+    cfg = read_configuration(a.config, extensions=a.metadata_extension) if a.config else None
+    if files:
+        contexts = None
+        if cfg:
+            contexts = {name: _module_config_context(cfg, name, a.context, common=True) for name in files}
+        originals = {name: (file, source.sources[name]) for name, file in files.items()}
+        _, found = check_modules(sources, context=a.context, contexts=contexts, originals=originals,
+                                 info=a.info, style=a.style, audit=a.audit, performance=a.performance,
+                                 queries=True, query_style=a.query_style)
+    elif path.suffix.lower() == ".bsl":
+        kind, ctx = _bsl_context(path, cfg, a.context)
+        found = bslcheck.check(sources[""], path, kind, config=ctx, queries=True, query_style=a.query_style)
+        if ctx is not None:
+            from .lint import config_errors, merge_platform_diagnostics
+            from .semantic import prepare
+
+            errors = config_errors(prepare(source, ctx).module, ctx)
+            found = merge_platform_diagnostics(errors, found)
+    else:
+        ctx = (_module_config_context(cfg, path.stem, a.context, source) if cfg
+               else standalone_context(a.context) if a.context else None)
+        found = _source_diagnostics(source, sources[""], ctx, a, frozenset())
+    return tuple(Finding(str(files[d.module] if files else path), d.module if files else "",
+                         d.line, d.col, d.code, d.message,
+                         d.code.startswith("E") or a.strict and d.code.startswith(("B", "W")))
+                 for d in found)
+
+
 def _test_report(path: Path, a, watch=None):
     from .http_transport import HTTPScenario
     from .linker import LinkError, link, module_files, read_modules
@@ -555,6 +585,7 @@ def _test_report(path: Path, a, watch=None):
     pattern = a.keyword.casefold()
     current = path
     plan = None
+    diagnostics = () if a.command == "verify" else None
 
     def parse_source(name, text):
         nonlocal current
@@ -590,6 +621,10 @@ def _test_report(path: Path, a, watch=None):
             source = (link(sources, vm_only=True, parse_source=parse_source) if files
                       else parse_source("", sources[""]))
             current = path
+            if diagnostics is not None:
+                diagnostics = _verify_diagnostics(path, files, sources, source, a)
+                if any(d.code.startswith("E") for d in diagnostics):
+                    return Report(None, (), 2, "analysis", diagnostics=diagnostics)
             plan = plan_tests(source, select=selected,
                               files={k: str(v) for k, v in files.items()} or {"": str(path)})
         http = local = None
@@ -611,12 +646,13 @@ def _test_report(path: Path, a, watch=None):
         issue = Problem("analysis", status, message, str(file),
                         module or (file.stem if file in files.values() else ""),
                         getattr(e, "line", getattr(e, "lineno", 0)), getattr(e, "col", getattr(e, "colno", 0)))
-        report = Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,))
+        report = Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,), diagnostics)
         if watch:
             watch.failed(report, source_error=plan is None and isinstance(e, (CompileError, EmulatorLimit)))
         return report
     options = dict(strict=a.strict, fail_fast=a.fail_fast, files_factory=local.fork if local else MemoryFiles,
-                   clock_factory=a.clock_factory, http=http, on_result=_print_result if a.format == "text" else None,
+                   clock_factory=a.clock_factory, http=http,
+                   on_result=_print_result if a.format == "text" and diagnostics is None else None,
                    max_steps=a.max_steps or DEFAULT_MAX_STEPS)
     if watch:
         report = watch.run(plan, environment=(local._original if local else None, http._steps if http else None),
@@ -625,6 +661,9 @@ def _test_report(path: Path, a, watch=None):
             return None
     else:
         report = report_tests(plan, listing=a.list_tests, **options)
+    if diagnostics is not None:
+        code = report.exit_code or int(any(d.blocking for d in diagnostics))
+        report = replace(report, diagnostics=diagnostics, exit_code=code)
     if report.stop == "empty":
         message = "не найдено тестов" + (f" по фильтру «{a.keyword}»" if pattern else "")
         for key, tags in (("--tag", a.tag), ("--exclude-tag", a.exclude_tag)):
@@ -639,6 +678,14 @@ def _show_report(report, a, reused=0) -> int:
 
         _print(json_report(report) if a.format == "json" else junit_report(report))
         return report.exit_code
+    if report.diagnostics is not None:
+        for d in report.diagnostics:
+            _print(f"{_where(d.file, d.line, d.col)}: {d.code} {d.message}")
+        _print(f"Анализ и запросы. Замечаний {len(report.diagnostics)}")
+        for result in report.results:
+            _print_result(result)
+        if report.stop == "analysis" and not report.problems:
+            return report.exit_code
     if report.problems:
         for issue in report.problems:
             _error(f"{issue.status} {_where(issue.file, issue.line, issue.col)}: {issue.message}")
@@ -724,17 +771,21 @@ def main(argv: list[str] | None = None) -> int:
                        help="OneScript: остановить через столько секунд (по умолчанию 120)")
     p_run.add_argument("args", nargs="*")
     p_test = sub.add_parser("test", help="выполнить тесты в отдельных ВМ", allow_abbrev=False)
-    p_test.add_argument("file", help="файл .1cpp, .bsl или каталог общих модулей")
+    p_verify = sub.add_parser("verify", help="проверить код и запросы, запустить тесты", allow_abbrev=False)
+    p_verify.set_defaults(list_tests=False, watch=False, queries=True, module=None)
+    p_verify.add_argument("--strict", action="store_true", help="считать ошибкой предупреждения и пропуски")
     p_test.add_argument("--list", dest="list_tests", action="store_true", help="показать выборку без запуска ВМ")
     p_test.add_argument("--watch", action="store_true", help="при изменениях повторять затронутые тесты до Ctrl+C")
-    p_test.add_argument("--format", choices=("text", "json", "junit"), default="text", help="формат отчёта")
-    p_test.add_argument("--tag", action="append", default=[], type=_tag, help="включить любой из заданных тегов")
-    p_test.add_argument("--exclude-tag", action="append", default=[], type=_tag, help="исключить тег")
-    p_test.add_argument("-k", dest="keyword", default="", metavar="ИМЯ", help="часть имени теста без учёта регистра")
     p_test.add_argument("--strict", action="store_true", help="считать пропущенный тест ошибкой")
-    p_test.add_argument("--fail-fast", action="store_true", help="остановиться на первой ошибке")
-    p_test.add_argument("--max-steps", type=_positive_int, help="лимит инструкций на один случай")
-    for parser in (p_run, p_test):
+    for parser in (p_test, p_verify):
+        parser.add_argument("file", help="файл .1cpp, .bsl или каталог общих модулей")
+        parser.add_argument("--format", choices=("text", "json", "junit"), default="text", help="формат отчёта")
+        parser.add_argument("--tag", action="append", default=[], type=_tag, help="включить любой из заданных тегов")
+        parser.add_argument("--exclude-tag", action="append", default=[], type=_tag, help="исключить тег")
+        parser.add_argument("-k", dest="keyword", default="", metavar="ИМЯ", help="часть имени теста без учёта регистра")
+        parser.add_argument("--fail-fast", action="store_true", help="остановиться на первой ошибке")
+        parser.add_argument("--max-steps", type=_positive_int, help="лимит инструкций на один случай")
+    for parser in (p_run, p_test, p_verify):
         parser.add_argument("--http-scenario", metavar="ФАЙЛ", help="сценарий HTTP в формате JSON без доступа к сети")
         parser.add_argument("--file-root", metavar="КАТАЛОГ", help="загрузить в ВМ снимок локального каталога")
         parser.add_argument("--now", dest="clock_factory", type=_clock_factory, default=Clock, metavar="ДАТА",
@@ -742,27 +793,28 @@ def main(argv: list[str] | None = None) -> int:
     p_chk = sub.add_parser("check", help="статический анализ: ошибки компиляции и предупреждения (onecpp.lint)")
     p_chk.add_argument("file", help="файл .1cpp или каталог конфигурации из общих модулей <Имя>.1cpp")
     p_chk.add_argument("--strict", action="store_true", help="есть предупреждения — код 1")
-    p_chk.add_argument("--audit", action="store_true", help="проверить рискованные пути выполнения и операции (W6xx)")
-    p_chk.add_argument("--performance", action="store_true", help="проверить дорогие операции и контекст 1С (W7xx)")
-    p_chk.add_argument("--query-style", action="store_true", help="проверить запросы и их стиль (W8xx, W9xx)")
     p_chk.add_argument("--queries", action="store_true", help="проверить постоянные тексты запросов (W8xx)")
-    p_chk.add_argument("--style", action="store_true", help="проверять стиль 1C++ (W5xx)")
-    p_chk.add_argument("--info", action="store_true", help="показывать и подсказки (I4xx)")
     p_chk.add_argument("--extern", action="append", default=[], metavar="ФАЙЛ",
                        help="имена глобального контекста вне проверяемых модулей (модули на BSL, ПараметрыПриложения)")
-    p_chk.add_argument("--context", choices=tuple(CONTEXT_MODES), default=None,
-                       help="виды компиляции для проверки объявлений, вызовов и доступности имён платформы")
     p_chk.add_argument("--module", choices=["common"], default=None,
                        help="вид модуля: common — общий модуль (только методы: Перем и операторы вне методов — ошибка)")
-    p_chk.add_argument("--config", metavar="ВЫГРУЗКА",
-                       help="выгрузка конфигурации: неизвестные имена и вызовы — ошибки E100/E101 "
-                            "(модуль — по имени файла, Имя, Documents.Имя.ObjectModule…)")
+    for parser in (p_chk, p_verify):
+        parser.add_argument("--audit", action="store_true", help="проверить рискованные пути выполнения и операции (W6xx)")
+        parser.add_argument("--performance", action="store_true", help="проверить дорогие операции и контекст 1С (W7xx)")
+        parser.add_argument("--query-style", action="store_true", help="проверить запросы и их стиль (W8xx, W9xx)")
+        parser.add_argument("--style", action="store_true", help="проверять стиль 1C++ (W5xx)")
+        parser.add_argument("--info", action="store_true", help="показывать и подсказки (I4xx)")
+        parser.add_argument("--context", choices=tuple(CONTEXT_MODES), default=None,
+                           help="виды компиляции для проверки объявлений, вызовов и доступности имён платформы")
+        parser.add_argument("--config", metavar="ВЫГРУЗКА",
+                           help="выгрузка конфигурации: неизвестные имена и вызовы — ошибки E100/E101 "
+                                "(модуль — по имени файла, Имя, Documents.Имя.ObjectModule…)")
     p_bslchk = sub.add_parser("bslcheck", help="проверить синтаксис, имена и обращения к известным типам в BSL")
     p_bslchk.add_argument("paths", nargs="+", metavar="ПУТЬ", help="модуль .bsl или каталог выгрузки")
     p_bslchk.add_argument("--context", choices=("auto", *CONTEXT_MODES), default="auto",
                           help="контекст модуля; auto — по пути в выгрузке (модуль формы, объекта, общий модуль…)")
     p_bslchk.add_argument("--config", metavar="ВЫГРУЗКА", help="Выгрузка для проверки типов, запросов и расширений (W338, W341)")
-    for parser in (p_run, p_chk, p_bslchk):
+    for parser in (p_run, p_chk, p_bslchk, p_verify):
         parser.add_argument("--metadata-extension", action="append", default=[], metavar="ВЫГРУЗКА",
                             help="добавить метаданные расширения к --config (можно повторить)")
     p_bslchk.add_argument("--query-style", action="store_true", help="проверить запросы и их стиль (W8xx, W9xx)")
@@ -806,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         a = ap.parse_args(argv)
-    if a.command in ("run", "check", "bslcheck") and a.metadata_extension and not a.config:
+    if a.command in ("run", "check", "bslcheck", "verify") and a.metadata_extension and not a.config:
         _error("Для --metadata-extension нужна основная конфигурация --config")
         return 2
     if a.command == "run" and a.args and not a.entry:
@@ -827,7 +879,7 @@ def main(argv: list[str] | None = None) -> int:
     common = a.command == "check" and a.module == "common"
     ctx = None
     try:
-        if a.command == "test":
+        if a.command in ("test", "verify"):
             return _test(Path(path), a)
         if a.command in ("check", "run") and Path(path).is_dir():
             if a.command == "run":

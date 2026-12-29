@@ -181,6 +181,13 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
     return sorted(out, key=lambda d: (d.line, d.col, d.code))
 
 
+def merge_platform_diagnostics(diagnostics, platform):
+    """При известном контексте E101 уточняет B006 для того же вызова."""
+    unknown_calls = {(d.line, d.col) for d in diagnostics if d.code == "E101"}
+    combined = diagnostics + [d for d in platform if d.code != "B006" or (d.line, d.col) not in unknown_calls]
+    return sorted(combined, key=lambda d: (d.line, d.col, d.code))
+
+
 def config_errors(module: Module, context: ModuleContext, extern=frozenset()) -> list[Diagnostic]:
     """E100 и E101 модуля в известной конфигурации без остальных правил анализатора — у каталога (check_modules) их
     даёт анализатор склеенного модуля. module — после lower (Prepared.module)."""

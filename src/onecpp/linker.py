@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
@@ -17,7 +18,7 @@ from .configuration import standalone_context
 from .context import ALL_VIEWS, ModuleContext, missing_exports
 from .errors import CompileError, too_deep
 from .lexer import normalize_newlines, read_source, tokenize
-from .lint import config_errors, configuration_warnings, lint, platform_rules
+from .lint import config_errors, configuration_warnings, lint, merge_platform_diagnostics, platform_rules
 from .lint.style import style_warnings
 from .lowering import lower
 from .nodes import (
@@ -440,12 +441,22 @@ def read_modules(path: str | Path, *, files: dict[str, Path] | None = None) -> d
     """Каталог конфигурации: файл <Имя>.1cpp — общий модуль Имя (по алфавиту)."""
     if files is None:
         files = module_files(path)
-    return {name: read_source(file) for name, file in files.items()}
+    sources = {}
+    for name, file in files.items():
+        try:
+            sources[name] = read_source(file)
+        except OSError as exc:
+            if exc.filename is not None:
+                raise
+            # При ошибке декодирования read_source возвращает только описание и смещение байта.
+            raise OSError(errno.EILSEQ, str(exc), str(file)) from None
+    return sources
 
 
 def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(), context: str | None = None,
                   contexts: Mapping[str, ModuleContext | None] | Callable[[str, Module], ModuleContext | None] | None = None,
-                  *, audit: bool = False, performance: bool = False,
+                  *, originals: Mapping[str, tuple[Path, Module]] | None = None,
+                  audit: bool = False, performance: bool = False,
                   queries: bool = False, query_style: bool = False, style: bool = False) -> tuple[Linked, list[ModuleDiagnostic]]:
     """Проверяет вызовы между общими модулями и возвращает сообщения с координатами исходных файлов."""
     limited = standalone_context(context, common=True) if context and contexts is None else None
@@ -460,12 +471,16 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
             contexts[name] = config
         return config
 
-    linked = link(sources, for_check=True, context_for=context_for)
+    def parsed(name, text):
+        return originals[name][1] if originals is not None else parse(text)
+
+    linked = link(sources, for_check=True, context_for=context_for, parse_source=parsed)
     # общие модули каталога — тоже имена глобального контекста: Модуль.Метод() — не имя платформы не из контекста
     names = frozenset(extern) | frozenset(sources)
     new_modules = frozenset(n for n in sources if contexts is not None
                             and not (contexts.get(n) and contexts[n].found_in_dump))
     linked_modules = frozenset(n.lower() for n in sources)
+    bsl_extern = linked_modules | frozenset(n.lower() for n in extern)
     config_extern = frozenset(extern) | new_modules
     platform: list[ModuleDiagnostic] = []
     for name in sources:
@@ -473,20 +488,25 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
         try:
             form = config.directives_split if config else False
             prepared = prepare(linked.sources[name], config, extern=config_extern, form=form)
-            t = BSLTranspiler(context=config, form=form)
-            bsl = t.transpile(prepared)  # дерево разбора транслятор не меняет (ast_utils.transform)
-            found = platform_rules(prepared, sources[name], context, (t, bsl), names)
-            if queries or query_style:
-                from .lint import query_warnings
-                found.extend(query_warnings(prepared, query_style))
-            if style:
-                # Секции, параметры и подавления принадлежат исходному файлу.
-                found.extend(style_warnings(prepared))
+            if originals is not None and originals[name][0].suffix.lower() == ".bsl":
+                from .bslcheck import check
+
+                # Для BSL сохраняем исходные ветви препроцессора и позиции запроса.
+                found = check(sources[name], originals[name][0], config=config, queries=queries,
+                              query_style=query_style, extern=bsl_extern)
+            else:
+                t = BSLTranspiler(context=config, form=form)
+                bsl = t.transpile(prepared)
+                found = platform_rules(prepared, sources[name], context, (t, bsl), names)
+                if queries or query_style:
+                    from .lint import query_warnings
+                    found.extend(query_warnings(prepared, query_style))
+                if style:
+                    found.extend(style_warnings(prepared))
             if config is not None:
                 # Для известных модулей видимость задаёт выгрузка. Сигнатуры модулей каталога берутся из его файлов.
                 errors = config_errors(prepared.module, config, config_extern)
-                unknown_calls = {(d.line, d.col) for d in errors if d.code == "E101"}
-                found = [d for d in found if d.code != "B006" or (d.line, d.col) not in unknown_calls] + errors
+                found = merge_platform_diagnostics(errors, found)
                 if config.complete:
                     found.extend(configuration_warnings(prepared.module, config, config_extern, linked_modules))
         except CompileError as e:

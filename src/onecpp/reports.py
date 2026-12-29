@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 PahaKush
 
-"""Машиночитаемые отчёты команды onecpp test."""
+"""Машиночитаемые отчёты onecpp test и verify."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ def json_report(report: Report) -> str:
                 statuses={status: totals[status] for status in statuses},
                 problems=[asdict(p) for p in report.problems],
                 cases=[_case(case, result, report.listing) for case, result in report.items()])
+    if report.diagnostics is not None:
+        data.update(mode="verify", diagnostics=[asdict(d) for d in report.diagnostics])
     return json.dumps(data, ensure_ascii=False, allow_nan=False)
 
 
@@ -68,6 +70,21 @@ def junit_report(report: Report) -> str:
         if name not in suites:
             suites[name] = ET.SubElement(root, "testsuite", name=name)
         return suites[name]
+
+    if report.diagnostics:
+        analysis = suite("onecpp.analysis")
+        notes = []
+        for i, d in enumerate(report.diagnostics, 1):
+            text = f"{d.file}:{d.line}:{d.col}: {d.code} {d.message}"
+            if not d.blocking:
+                notes.append(text)
+                continue
+            node = ET.SubElement(analysis, "testcase", classname="onecpp.analysis", name=f"{d.code}[{i}]",
+                                 time="0", file=d.file, line=str(d.line))
+            tag = "error" if d.code.startswith("E") else "failure"
+            ET.SubElement(node, tag, type=d.code, message=d.message).text = text
+        if notes:
+            ET.SubElement(analysis, "system-err").text = "\n".join(notes)
 
     if report.problems:
         first = report.problems[0]

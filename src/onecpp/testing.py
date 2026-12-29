@@ -374,6 +374,17 @@ def run_tests(source: str | Module | Linked | TestPlan, *, select: Callable[[Cas
 
 
 @dataclass(frozen=True)
+class Finding:
+    file: str
+    module: str
+    line: int
+    col: int
+    code: str
+    message: str
+    blocking: bool
+
+
+@dataclass(frozen=True)
 class Report:
     plan: TestPlan | None
     results: tuple[Result, ...]
@@ -381,6 +392,7 @@ class Report:
     stop: str = ""
     listing: bool = False
     problems: tuple[Problem, ...] = ()
+    diagnostics: tuple[Finding, ...] | None = None
 
     def items(self) -> Iterator[tuple[Case, Result | None]]:
         if self.plan:
