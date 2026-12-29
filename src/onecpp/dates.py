@@ -35,7 +35,7 @@ def _date_parts(y, mo, d, h=0, mi=0, s=0) -> _dt.datetime:
     try:
         return _dt.datetime(y, mo, d, h, mi, s)
     except ValueError:
-        raise OneCError(DATE_ERR) from None
+        raise OneCError(DATE_ERR, cause=None) from None
 
 
 def to_date(v) -> _dt.datetime:
@@ -50,8 +50,8 @@ def to_date(v) -> _dt.datetime:
             try:
                 return date_from_value(text.ljust(14, "0"))
             except ValueError:
-                raise OneCError(DATE_ERR) from None
-    raise OneCError(DATE_ERR)
+                raise OneCError(DATE_ERR, cause=None) from None
+    raise OneCError(DATE_ERR, cause=None)
 
 
 def add_seconds(d: _dt.datetime, x: Decimal) -> _dt.datetime:
@@ -81,7 +81,7 @@ def present_date(d: _dt.datetime) -> str:
 def _date_component(value) -> int:
     number = to_number(value)
     if not -10000 < number < 10000:
-        raise OneCError(DATE_ERR)
+        raise OneCError(DATE_ERR, cause=None)
     return int(number)
 
 

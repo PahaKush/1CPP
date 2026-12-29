@@ -137,31 +137,79 @@ class Iterator:
         self.items, self.pos = items, 0
 
 
-@dataclass(eq=False)
+_PENDING = object()
+_CYCLE = object()
+
+
 class Promise:
-    """Результат собственной асинхронной функции. Повторное ожидание сохраняет значение или ошибку."""
+    """Результат асинхронной функции или внешнего события. Повторное ожидание сохраняет значение или ошибку."""
 
-    done: bool = False
-    value: object = None
-    error: ErrorInfo | None = None
+    def __init__(self, *, owner=None, external=False, number=0):
+        self._owner = owner
+        self._external = external
+        self._number = number
+        self._value = _PENDING
+        self._error: ErrorInfo | None = None
 
-    def resolved(self) -> Promise | None:
+    def _settle(self, value, error: ErrorInfo | None):
+        if self._value is not _PENDING:
+            raise ValueError("Обещание уже завершено")
+        if isinstance(value, Promise) and error is None:
+            # Связь всегда ведёт в конец цепочки. Замыкание кольца не удерживает её участников.
+            target = value._target()
+            value = _CYCLE if target is self else target
+        self._value = value if error is None else None
+        self._error = error
+
+    @property
+    def _cyclic(self) -> bool:
+        return self._value is _CYCLE
+
+    @property
+    def _finished(self) -> bool:
+        return self._value is not _PENDING and not self._cyclic and not isinstance(self._value, Promise)
+
+    def _target(self, *, owner=None) -> Promise:
+        """Конец цепочки возвратов, включая ещё не завершённое обещание."""
         current = self
-        seen = set()
-        while current.done and isinstance(current.value, Promise):
-            if current in seen:
-                raise EmulatorLimit("Циклическая зависимость обещаний")
-            seen.add(current)
-            current = current.value
-        return current if current.done else None
+        while isinstance(current._value, Promise):
+            current = current._value
+        if owner is not None and current._owner is not owner and not current._finished:
+            raise EmulatorLimit("Нельзя ждать незавершённое обещание из другого сеанса ВМ")
+        if current is not self:
+            self._value = current
+        return current
+
+    def _pending(self, owner) -> Promise | None:
+        target = self._target(owner=owner)
+        return None if target._finished else target
+
+    def resolved(self, *, owner=None) -> Promise | None:
+        target = self._target(owner=owner)
+        return target if target._finished else None
+
+    @property
+    def done(self) -> bool:
+        return self.resolved() is not None
+
+    @property
+    def value(self):
+        final = self.resolved()
+        return final._value if final is not None else None
+
+    @property
+    def error(self) -> ErrorInfo | None:
+        return self._target()._error
 
     def result(self):
-        final = self.resolved()
-        if final is None:
+        final = self._target()
+        if final._cyclic:
+            raise EmulatorLimit("Циклическая зависимость обещаний")
+        if final._value is _PENDING:
             raise EmulatorLimit("Обещание не завершено")
-        if final.error:
-            raise final.error.error()
-        return final.value
+        if final._error is not None:
+            raise final._error.error()
+        return final._value
 
 
 class TypeValue:
@@ -193,19 +241,19 @@ class PlatformObject:
     TYPE = ""
 
     def get_prop(self, name: str):
-        raise OneCError(f"Поле объекта не обнаружено ({name})")
+        raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
 
     def set_prop(self, name: str, value) -> None:
-        raise OneCError(f"Поле объекта не обнаружено ({name})")
+        raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
 
     def props(self) -> list[str]:
         return []
 
     def call(self, name: str, args: list, as_func: bool):
-        raise OneCError(f"Метод объекта не обнаружен ({name})")
+        raise OneCError(f"Метод объекта не обнаружен ({name})", cause=None)
 
     def get_index(self, key):
-        raise OneCError("Получение элемента по индексу для значения не определено")
+        raise OneCError("Получение элемента по индексу для значения не определено", cause=None)
 
     def set_index(self, key, value) -> None:
         raise OneCError("Установка элемента по индексу для значения не определена")
@@ -613,7 +661,7 @@ def to_bool(v) -> bool:
         return v != 0
     if isinstance(v, str) and v.strip(WHITESPACE_1C).lower() in BOOL_WORDS:
         return BOOL_WORDS[v.strip(WHITESPACE_1C).lower()]
-    raise OneCError("Преобразование значения к типу Булево не может быть выполнено")
+    raise OneCError("Преобразование значения к типу Булево не может быть выполнено", cause=None)
 
 
 MAX_STRING = 50_000_000
@@ -704,7 +752,7 @@ def compare(op: str, a, b) -> bool:
         or (isinstance(a, _dt.datetime) and isinstance(b, _dt.datetime))
     )
     if not same:
-        raise OneCError(COMPARE_ERR)
+        raise OneCError(COMPARE_ERR, cause=None)
     if isinstance(a, str):
         a, b = collation_key(a), collation_key(b)
     return {"<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[op]
@@ -718,9 +766,9 @@ INDEX_ERR = "Индекс находится за границами масси�
 
 def _index(v, size: int) -> int:
     if isinstance(v, bool) or not isinstance(v, Decimal):
-        raise OneCError("Получение элемента по индексу для значения не определено")
+        raise OneCError("Получение элемента по индексу для значения не определено", cause=None)
     if v < 0 or v >= size:
-        raise OneCError(INDEX_ERR)
+        raise OneCError(INDEX_ERR, cause=None)
     return int(v)
 
 
@@ -734,26 +782,26 @@ def check_collection_work(size: int, operation: str) -> None:
                             .replace(",", " "))
 
 
-def _method_int32(v, name: str) -> int:
+def _method_int32(v, name: str, *, parameter=None) -> int:
     """Числовой аргумент метода коллекции. Допустимые границы зависят от операции."""
     try:
         return int32(v)
     except (OneCError, ArithmeticError):
-        raise OneCError(f"Ошибка при вызове метода контекста ({name})") from None
+        raise _context_error(name, reason=parameter_reason(parameter) if parameter else None) from None
 
 
 def _method_index(v, size: int | None, name: str) -> int:
     """Номер у методов массива Получить, Установить, Удалить, Вставить: приводится к числу (Истина — 1, "1" — 1), дробь
     к нулю отбрасывается (-0.5 — 0), вне диапазона (size None — сверху без границы) и не число — «Ошибка при вызове
     метода контекста (Имя)»."""
-    i = _method_int32(v, name)
+    i = _method_int32(v, name, parameter=1)
     if i < 0 or size is not None and i >= size:
-        raise OneCError(f"Ошибка при вызове метода контекста ({name})")
+        raise _context_error(name, reason="Значение индекса выходит за границы диапазона")
     return i
 
 
 def not_object(name: str) -> OneCError:
-    return OneCError(f"Значение не является значением объектного типа ({name})")
+    return OneCError(f"Значение не является значением объектного типа ({name})", cause=None)
 
 
 # Для имени модуля и исходной строки нужен модуль 1С. Причины известны лишь для части ошибок.
@@ -775,7 +823,7 @@ def get_prop(obj, name: str):
         return obj.get_prop(name)
     if isinstance(obj, Structure):
         if key not in obj.data:
-            raise OneCError(f"Поле объекта не обнаружено ({name})")
+            raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
         return obj.data[key][1]
     if isinstance(obj, KeyValue) and key in ("ключ", "key"):
         return obj.key
@@ -790,10 +838,10 @@ def get_prop(obj, name: str):
                             f"программу в 1С или в OneScript")
     if isinstance(obj, GlobalObject):
         if key not in obj.fields:
-            raise OneCError(f"Поле объекта не обнаружено ({name})")
+            raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
         return obj.fields[key]
     if isinstance(obj, (Array, Map, KeyValue, ErrorInfo)):
-        raise OneCError(f"Поле объекта не обнаружено ({name})")
+        raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
     raise not_object(name)
 
 
@@ -803,13 +851,13 @@ def set_prop(obj, name: str, value) -> None:
         return
     if isinstance(obj, Structure):
         if name.lower() not in obj.data:
-            raise OneCError(f"Поле объекта не обнаружено ({name})")
+            raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
         obj.data[name.lower()][1] = value
         return
     if isinstance(obj, GlobalObject) and name.lower() in obj.fields:
         raise OneCError(f"Поле объекта недоступно для записи ({obj.spelling[name.lower()]})")
     if isinstance(obj, (Array, Map, KeyValue, ErrorInfo, GlobalObject)):
-        raise OneCError(f"Поле объекта не обнаружено ({name})")
+        raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
     raise not_object(name)
 
 
@@ -833,14 +881,14 @@ def get_index(obj, key):
         return obj.get_index(key)
     if isinstance(obj, Array):
         if isinstance(key, str):
-            raise OneCError(f"Поле объекта не обнаружено ({key})")
+            raise OneCError(f"Поле объекта не обнаружено ({key})", cause=None)
         return obj.items[_index(key, len(obj.items))]
     if isinstance(obj, Map):
         entry = obj.data.get(map_key(key))
         return entry[1] if entry else None
     if isinstance(obj, (Structure, GlobalObject)) and isinstance(key, str):
         return get_prop(obj, key)
-    raise OneCError("Получение элемента по индексу для значения не определено")
+    raise OneCError("Получение элемента по индексу для значения не определено", cause=None)
 
 
 def set_index(obj, key, value) -> None:
@@ -849,7 +897,7 @@ def set_index(obj, key, value) -> None:
         return
     if isinstance(obj, Array):
         if isinstance(key, str):
-            raise OneCError(f"Поле объекта не обнаружено ({key})")
+            raise OneCError(f"Поле объекта не обнаружено ({key})", cause=None)
         obj.items[_index(key, len(obj.items))] = value
     elif isinstance(obj, Map):
         obj.data[map_key(key)] = [key, value]
@@ -939,11 +987,11 @@ def call_method(obj, name: str, args: list, as_func: bool = True):
     elif isinstance(obj, Map):
         table = _MAP_METHODS
     elif isinstance(obj, (KeyValue, ErrorInfo, GlobalObject)):
-        raise OneCError(f"Метод объекта не обнаружен ({name})")
+        raise OneCError(f"Метод объекта не обнаружен ({name})", cause=None)
     else:
         raise not_object(name)
     if key not in table:
-        raise OneCError(f"Метод объекта не обнаружен ({name})")
+        raise OneCError(f"Метод объекта не обнаружен ({name})", cause=None)
     low, high, is_func = table[key]
     if len(args) < low:
         raise OneCError("Недостаточно фактических параметров")
@@ -1016,13 +1064,13 @@ TYPE_ALIASES = {"array": "массив", "structure": "структура", "map
 
 def _new_array(dims: list):
     sizes = []
-    for dimension in dims:
+    for pos, dimension in enumerate(dims, 1):
         try:
             size = to_number(dimension)
         except OneCError:
-            size = Decimal(0)
+            raise OneCError("Ошибка при вызове конструктора (Массив)", cause=ErrorInfo(parameter_reason(pos))) from None
         if size < 1:
-            raise OneCError("Ошибка при вызове конструктора (Массив)")
+            raise OneCError("Ошибка при вызове конструктора (Массив)", cause=ErrorInfo(parameter_reason(pos, invalid=True)))
         sizes.append(size)
     width, total = 1, 0
     for i, size in enumerate(sizes):
@@ -1076,7 +1124,8 @@ def new_object(type_name_: str, args: list, *, dynamic: bool = False):
             # ключ «Да», Структура(Неопределено) — пустая; неправильное имя ключа — ошибка конструктора.
             keys = [k for k in present(args[0]).split(",") if k.strip()]
             if not all(valid_key(k) for k in keys):
-                raise OneCError("Ошибка при вызове конструктора (Структура)")
+                raise OneCError("Ошибка при вызове конструктора (Структура)",
+                                cause=ErrorInfo(parameter_reason(1, invalid=True)))
             for i, k in enumerate(keys):
                 s.insert(k, args[i + 1] if i + 1 < len(args) else None)
         return s
@@ -1316,7 +1365,7 @@ def str_find_options(length: int | None, direction=_ABSENT, start=_ABSENT, occur
     if start not in (_ABSENT, None):
         start_index = whole(start)
         if start_index < 1 or (length is not None and start_index > max(length, 1)):
-            raise _context_error("СтрНайти")
+            raise _context_error("СтрНайти", reason=parameter_reason(4, invalid=True))
         pos = int(start_index) if length is not None else None
     count = 1 if occurrence in (_ABSENT, None) else whole(occurrence)
     if count == 0:
@@ -1449,12 +1498,12 @@ class XmlDataType(PlatformObject):
             return self.name
         if key in ("uriпространстваимен", "namespaceuri"):
             return self.uri
-        raise OneCError(f"Поле объекта не обнаружено ({name})")
+        raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
 
     def set_prop(self, name: str, value) -> None:
         if name.lower() in ("имятипа", "typename", "uriпространстваимен", "namespaceuri"):
             raise EmulatorLimit(f"запись свойства {name} у ТипДанныхXML эмулятор не поддерживает")
-        raise OneCError(f"Поле объекта не обнаружено ({name})")
+        raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
 
 
 _XS = "http://www.w3.org/2001/XMLSchema"
@@ -1490,7 +1539,7 @@ _XML_DATE = re.compile(r"[ \t\r\n]*([0-9]{4})-([0-9]{2})-([0-9]{2})(?:T([0-9]{2}
 
 def _xml_value(t, text):
     if not isinstance(t, TypeValue) or not isinstance(text, str):
-        raise _context_error("XMLЗначение")
+        raise _context_error("XMLЗначение", reason=parameter_reason(1 if not isinstance(t, TypeValue) else 2))
     name = t.name
     if name == "Строка":
         return text
@@ -1515,7 +1564,7 @@ def _xml_value(t, text):
     if name == "Число":
         body = text.lstrip(" \t\r\n")
         if not text or body and body[0] not in "+-.0123456789":
-            raise _context_error("XMLЗначение")
+            raise _context_error("XMLЗначение", reason="Ошибка преобразования данных XML")
         m = _XML_NUMBER.match(body)
         sign, ip, fp = m.groups()
         digits, exponent = _decimal_fields(ip, fp or "", 0)
@@ -1530,11 +1579,11 @@ def _xml_value(t, text):
             return True
         if low in ("false", "0"):
             return False
-        raise _context_error("XMLЗначение")
+        raise _context_error("XMLЗначение", reason="Ошибка преобразования данных XML")
     if name == "Дата":
         m = _XML_DATE.fullmatch(text)
         if m is None or m.group(8).strip(" \t\r\n"):
-            raise _context_error("XMLЗначение")
+            raise _context_error("XMLЗначение", reason="Ошибка преобразования данных XML")
         if m.group(7):
             raise EmulatorLimit("XMLЗначение даты с часовым поясом эмулятор не считает (1С переводит её в местное время)")
         if m.group(8):
@@ -1542,7 +1591,7 @@ def _xml_value(t, text):
         try:
             return _dt.datetime(*(int(g) if g else 0 for g in m.groups()[:6]))
         except ValueError:
-            raise _context_error("XMLЗначение") from None
+            raise _context_error("XMLЗначение", reason="Ошибка преобразования данных XML") from None
     raise _context_error("XMLЗначение")
 
 
@@ -1559,6 +1608,11 @@ def _str_replace(s, old, new):
     # длина — до замены: СтрЗаменить(С, "а", "аааа") в цикле растёт вчетверо за шаг (предел — check_length)
     check_length(len(s) + s.count(old) * (len(new) - len(old)), "результат СтрЗаменить")
     return s.replace(old, new)
+
+
+def parameter_reason(number: int, *, invalid=False) -> str:
+    kind = "Недопустимое значение параметра" if invalid else "Несоответствие типов"
+    return f"{kind} (параметр номер '{number}')"
 
 
 def _context_error(name: str, *, reason: str | None = None) -> OneCError:

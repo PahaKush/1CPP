@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
@@ -15,6 +16,7 @@ from .bytecode import ExpressionCode, MethodInfo, Program, compile_expression
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .platform_data import global_write_error
 from .runtime_base import VMError
+from .scheduler import Notification, PendingTask, Scheduler
 
 MAX_DEPTH = 1000
 
@@ -144,7 +146,8 @@ def to_vm(v):
 
 
 class VM:
-    def __init__(self, program: Program, max_steps: int | None = 2_000_000, *, env: rt.RuntimeEnv | None = None):
+    def __init__(self, program: Program, max_steps: int | None = 2_000_000, *, env: rt.RuntimeEnv | None = None,
+                 on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
         """max_steps ограничивает число операций. None снимает ограничение."""
         self.p = program
         self.env = env if env is not None else rt.RuntimeEnv()
@@ -163,8 +166,9 @@ class VM:
         self.max_steps = max_steps
         self._step_cap = max_steps if max_steps is not None else math.inf
         self._last_expression: tuple[MethodInfo | None, str, bool, ExpressionCode] | None = None
-        self._ready: deque[Continuation] = deque()
-        self._waiting: list[Continuation] = []
+        self.on_async_error = on_async_error
+        self._queue = Scheduler()
+        self._running = False
 
     @property
     def current_error(self) -> rt.ErrorInfo | None:
@@ -249,7 +253,7 @@ class VM:
         cells += [Cell() for _ in range(len(m.locals) - len(m.params))]
         self.frames.append(
             Frame(m, cells, return_pc, push_result, len(self.stack), len(self.tmp), len(self.handlers), frame_errors,
-                  promise=rt.Promise() if m.is_async else None)
+                  promise=self._queue.promise() if m.is_async else None)
         )
         return m.entry
 
@@ -274,77 +278,97 @@ class VM:
                                  len(self.handlers), len(self.errors), line=caller.line, expression=expression))
         return 0
 
-    def call(self, name: str, *args):
-        """Вызов метода модуля из Python (после run_main) с проверкой инвариантов.
-
-        Число аргументов проверяется как в вызове из кода (semantic.check_calls): лишний и недостающий
-        аргумент — ошибка вызова, как в 1С и OneScript, а не нарушение модели и не молчаливое Неопределено.
-        """
-        idx = self.p.method_index(name)
-        m = self.p.methods[idx]
-        if len(args) > len(m.params):
-            raise rt.OneCError(f"Слишком много фактических параметров в вызове {m.name}")
-        if len(args) < m.required:
-            raise rt.OneCError(f"Недостаточно фактических параметров в вызове {m.name}")
-        start = (len(self.frames), len(self.stack), len(self.tmp), len(self.handlers), len(self.errors))
-        self.stack.extend([Cell(to_vm(a)) for a in args])
-        self.argc = len(args)
-        start_frames = len(self.frames)
+    @contextmanager
+    def _execution(self, *, event=False):
+        if self._running:
+            raise RuntimeError("ВМ уже выполняет код")
+        self._running = True
+        token = rt._environment.set(self.env)
         try:
-            pc = self.enter(idx, self.pop_args(), True, -1)
-            self.execute(pc, start_frames)
-        except (rt.OneCError, rt.EmulatorLimit):
-            # Неперехваченная ошибка: убрать кадры и стеки этого вызова — иначе они останутся, и
-            # следующий call на той же VM упадёт «После выполнения не пусто»
-            frames, stack, tmp, handlers, errors = start
-            del self.frames[frames:], self.stack[stack:], self.tmp[tmp:], self.handlers[handlers:], self.errors[errors:]
-            self.argc = 0
-            raise
-        result = self.pop()
-        self.check_clean()
-        # Python и CLI ждут точку входа. В коде BSL вызов вернул бы само обещание.
-        return result.result() if m.is_async and isinstance(result, rt.Promise) else result
-
-    def run_main(self) -> None:
-        self.frames.append(Frame(None, self.module_cells, -1, False, 0, 0, 0))
-        try:
-            self.execute(self.p.main_entry, 0)
-        except (rt.OneCError, rt.EmulatorLimit):
-            # как в call: ошибка в теле модуля оставляла кадр и стек
+            yield
+            self.check_clean()
+        except BaseException as error:
             self.frames.clear()
             self.stack.clear()
             self.tmp.clear()
             self.handlers.clear()
             self.errors.clear()
             self.argc = 0
+            if not (event and isinstance(error, rt.OneCError)):
+                self._queue.reset()
             raise
-        self.check_clean()
+        finally:
+            rt._environment.reset(token)
+            self._running = False
+
+    def _require_idle(self):
+        if self._queue.ready_count or self._queue.waiting:
+            raise RuntimeError("ВМ ожидает обработки событий через drain")
+
+    def call(self, name: str, *args):
+        """Обычный вызов из Python. Дожидается результата асинхронной точки входа."""
+        self._require_idle()
+        return self._invoke(name, args, event=False)
+
+    def dispatch(self, name: str, *args):
+        """Выполняет обработчик до возврата или первого Ждать. Очередью управляет приложение."""
+        return self._invoke(name, args, event=True)
+
+    def _invoke(self, name, args, *, event):
+        idx = self.p.method_index(name)
+        m = self.p.methods[idx]
+        if len(args) > len(m.params):
+            raise rt.OneCError(f"Слишком много фактических параметров в вызове {m.name}")
+        if len(args) < m.required:
+            raise rt.OneCError(f"Недостаточно фактических параметров в вызове {m.name}")
+        cells = [Cell(to_vm(a)) for a in args]
+        with self._execution(event=event):
+            pc = self.enter(idx, cells, m.is_func, -1)
+            self._execute(pc)
+            result = self.pop() if m.is_func else None
+            if not event:
+                self._drain(final=True)
+                # Прямой возврат внешнего обещания не оставляет ожидающих кадров.
+                # Его чтение тоже завершает сеанс при ошибке строгого вызова.
+                if m.is_async and m.is_func:
+                    return result.result()
+            return result
+
+    def run_main(self) -> None:
+        self._require_idle()
+        with self._execution():
+            self.frames.append(Frame(None, self.module_cells, -1, False, 0, 0, 0))
+            self._execute(self.p.main_entry)
+            self._drain(final=True)
 
     def check_clean(self) -> None:
-        if self.stack or self.tmp or self.handlers or self.errors or self.argc:
+        if self.frames or self.stack or self.tmp or self.handlers or self.errors or self.argc:
             raise VMError(
                 f"После выполнения не пусто: стек {len(self.stack)}, Tmp {len(self.tmp)}, "
-                f"обработчиков {len(self.handlers)}, ошибок {len(self.errors)}, ArgNum {self.argc}"
+                f"кадров {len(self.frames)}, обработчиков {len(self.handlers)}, ошибок {len(self.errors)}, ArgNum {self.argc}"
             )
 
     # ---------- исключения ----------
 
-    def handle(self, err: rt.OneCError, stop_frames: int) -> int:
+    def handle(self, err: rt.OneCError) -> int:
         """Передаёт ошибку ближайшему обработчику Попытка или пробрасывает выше."""
-        boundary = max(stop_frames, self.handlers[-1].frames if self.handlers else 0)
+        boundary = self.handlers[-1].frames if self.handlers else 0
         for i in range(len(self.frames) - 1, boundary - 1, -1):
             frame = self.frames[i]
-            if frame.promise is None or not frame.method.is_func:
+            if frame.promise is None:
                 continue
-            # Внешняя Попытка увидит отказ функции лишь в точке Ждать.
-            frame.promise.error = err.info()
+            failure = err.info()
+            if not frame.method.is_func:
+                # Ошибка процедуры поступит приложению в своём месте очереди.
+                self._queue.notify(frame.promise, frame.method.name, failure)
+                failure = None
             del self.frames[i + 1:]
             del self.stack[frame.stack_base:]
             del self.tmp[frame.tmp_base:]
             del self.errors[frame.error_base:]
             self.argc = 0
-            return self.leave(frame)
-        if not self.handlers or self.handlers[-1].frames <= stop_frames:
+            return self.leave(frame, failure)
+        if not self.handlers:
             raise err
         h = self.handlers.pop()
         del self.frames[h.frames :]
@@ -360,8 +384,6 @@ class VM:
     def suspend(self, frame: Frame, pc: int, value) -> int:
         if frame.promise is None:
             raise VMError("Ждать вне асинхронного метода")
-        if len(self._ready) + len(self._waiting) >= MAX_DEPTH:
-            raise rt.EmulatorLimit(f"Число ожидающих продолжений больше {MAX_DEPTH}")
         stack = self.stack[frame.stack_base:]
         for i, v in enumerate(stack):
             if isinstance(v, TmpRef):
@@ -369,10 +391,7 @@ class VM:
         handlers = [Handler(h.addr, 1, h.stack - frame.stack_base, h.tmp - frame.tmp_base, h.errors - frame.error_base)
                     for h in self.handlers[frame.handler_base:]]
         task = Continuation(frame, pc, value, stack, self.tmp[frame.tmp_base:], handlers, self.errors[frame.error_base:])
-        if isinstance(value, rt.Promise) and value.resolved() is None:
-            self._waiting.append(task)
-        else:
-            self._ready.append(task)
+        self._queue.suspend(task)
         del self.stack[frame.stack_base:]
         del self.tmp[frame.tmp_base:]
         del self.handlers[frame.handler_base:]
@@ -385,41 +404,76 @@ class VM:
         frame.stack_base = frame.tmp_base = frame.handler_base = frame.error_base = 0
         return caller
 
-    def drain(self) -> None:
-        """Простое значение и готовое обещание тоже продолжают работу в следующем обороте очереди."""
-        saved = self.stack, self.frames, self.tmp, self.handlers, self.errors
-        try:
-            while self._ready:
-                task = self._ready.popleft()
-                awaited = task.awaited
-                self.stack, self.frames, self.tmp = task.stack, [task.frame], task.tmp
-                self.handlers, self.errors = task.handlers, task.errors
-                pc = task.pc
-                try:
-                    self.stack.append(awaited.result() if isinstance(awaited, rt.Promise) else awaited)
-                except rt.OneCError as error:
-                    pc = self.handle(error, 0)
-                if pc >= 0:
-                    self._execute(pc, 0)
-                self.check_clean()
-        finally:
-            self.stack, self.frames, self.tmp, self.handlers, self.errors = saved
+    def promise(self) -> rt.Promise:
+        """Создаёт внешнее обещание для этой ВМ."""
+        return self._queue.promise(external=True)
 
-    def execute(self, pc: int, stop_frames: int) -> None:
-        """Исполняет до выхода из кадра, лежащего на глубине stop_frames."""
-        token = rt._environment.set(self.env)
-        try:
-            self._execute(pc, stop_frames)
-            if self._ready:
-                self.drain()
-            if self._waiting:
-                raise rt.EmulatorLimit("Нет готовых продолжений для ожидающих обещаний")
-        finally:
-            self._ready.clear()
-            self._waiting.clear()
-            rt._environment.reset(token)
+    def resolve(self, promise: rt.Promise, value=None) -> None:
+        """Передаёт итоговое значение из Python. Продолжения выполнит drain."""
+        if isinstance(value, rt.Promise):
+            raise TypeError("Для resolve нужно итоговое значение")
+        self._queue.complete_external(promise, to_vm(value), None)
 
-    def _execute(self, pc: int, stop_frames: int) -> None:
+    def reject(self, promise: rt.Promise, error: rt.OneCError) -> None:
+        """Отказ внешнего источника будет виден в точке Ждать."""
+        self._queue.complete_external(promise, None, error.info())
+
+    def pending_tasks(self) -> tuple[PendingTask, ...]:
+        """Снимок готовых записей в порядке очереди и ожидающих в порядке подписки."""
+        return self._queue.pending_tasks()
+
+    def _run_turn(self) -> rt.ErrorInfo | None:
+        first_error = None
+        for task in self._queue.turn():
+            if isinstance(task, Notification):
+                if self.on_async_error is not None:
+                    self.on_async_error(task.error)
+                elif first_error is None:
+                    first_error = task.error
+                continue
+            awaited = task.awaited
+            self.stack, self.frames, self.tmp = task.stack, [task.frame], task.tmp
+            self.handlers, self.errors = task.handlers, task.errors
+            pc = task.pc
+            try:
+                self.stack.append(awaited.result() if isinstance(awaited, rt.Promise) else awaited)
+            except rt.OneCError as error:
+                if not error.line:
+                    error.line = task.frame.line
+                pc = self.handle(error)
+            if pc >= 0:
+                self._execute(pc)
+            self.check_clean()
+        return first_error
+
+    def run_turn(self) -> int:
+        """Обработать только готовые на входе записи. Возвращает их число, включая уведомления."""
+        with self._execution(event=True):
+            size = self._queue.ready_count
+            error = self._run_turn()
+            if error is not None:
+                raise error.error()
+            return size
+
+    def drain(self, *, final: bool = False) -> bool:
+        """Исполняет готовую очередь. False означает наличие ожидающих кадров. final запрещает паузу."""
+        with self._execution(event=not final):
+            return self._drain(final=final)
+
+    def _drain(self, *, final: bool) -> bool:
+        self.check_clean()
+        first_error = None
+        while self._queue.ready_count:
+            error = self._run_turn()
+            if first_error is None:
+                first_error = error
+        if first_error is not None:
+            raise first_error.error()
+        if final and self._queue.waiting:
+            raise self._queue.stalled()
+        return not self._queue.waiting
+
+    def _execute(self, pc: int) -> None:
         while True:
             self.steps += 1
             if self.steps > self._step_cap:
@@ -436,7 +490,7 @@ class VM:
             except rt.OneCError as err:
                 if not err.line and self.frames:
                     err.line = self.frames[-1].line  # строка, где ошибка возникла, — до раскрутки кадров
-                pc = self.handle(err, stop_frames)
+                pc = self.handle(err)
             except rt.EmulatorLimit as err:
                 if not err.line and self.frames:
                     err.line = self.frames[-1].line
@@ -450,7 +504,7 @@ class VM:
             except VMError as err:
                 line = self.frames[-1].line if self.frames else 0
                 raise VMError(f"{err} (строка {line}, адрес {pc - 1})" if line else f"{err} (адрес {pc - 1})") from None
-            if pc < 0 or len(self.frames) <= stop_frames:
+            if pc < 0 or not self.frames:
                 return
 
     def step(self, op: str, arg, pc: int) -> int:  # noqa: C901 — диспетчер операций
@@ -649,7 +703,7 @@ class VM:
             raise VMError(f"Неизвестная операция {op}")
         return pc
 
-    def leave(self, frame: Frame) -> int:
+    def leave(self, frame: Frame, failure: rt.ErrorInfo | None = None) -> int:
         name = frame.method.name if frame.method else "тела модуля"
         if len(self.stack) != frame.stack_base:
             raise VMError(f"Нарушен баланс стека при выходе из {name}: {len(self.stack) - frame.stack_base:+d}")
@@ -661,16 +715,8 @@ class VM:
             raise VMError(f"Незакрытый обработчик Исключение при выходе из {name}")
         self.frames.pop()
         if frame.promise is not None:
-            frame.promise.value = frame.ret
-            frame.promise.done = True
+            self._queue.complete(frame.promise, frame.ret, failure)
             frame.ret = frame.promise
-            if self._waiting:
-                waiting, self._waiting = self._waiting, []
-                for task in waiting:
-                    if task.awaited.resolved() is None:
-                        self._waiting.append(task)
-                    else:
-                        self._ready.append(task)
         if frame.push_result:
             self.stack.append(frame.ret)
         return frame.return_pc

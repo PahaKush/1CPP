@@ -82,26 +82,26 @@ def parse_number(text: str) -> Decimal:
     if not stripped:
         if text:
             return Decimal(0)
-        raise OneCError(NUMBER_ERR)
+        raise OneCError(NUMBER_ERR, cause=None)
     m = _NUMBER_RE.fullmatch(stripped)
     if not m or not (m.group(2) or m.group(4)) or (m.group(5) is not None and m.group(3) == "."):
-        raise OneCError(NUMBER_ERR)
+        raise OneCError(NUMBER_ERR, cause=None)
     sign, ip, _, fp, exp = m.groups()
     order = 0
     if exp is not None:
         magnitude = _trim_decimal_zeros(exp.lstrip("+-"), leading=True)
         if len(magnitude) > 19:
-            raise OneCError(NUMBER_ERR)
+            raise OneCError(NUMBER_ERR, cause=None)
         order = int(magnitude or "0") * (-1 if exp.startswith("-") else 1)
         if not MIN_EMIN <= order <= MAX_EMAX:
-            raise OneCError(NUMBER_ERR)
+            raise OneCError(NUMBER_ERR, cause=None)
 
     digits, exponent = _decimal_fields(ip, fp or "", order)
     if not digits:
         return Decimal(0)
     adjusted = exponent + len(digits) - 1
     if (exp is not None and adjusted > 999) or exponent < -999:
-        raise OneCError(NUMBER_ERR)
+        raise OneCError(NUMBER_ERR, cause=None)
     check_decimal_order(adjusted, exponent, "Число")
     check_decimal_digits(len(digits), "Число")
     return Decimal(f"{sign}{digits}E{exponent}")
@@ -114,7 +114,7 @@ def to_number(v) -> Decimal:
         return Decimal(1 if v else 0)
     if isinstance(v, str):
         return parse_number(v)
-    raise OneCError(NUMBER_ERR)
+    raise OneCError(NUMBER_ERR, cause=None)
 
 
 def _number(v) -> Decimal:
@@ -129,7 +129,7 @@ def _number(v) -> Decimal:
 def numeric_operand(v) -> Decimal:
     if isinstance(v, (Decimal, bool, str)):
         return to_number(v)
-    raise OneCError(NUMBER_ERR)
+    raise OneCError(NUMBER_ERR, cause=None)
 
 
 def negate(v) -> Decimal:
@@ -143,7 +143,7 @@ def int32(v) -> int:
     d = to_number(v)
     sign, digits, exp = d.as_tuple()
     if not isinstance(exp, int):
-        raise OneCError("Преобразование значения к типу Число не может быть выполнено")
+        raise OneCError("Преобразование значения к типу Число не может быть выполнено", cause=None)
     if exp >= 32:
         r = 0  # 10^32 уже делится на 2^32
     elif exp >= 0:
@@ -268,7 +268,7 @@ _DOUBLE_15 = Context(prec=15, rounding=ROUND_HALF_UP)
 
 
 def _bad_argument(name: str) -> OneCError:
-    return OneCError(f"Неправильное значение аргумента встроенной функции ({name})")
+    return OneCError(f"Неправильное значение аргумента встроенной функции ({name})", cause=None)
 
 
 def _from_double(name: str, value: float) -> Decimal:

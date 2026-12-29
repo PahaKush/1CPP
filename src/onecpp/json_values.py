@@ -96,7 +96,7 @@ class _Reader:
 
 def read_json_value(source):
     if not isinstance(source, str):
-        raise rt._context_error(_READ, reason="Несоответствие типов (параметр номер '1')")
+        raise rt._context_error(_READ, reason=rt.parameter_reason(1))
     rt.check_length(len(source), _READ)
     try:
         # Читается первое значение, последующие токены не требуются.
