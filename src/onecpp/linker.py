@@ -9,12 +9,12 @@ import copy
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields, replace
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 
 from .ast_utils import transform, walk
 from .configuration import standalone_context
-from .context import ModuleContext
+from .context import ALL_VIEWS, ModuleContext, missing_exports
 from .errors import CompileError, too_deep
 from .lexer import normalize_newlines, read_source, tokenize
 from .lint import config_errors, configuration_warnings, lint, platform_rules
@@ -86,13 +86,20 @@ class Linked:
         k, n = divmod(line, LINE_STRIDE)
         return (self.names[k - 1] if 1 <= k <= len(self.names) else "?"), n
 
+    @cached_property
+    def _qualified_names(self) -> frozenset[str]:
+        return frozenset(m.name.lower() for m in self.module.methods if m.origin)
+
     def display(self, text: str) -> str:
-        """Модуль__Метод в тексте -> Модуль.Метод: только имена модулей (в них «__» нет), а «__» в своих именах
-        программы остаются как есть."""
-        if not self.names:
+        """В готовом тексте ошибки восстанавливаем только полные имена методов склейки."""
+        if SEPARATOR not in text:
             return text
-        mods = "|".join(re.escape(n) for n in sorted(self.names, key=len, reverse=True))
-        return re.sub(rf"(?<!\w)({mods}){SEPARATOR}(?=\w)", r"\1.", text, flags=re.I)
+
+        def original(match):
+            name = match[0]
+            return name.replace(SEPARATOR, ".", 1) if name.lower() in self._qualified_names else name
+
+        return re.sub(r"\w+", original, text)
 
     def qualified(self, module: str, method: str) -> str:
         """Имя метода в склеенном модуле: Модуль__Метод (как объявлен, с регистром объявления)."""
@@ -124,8 +131,8 @@ def _position_fields(cls: type[Node]) -> tuple[str, ...]:
 
 def _shift_lines(tree: FuncDecl, offset: int, blocks: dict[Block | Region, Block | Region]):
     """Копия метода со строками склейки. У всех методов одного блока общая копия его позиций."""
-    def shifted(line: int) -> int:
-        return line + offset if line else 0
+    def shifted(line: int | None) -> int | None:
+        return line + offset if line else line
 
     def shift(position):
         line, col = position
@@ -155,13 +162,26 @@ def _at(new: Node, old: Node) -> Node:
     return new
 
 
-def _target_modes(active: set[str], caller: ModuleContext, target: str, dest: ModuleContext) -> set[str]:
-    """Вызов своей копии общего модуля либо серверной, если клиент видит модуль только по «Вызов сервера»."""
-    modes = active.intersection(dest.modes)
-    if "S" in dest.modes and any(k in "TW" and target.lower() in caller.names.get(k, ())
-                                 for k in active - modes):
-        modes.add("S")
-    return modes
+def _checked_exports(views, conds, caller, target, dest, variants):
+    """Вид вызова → локальная копия или сервер. Недоступность самого модуля проверяет E100."""
+    modes = {}
+    for k, symbols in views:
+        if not site_active(conds, symbols):
+            continue
+        if k in dest.modes:
+            modes[k] = k
+        elif k in "TW" and "S" in dest.modes and target.lower() in caller.names.get(k, ()):
+            modes[k] = "S"
+    exported, covered = [], set()
+    for v in variants:
+        if not v.export:
+            continue
+        compiled = {k for k, _ in method_modes(None, v, dest, dest.directives_split, for_checks=False)}
+        available = {k for k, actual in modes.items() if actual in compiled}
+        if available:
+            exported.append(v)
+            covered.update(available)
+    return exported, missing_exports(modes, covered)
 
 
 def _module_sites(module: Module, ctx: ModuleContext | None, modules: set[str], known: set[str]):
@@ -193,7 +213,8 @@ def _check_module_name(name: str) -> None:
     except CompileError:
         word = None
     if word is None or word.value != name:
-        raise LinkError(name, f"Недопустимое имя общего модуля «{name}»: нужен идентификатор 1C++")
+        hint = ". Модуль выгрузки проверяйте отдельно по пути файла" if "." in name else ""
+        raise LinkError(name, f"Недопустимое имя общего модуля «{name}»: нужен идентификатор 1C++{hint}")
 
 
 def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = False,
@@ -212,6 +233,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
             # А + Б__В и А__Б + В дали бы в склеенном модуле одно имя А__Б__В
             raise LinkError(name, f"имя общего модуля с «{SEPARATOR}» — компоновщик так не умеет: в склеенном модуле "
                                   f"метод — Модуль{SEPARATOR}Метод")
+        _check_module_name(name)
     parsed: dict[str, Module] = {}
     checked: dict[str, Module] = {}
     contexts: dict[str, ModuleContext] = {}
@@ -220,8 +242,6 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
         try:
             module = parse_source(name, sources[name]) if parse_source else parse(sources[name])
             ctx = context_for(name, module) if for_check and context_for is not None else None
-            if ctx is None or ctx.kind in ("", "Common"):
-                _check_module_name(name)
             check_declarations(module, ctx)
             if ctx is None or ctx.kind not in ("Common", "CommandModule"):
                 check_methods_only(module, ctx)
@@ -238,6 +258,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
 
     known = {key.lower() for key, dest in contexts.items() if dest.found_in_dump}
     modules = set(lowered)
+    default = ModuleContext(ALL_VIEWS, complete=False)
     methods: list[FuncDecl] = []
     warnings: list[LinkWarning] = []
     suppress: dict[int, set[str]] = {}
@@ -256,7 +277,8 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
         except RecursionError:
             raise LinkError(name, too_deep().message) from None
         for m in checked[name].methods:
-            views = method_modes(parsed[name], m, ctx, ctx.directives_split) if ctx is not None else None
+            caller = ctx or default
+            views = method_modes(parsed[name], m, caller, caller.directives_split)
             if ctx is not None and not views and not method_modes(parsed[name], m, ctx, ctx.directives_split,
                                                                   for_checks=False):
                 continue
@@ -279,7 +301,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                           if isinstance(n, ExprStmt) and isinstance(n.expr, MethodCall)}
 
             def relink(node: Node, bound=bound, name=name, sites=sites, stmt_calls=stmt_calls,
-                       calls_modules=calls_modules, visible=visible, views=views, ctx=ctx) -> Node:
+                       calls_modules=calls_modules, visible=visible, views=views, caller=caller) -> Node:
                 if isinstance(node, FuncCall) and (call := bound.get((node.line, node.col))):
                     return replace(node, name=f"{name}{SEPARATOR}{call.own[0].name}", platform_name=call.platform_name)
                 if isinstance(node, MethodCall) and isinstance(node.obj, VarRef) \
@@ -292,39 +314,25 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                     # те, с которыми вызов может оказаться в одном виде компиляции
                     conds = sites.get((node.line, node.col, node.method.lower()), ())
                     every = variants[target.lower()].get(node.method.lower(), [])
-                    dest = contexts.get(target)
-                    if views is None or dest is None:
-                        found = [v for v in every if coexists(conds, v)]
+                    if for_check:
+                        dest = contexts.get(target, default)
+                        exported, absent = _checked_exports(views, conds, caller, target, dest, every)
+                        what = f"нет среди экспортных ({absent})" if absent else ""
                     else:
-                        active = {k for k, s in views if site_active(conds, s)}
-                        modes = _target_modes(active, ctx, target, dest)
-                        if not modes:
-                            # Ветка выключена либо модуль недоступен (E100 по исходнику).
-                            return node
-                        found = [v for v in every if any(k in modes for k, _ in method_modes(
-                            parsed[target], v, dest, dest.directives_split, for_checks=False))]
-                    exported = [m for m in found if m.export]
-                    hidden = next((m for m in found if not m.export), None)
-                    if hidden is not None and not is_suppressed(parsed[name], "W201", node.line):
-                        what = ("нет среди экспортных" if not exported else
-                                f"нет среди экспортных под {guard_text(hidden.preproc)} (экспортный — в другой ветке)")
+                        found = [v for v in every if coexists(conds, v)]
+                        exported = [m for m in found if m.export]
+                        what = "нет среди экспортных" if len(exported) < len(found) else ""
+                        if not found:
+                            what = "нет там, где стоит вызов" if every else "нет"
+                    if what and not is_suppressed(parsed[name], "W201", node.line):
+                        if not exported and len(every) == 1:
+                            v = every[0]
+                            guard = guard_text(v.preproc) or (f"&{v.directive}" if v.directive else "")
+                            if guard:
+                                what += f" (он только под {guard})"
                         warnings.append(LinkWarning(
                             name, node.line, node.col, "W201",
-                            f"метода {target}.{node.method} {what} — 1С скомпилирует, а при выполнении «Метод объекта не "
-                            f"обнаружен ({node.method})»",
-                        ))
-                    elif not found and not is_suppressed(parsed[name], "W201", node.line):
-                        where = ""
-                        if every:
-                            where = " там, где стоит вызов"
-                            if len(every) == 1:
-                                v = every[0]
-                                guard = guard_text(v.preproc) or (f"&{v.directive}" if v.directive else "")
-                                if guard:
-                                    where += f" (он только под {guard})"
-                        warnings.append(LinkWarning(
-                            name, node.line, node.col, "W201",
-                            f"метода {target}.{node.method} нет{where} — 1С скомпилирует, а при выполнении «Метод объекта "
+                            f"метода {target}.{node.method} {what} — 1С скомпилирует, а при выполнении «Метод объекта "
                             f"не обнаружен ({node.method})»",
                         ))
                     # эмулятор выполняет вариант внешнего соединения (VM_SYMBOLS): нет его или неэкспортный — та же
@@ -333,7 +341,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                     def missing_in(symbols) -> bool:
                         if not site_active(conds, symbols):
                             return not exported
-                        active = next((m for m in found if guard_active(m.preproc, symbols)), None)
+                        active = next((m for m in every if guard_active(m.preproc, symbols)), None)
                         return active is None or not active.export
 
                     missing = not exported if for_check else missing_in(VM_SYMBOLS)
@@ -502,7 +510,7 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
         module, line = linked.origin(d.line)
         if d.code == "W100" and contexts and module in contexts and contexts[module].complete:
             continue  # имена модуля знает описатель: чтение неизвестного имени — E100
-        out.append(ModuleDiagnostic(module, line, d.col, d.code, linked.display(d.message)))
+        out.append(ModuleDiagnostic(module, line, d.col, d.code, d.message))
     order = {n: i for i, n in enumerate(linked.names)}
     out.sort(key=lambda d: (order.get(d.module, len(order)), d.line, d.col, d.code))
     return linked, out

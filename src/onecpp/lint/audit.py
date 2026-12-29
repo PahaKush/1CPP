@@ -210,7 +210,7 @@ def handler_node(s):
 def audit_scope(a, scope, flow, end):
     m = scope.method
     if end is not None and UNREACHABLE not in end and m and m.is_func:
-        a.add("W601", m, f"возможен выход из функции {m.name} без Возврат. Результат будет Неопределено")
+        a.add("W601", m, f"возможен выход из функции {m.display_name()} без Возврат. Результат будет Неопределено")
     if end is not None and UNREACHABLE not in end and (m or scope.body):
         flow.audit.exit(m or scope.body[-1], end)
     for s in scope.nodes:

@@ -190,13 +190,29 @@ def _module_config_context(cfg, stem: str, context: str | None, module=None, *, 
     return replace(ctx, inferred_form=True) if inferred and not ctx.kind else ctx
 
 
-def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = frozenset(),
-               context: str | None = None, config: str | None = None, *, extensions=(),
-               audit: bool = False, performance: bool = False, queries: bool = False,
-               query_style: bool = False, style: bool = False) -> int:
-    """onecpp check каталог: модули конфигурации склеиваются (onecpp.linker), и анализатор видит вызовы
-    Модуль.Метод(…) насквозь; у одного файла каждый такой вызов — W100. С --config у каждого модуля свой описатель из
-    выгрузки: E100/E101, контекст bslcheck, BSL и имена конфигурации — как у onecpp check файл --config."""
+def _source_diagnostics(module, source, ctx, a, extern):
+    """Проверка отдельного исходника, в том числе модуля выгрузки в смешанном каталоге."""
+    from .lint import lint, platform_rules
+    from .semantic import check_methods_only, prepare
+
+    common = a.module == "common"
+    form = False if common and ctx is None else None
+    if common and (ctx is None or ctx.kind not in ("Common", "CommandModule")):
+        check_methods_only(module, ctx)
+    # lower+analyze — один раз на анализатор и BSL для bslcheck; с --config описатель модуля (ModuleContext)
+    # даёт E100/E101, а platform_rules — контекст bslcheck, BSL и имена конфигурации
+    prepared = prepare(module, ctx, extern=extern, form=form)
+    diags = lint(prepared, info=a.info, extern=extern, form=form,
+                 audit=a.audit, performance=a.performance, queries=a.queries, query_style=a.query_style, style=a.style)
+    platform = platform_rules(prepared, source, a.context, extern=extern)
+    if ctx is not None:
+        unknown_calls = {(d.line, d.col) for d in diags if d.code == "E101"}
+        platform = [d for d in platform if d.code != "B006" or (d.line, d.col) not in unknown_calls]
+    return sorted(diags + platform, key=lambda d: (d.line, d.col, d.code))
+
+
+def _check_dir(path: Path, a, extern: frozenset[str]) -> int:
+    """Склеиваем общие модули. С --config остальные модули выгрузки проверяем по одному."""
     from .linker import LinkError, check_modules, module_files, read_modules
 
     try:
@@ -208,26 +224,47 @@ def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = fr
     if not sources:
         _error(f"{path}: нет модулей *.1cpp")
         return 2
+    by_file = {name: [] for name in files}
     contexts = None
-    if config is not None:
-        from .configuration import read_configuration
+    if a.config is not None:
+        from .configuration import module_place, read_configuration
 
         try:
-            cfg = read_configuration(config, extensions=extensions)
+            cfg = read_configuration(a.config, extensions=a.metadata_extension)
         except (OSError, ValueError) as e:
             _error(f"{path}: --config: {e}")
             return 2
 
         def context_for(name, module):
             try:
-                return _module_config_context(cfg, name, context, common=True)
+                return _module_config_context(cfg, name, a.context, common=True)
             except (OSError, ValueError) as e:
                 raise LinkError(name, f"--config: {e}") from None
 
         contexts = context_for
+        for name in files:
+            place = module_place(name)
+            if not place or place[0] == "Common":
+                continue
+            source = sources.pop(name)
+            try:
+                module = parse(source)
+                ctx = _module_config_context(cfg, name, a.context, module, common=a.module == "common")
+                by_file[name] = _source_diagnostics(module, source, ctx, a, extern)
+            except CompileError as e:
+                _error(f"{_where(files[name], e.line, e.col)}: {e.message}")
+                return 2
+            except (OSError, ValueError) as e:
+                _error(f"{files[name]}: --config: {e}")
+                return 2
+
     try:
-        _, diags = check_modules(sources, info=info, extern=extern, context=context, contexts=contexts,
-                                 audit=audit, performance=performance, queries=queries, query_style=query_style, style=style)
+        if sources:
+            _, diags = check_modules(sources, info=a.info, extern=extern, context=a.context, contexts=contexts,
+                                     audit=a.audit, performance=a.performance, queries=a.queries,
+                                     query_style=a.query_style, style=a.style)
+            for d in diags:
+                by_file.setdefault(d.module, []).append(d)
     except OSError as e:
         # Сигнатуры вызываемых модулей выгрузки читаются при анализе места вызова.
         _error(f"{path}: --config: {e}")
@@ -236,15 +273,15 @@ def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = fr
         where = files.get(e.module, path)
         _error(f"{_where(where, e.line, e.col)}: {e.message}")
         return 2
-    found = [(d.module, d) for d in diags]  # порядок — check_modules: модули как в каталоге, в модуле — по строкам
+    found = [(name, d) for name, diags in by_file.items() for d in diags]
     for module, d in found:
         _print(f"{_where(files.get(module, path), d.line, d.col)}: {d.code} {d.message}")
     warnings = sum(d.code[0] in "WB" for _, d in found)
     errors = sum(d.code[0] == "E" for _, d in found)
     summary = (f"ошибок {errors}, предупреждений {warnings}" if errors else
                f"ошибок нет, предупреждений {warnings}" if warnings else "ошибок и предупреждений нет")
-    _print(f"{path}: модулей {len(sources)}, {summary}")
-    return 2 if errors else 1 if strict and warnings else 0
+    _print(f"{path}: модулей {len(files)}, {summary}")
+    return 2 if errors else 1 if a.strict and warnings else 0
 
 
 def _execute_vm(program, a, entry):
@@ -353,18 +390,27 @@ def _module_tree(root: Path, suffix: str, *, on_error=None) -> list[Path]:
     return sorted(files)
 
 
+def _bsl_context(path, cfg, context):
+    from .configuration import bsl_module_context, context_kind
+
+    if cfg is not None:
+        return None, bsl_module_context(cfg, path, default_context=context)
+    return context_kind(context) if context else None, None
+
+
 def _bslcheck(paths: list[str], context: str, config: str | None = None, *, extensions=(),
               queries: bool = False, query_style: bool = False) -> int:
     """Проверка файлов BSL и вложенных каталогов."""
     from .bslcheck import check_file
-    from .configuration import bsl_module_context, context_kind, read_configuration
+    from .configuration import read_configuration
 
     try:
         cfg = read_configuration(config, extensions=extensions) if config else None
     except (OSError, ValueError) as e:
         _error(f"--config: {e}")
         return 2
-    kind = None if context == "auto" else context_kind(context)
+    if context == "auto":
+        context = None
     failures = 0
 
     def read_error(path, error):
@@ -391,7 +437,7 @@ def _bslcheck(paths: list[str], context: str, config: str | None = None, *, exte
     checked = found = 0
     for f in files:
         try:
-            ctx = bsl_module_context(cfg, f) if cfg else None
+            kind, ctx = _bsl_context(f, cfg, context)
             diags = check_file(f, kind, config=ctx, queries=queries, query_style=query_style)
         except (OSError, ValueError) as e:
             read_error(f, e)
@@ -672,9 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.command in ("check", "run") and Path(path).is_dir():
             if a.command == "run":
                 return _run_dir(Path(path), a)
-            return _check_dir(Path(path), a.strict, a.info, extern, a.context, a.config,
-                              extensions=a.metadata_extension, audit=a.audit, performance=a.performance,
-                              queries=a.queries, query_style=a.query_style, style=a.style)
+            return _check_dir(Path(path), a, extern)
         source = read_source(path)
         if a.command == "run":
             if Path(path).suffix.lower() == ".bsl" and a.engine != "vm":
@@ -720,23 +764,7 @@ def main(argv: list[str] | None = None) -> int:
             _warn(program.warnings, path)
             _write(program.listing(), a.output)
         elif a.command == "check":
-            from .lint import lint, platform_rules
-            from .semantic import check_methods_only, prepare
-
-            if common and ctx is None:
-                form = False
-            if common and (ctx is None or ctx.kind not in ("Common", "CommandModule")):
-                check_methods_only(module, ctx)
-            # lower+analyze — один раз на анализатор и BSL для bslcheck; с --config описатель модуля (ModuleContext)
-            # даёт E100/E101, а platform_rules — контекст bslcheck, BSL и имена конфигурации
-            prepared = prepare(module, ctx, extern=extern, form=form)
-            diags = lint(prepared, info=a.info, extern=extern, form=form,
-                         audit=a.audit, performance=a.performance, queries=a.queries, query_style=a.query_style, style=a.style)
-            platform = platform_rules(prepared, source, a.context, extern=extern)
-            if ctx is not None:
-                unknown_calls = {(d.line, d.col) for d in diags if d.code == "E101"}
-                platform = [d for d in platform if d.code != "B006" or (d.line, d.col) not in unknown_calls]
-            diags = sorted(diags + platform, key=lambda d: (d.line, d.col, d.code))
+            diags = _source_diagnostics(module, source, ctx, a, extern)
             for d in diags:
                 _print(f"{_where(path, d.line, d.col)}: {d.code} {d.message}")
             warnings = sum(d.code[0] in "WB" for d in diags)

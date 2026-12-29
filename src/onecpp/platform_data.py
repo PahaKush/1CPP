@@ -198,6 +198,11 @@ def listed_in(available: str, mode: str) -> bool:
     return available == "*" or mode in available or mode == "X" and "S" in available
 
 
+def declaration_conflict(available: str, mode: str) -> bool:
+    """Допуск вызова тонкого клиента в веб-клиенте не запрещает объявление своего метода."""
+    return mode == "K" or listed_in(available, mode) or not available and mode in "TSX"
+
+
 def available_in(available: str, mode: str) -> bool:
     """Проверяет режим компиляции по bsl_context.txt. «*» и пустое поле разрешают все режимы.
     Во внешнем соединении (X) достаточно серверной доступности. В обычном толстом клиенте (K)

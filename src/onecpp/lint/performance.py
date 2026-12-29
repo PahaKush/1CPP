@@ -106,9 +106,9 @@ def performance_rules(a, scope, types, flow):
                 a.add("W707", n, "единица в арифметике дат означает секунду")
         if isinstance(n, FuncCall):
             key = n.name.lower()
-            if a.user_method(n):
+            if method := a.user_method(n):
                 if client and id(n) in repeated and all(server_call(c) for c in a.bound[id(n)]):
-                    a.add("W701", n, f"вызов сервера {n.name} в цикле")
+                    a.add("W701", n, f"вызов сервера {method.display_name(n.name)} в цикле")
             elif client and key in ("текущаядата", "currentdate"):
                 a.add("W708", n, "ТекущаяДата на клиенте зависит от часов пользователя")
             elif client and key in _MODAL:

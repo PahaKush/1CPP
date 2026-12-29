@@ -12,7 +12,7 @@ from dataclasses import replace
 
 from .. import runtime as rt
 from ..ast_utils import LOOPS, child_fields, walk
-from ..context import CLIENT_VIEWS, ModuleContext
+from ..context import CLIENT_VIEWS, ModuleContext, missing_exports
 from ..metadata_flow import metadata_results
 from ..metadata_types import (
     DERIVED_TYPES,
@@ -444,8 +444,8 @@ class Types:
                 cells = [(n, n.var, "")]
             elif is_property_out(n):
                 cells = [(c, c.name, " (выходной параметр Свойство)") for c in property_out_cells(n)]
-            elif isinstance(n, FuncCall) and self.user_method(n) is not None:
-                cells = [(a, a.name, f" ({n.name} присваивает параметр, а передан он по ссылке)")
+            elif isinstance(n, FuncCall) and (method := self.user_method(n)) is not None:
+                cells = [(a, a.name, f" ({method.display_name(n.name)} присваивает параметр, а передан он по ссылке)")
                          for i, _, a in self.byref_args(n, direct=True) if self.assigns_in_body(n.name, i)]
             else:
                 continue
@@ -667,8 +667,10 @@ class Types:
             if not variants:
                 continue  # метод есть только в других видах (мобильное приложение) — его сигнатуру не проверяем
             variants = [v for v in variants if v.modes is None or caller.intersection(v.modes)]
+            exported = {k for v in variants for k in (caller if v.modes is None else v.modes)}
+            if missing := missing_exports(caller, exported):
+                self.add("W201", n, f"Метод объекта не обнаружен ({n.method}): {label} не экспортируется ({missing})")
             if not variants:
-                self.add("W201", n, f"Метод объекта не обнаружен ({n.method}): {label} не экспортируется в видах вызова")
                 continue
             k = len(n.args)
             if all(k > v.high for v in variants):

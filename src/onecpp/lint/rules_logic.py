@@ -196,7 +196,7 @@ class LogicRules:
                             self.add(
                                 "W301", a,
                                 f"одно и то же {'свойство' if isinstance(a, PropAccess) else 'элемент'} передано в два "
-                                f"параметра {m.name} по ссылке ({q.name}, {p.name}): это одна ячейка, запись в одном "
+                                f"параметра {m.display_name()} по ссылке ({q.name}, {p.name}): это одна ячейка, запись в одном "
                                 f"меняет и другой",
                             )
                     else:
@@ -209,7 +209,7 @@ class LogicRules:
                     if i != j and a.name.lower() == b.name.lower() and written:
                         self.add(
                             "W301", b,
-                            f"переменная {a.name} передана в два параметра {m.name} по ссылке ({p.name}, {q.name}): "
+                            f"переменная {a.name} передана в два параметра {m.display_name()} по ссылке ({p.name}, {q.name}): "
                             f"внутри это одна ячейка, запись в одном меняет и другой",
                         )
                 key = a.name.lower()
@@ -219,7 +219,7 @@ class LogicRules:
                     what = "Перем модуля" if key in scope.visible_module else "имя снаружи модуля (реквизит, Перем приложения)"
                     self.add(
                         "W301", a,
-                        f"{what} {a.name} передана по ссылке в {m.name}, который обращается к ней и сам: "
+                        f"{what} {a.name} передана по ссылке в {m.display_name()}, который обращается к ней и сам: "
                         f"параметр {p.name} и {a.name} — одна ячейка",
                     )
 
@@ -371,7 +371,7 @@ class LogicRules:
             for i, p in enumerate(scope.method.params):
                 if p.name.lower() not in mentioned and not any(used_in(v, i) for v in others):
                     at = p if p.line else scope.method
-                    self.add("W305", at, f"параметр {p.name} метода {scope.method.name} не используется")
+                    self.add("W305", at, f"параметр {p.name} метода {scope.method.display_name()} не используется")
 
     def spare_outputs(self, scope: Scope, reads: set[str]) -> set[str]:
         statements = {id(s.expr) for s in scope.nodes if isinstance(s, ExprStmt)}
@@ -445,7 +445,7 @@ class LogicRules:
                     if not isinstance(a, ACCESSES):
                         continue
                     what = "передан элемент коллекции" if isinstance(a, IndexAccess) else "передано свойство"
-                    self.add("W310", a, f"{m.name} держит параметр {p.name} как рабочую переменную (переприсваивает "
+                    self.add("W310", a, f"{m.display_name()} держит параметр {p.name} как рабочую переменную (переприсваивает "
                                         f"его, прочитав), а {what}: в 1С изменится и у вызывающего (параметр по "
                                         f"ссылке) — объявите Знач {p.name}")
 
@@ -870,7 +870,7 @@ class LogicRules:
                 text = method_deprecation(m)
                 tip = f": {' '.join(text.split())}" if text else ""
                 how = f"&{m.deprecated_word}" if m.deprecated is not None else "в описании «Устарела»"
-                self.add("W314", n, f"{m.name} помечен устаревшим ({how}){tip}")
+                self.add("W314", n, f"{m.display_name()} помечен устаревшим ({how}){tip}")
 
     # ----- W309: одна переменная в разном регистре -----
 

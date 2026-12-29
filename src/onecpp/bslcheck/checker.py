@@ -35,6 +35,8 @@ from ..context import (
     BSL_CONTEXTS,
     DEFAULT_METHOD_DIRECTIVES,
     NO_CONTEXT_DIRECTIVES,
+    SHARED_HEADER,
+    SHARED_HEADER_SYMBOLS,
     U_SIDES,
     ModuleContext,
     ModuleKind,
@@ -57,6 +59,7 @@ from ..platform_data import (
     THIS_OBJECT,
     available_in,
     common_value_modes,
+    declaration_conflict,
     extra_declaration_conflict,
     function_annotation_error,
     listed_in,
@@ -138,9 +141,12 @@ def _unknown_symbols(ptext: str) -> list[tuple[int, str]]:
 # ---------- контекст модуля: описатель и --context — onecpp.context, по пути выгрузки — onecpp.configuration ----------
 
 
-def module_kind(path: str | Path | None) -> ModuleKind:
+def module_kind(path: str | Path | None, *, config: ModuleContext | None = None) -> ModuleKind:
     """Контекст модуля по пути в выгрузке конфигурации или внешней обработки (Конфигуратор, «Выгрузить в файлы») — из
     описателя, как у onecpp check --config (configuration.dump_module_kind); не модуль выгрузки — неизвестен."""
+    if config is not None and (config.kind or config.confirmed_form
+                               or not config.inferred_form and config.modes != ALL_MODES):
+        return config.module_kind()
     return dump_module_kind(path)
 
 
@@ -222,7 +228,7 @@ class _MethodReports:
         b, h = self.views.get(key, ("", ""))
         self.views[key] = (b + (body or ""), h + (header or ""))
 
-    def diagnostics(self, out: list[Diagnostic], command: bool) -> list[Diagnostic]:
+    def diagnostics(self, out: list[Diagnostic], command: bool, shared) -> list[Diagnostic]:
         ctx_data, signatures = platform_context(), platform_signatures()
         issues = []
         for (t, is_function), (body, header) in self.views.items():
@@ -235,7 +241,7 @@ class _MethodReports:
             issues.extend(d for t, d in self.unknown_calls.items() if t.low not in names)
 
         duplicates = {(d.line, d.col) for d in out if d.code == "B020"}
-        for t, _, other in header_conflicts(self.sides, command=command):
+        for t, _, other in header_conflicts(self.sides, command=command, shared=shared):
             # Только уже выданный B020 доказывает, что пару нашли в одной проекции.
             # Например, пересечение в дополнительном виде U не доказывает повтор.
             if (t.line, t.col) in duplicates or (other.line, other.col) in duplicates:
@@ -302,8 +308,7 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
           queries: bool = False, query_style: bool = False, env=None) -> list[Diagnostic]:
     """extern — имена глобального контекста конфигурации (нижний регистр): для B005 и B006 — как свои."""
     if kind is None:
-        known = config is not None and (config.kind or config.confirmed_form)
-        kind = config.module_kind() if known else module_kind(path)
+        kind = module_kind(path, config=config)
     comments = [] if config is not None else None
     norm = normalize_source(text)
     raw_toks, pre = tokenize_normalized(norm, comments=comments)
@@ -330,6 +335,7 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
                    if any(c in norm for c in WORD_BLANKS) else None)
 
     reports = _MethodReports()
+    shared = _shared_headers(toks, pre, kind)
     services = env.service_types if env else {}
     unknown = _preproc_diagnostics(marks.conditions) + control
     unknown.extend(Diagnostic(e.line, e.col, "B024", e.message) for e in marks.condition_errors)
@@ -360,7 +366,7 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
             out.extend(view_diagnostics(sl.toks, sl.modes, syntax))
         if server_sides is not None:
             reports.sides = [h for h in reports.sides if h[1] != "S"] + server_sides
-        out.extend(reports.diagnostics(out, kind.command))
+        out.extend(reports.diagnostics(out, kind.command, shared))
         return _aggregate(out, kind)
 
     out, _ = _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports,
@@ -372,8 +378,20 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
             out.extend(view_diagnostics(sl.toks, sl.modes, out, branch_lines))
     else:
         out.extend(view_diagnostics(toks, module_views, out))
-    out.extend(reports.diagnostics(out, kind.command))
+    out.extend(reports.diagnostics(out, kind.command, shared))
     return _aggregate(unknown + out, kind)
+
+
+def _shared_headers(toks, pre, kind):
+    """Заголовки без контекста в общем клиентском виде, без символов конкретного клиента."""
+    if not kind.directives or kind.command or not any(
+            t.kind == "directive" and directive_key(directive_name(t.text)) == SHARED_HEADER for t in toks):
+        return []
+    reports = _MethodReports()
+    for sl in project_views(toks, pre, "T", symbols={"T": SHARED_HEADER_SYMBOLS}) or ():
+        masks = [sl.modes] * len(sl.toks)
+        _collect_facts(sl.toks, kind, sl.modes, masks, masks, {}, reports)
+    return [(name, node) for name, _, side, node in reports.sides if side == SHARED_HEADER]
 
 
 def _remote_headers(toks, pre, kind, modes, slices):
@@ -930,6 +948,8 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
                 if annotation.closed and (message := function_annotation_error(directive_name(annotation.text))):
                     out.append(Diagnostic(annotation.line, annotation.col + 1, "B026", message))
                 j -= 1
+        if t.kind == "other" and t.text in ("\u200b", "\ufeff"):
+            add(t, "B016", f"Символ U+{ord(t.text):04X} в коде BSL не является пробелом")
         if line_starts is not None and t.kind in ("ident", "number", "label", "directive"):
             size = WORD.match(t.text, 1).end() if t.kind == "directive" else len(t.text)
             if message := word_blank_error(norm, line_starts[t.line - 1] + t.col - 1 + size):
@@ -1064,7 +1084,7 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports, serv
         measured = set(ALL_MODES).difference(shared).union(modes)
     elif t.low in THIS_OBJECT:
         measured = kind.this_object_modes
-    elif form_property or kind.directives and t.low in ABSENT_VALUES:
+    elif form_property or kind.checks_absent_values and t.low in ABSENT_VALUES:
         measured = ""
     else:
         measured = common_value_modes().get(t.low) if kind.measured_values else None
@@ -1132,8 +1152,7 @@ def _method_name_rule(t: Tok, func: bool, where: str | None, header_views: str |
     if info is None or not where or t.low not in signatures:
         return None
     where = "".join("U" if k in U_SIDES else k for k in where)
-    clash = "".join(c for c in where if c == "K" or listed_in(info[1], c)
-                    or not info[1] and c in CONTEXTS or extra_declaration_conflict(info[0], c))
+    clash = "".join(c for c in where if declaration_conflict(info[1], c) or extra_declaration_conflict(info[0], c))
     if not clash:
         return None
     return (f"«{t.text}» — метод глобального контекста в «{_ctx_text(clash, syntax=True)}», своим методом там так назвать нельзя — "

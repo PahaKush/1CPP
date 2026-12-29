@@ -40,7 +40,7 @@ class Goto(ast.Node):
 
 
 class _Directives:
-    """В динамическом тексте все символы ложны. Для модуля сохраняем ветки объявлений."""
+    """В динамическом тексте все символы ложны. В модуле сохраняем ветки для каждого вида."""
 
     def __init__(self, *, module=False):
         self.module = module
@@ -48,6 +48,10 @@ class _Directives:
         self.stack: list[tuple[preproc.Block | preproc.Region, bool, bool]] = []
 
     def __call__(self, token: bsl.Tok | bsl.Pre) -> bool:
+        self._advance(token)
+        return self.active
+
+    def _advance(self, token):
         try:
             d = preproc.parse_bsl_directive(token.text, token.line, token.col, unknown_false=not self.module)
         except preproc.ConditionDepthError as exc:
@@ -79,18 +83,32 @@ class _Directives:
                 block.has_else = True
             else:
                 block.conds.append(d.cond)
-            symbols = preproc.VM_SYMBOLS if self.module else ()
-            match = not taken and (d.kind == "else" or preproc.evaluate(d.cond, symbols))
+            match = not self.module and not taken and (d.kind == "else" or preproc.evaluate(d.cond, ()))
             self.stack.append((block, outer, taken or match))
             self.active = outer and match
-        return self.active
+        return d, block
 
-    def items(self, nodes):
+    def items(self, nodes, body):
+        parents = []
         for node in nodes:
-            if isinstance(node, bsl.Pre):
-                self(node)
-            elif self.active or isinstance(node, (bsl.MethodDecl, bsl.Var)):
-                yield node
+            if not isinstance(node, bsl.Pre):
+                yield node, body
+                continue
+            d, block = self._advance(node)
+            if d.kind == "if":
+                parents.append((body, ast.PreprocIf([], None, line=node.line, col=node.col)))
+            if d.kind in ("if", "elif"):
+                body = []
+                parents[-1][1].branches.append((d.cond, body))
+            elif d.kind == "else":
+                body = []
+                parents[-1][1].else_body = body
+            elif d.kind == "endif":
+                body, branch = parents.pop()
+                # У объявлений уже есть nest. Пустое условие не начинает тело модуля.
+                if branch.else_body or any(stmts for _, stmts in branch.branches):
+                    branch.ends = (*block.branch_lines, block.end_line)
+                    body.append(branch)
         # Незакрытый блок допустим только в динамическом фрагменте.
         if self.stack:
             block = self.stack[-1][0]
@@ -196,35 +214,25 @@ def _method(node):
         params.append(ast.Param(p.name, p.by_val, default, line=p.line, col=p.name_position[1],
                                 name_position=p.name_position))
     body = []
-    directives = _Directives(module=True)
-    started = False
-    for s in directives.items(node.body):
-        if not directives.active:
-            continue
-        if isinstance(s, bsl.Var):
-            if started:
-                raise bsl.BslError("Перем — только в начале метода", s.line)
-            body.append(_variable(s, local=True))
-        else:
-            started = True
-            body.append(_stmt(s))
+    for s, target in _Directives(module=True).items(node.body, body):
+        target.append(_variable(s, local=True) if isinstance(s, bsl.Var) else _stmt(s))
     return ast.FuncDecl(node.is_func, node.name, params, body, export=node.export, is_async=node.is_async,
                         line=node.line, col=node.col, name_position=node.name_position)
 
 
 def parse_module(text: str) -> ast.Module:
-    """Модуль BSL для автономного исполнения. Ветки тел выбраны по символам ВМ."""
+    """Модуль BSL. Символы для веток тела выбирают анализатор и компилятор байт-кода."""
     source = bsl.parse(text, parser=_ModuleParser)
     if source.marked_strings:
         raise EmulatorLimit("Метки расширения в строке BSL не поддерживаются ВМ", source.marked_strings[0])
     module = ast.Module([], [], [])
     directives = _Directives(module=True)
     try:
-        for node in directives.items(source.items):
+        for node, target in directives.items(source.items, module.body):
             if not isinstance(node, (bsl.MethodDecl, bsl.Var)):
-                module.body.append(_stmt(node))
+                target.append(_stmt(node))
                 continue
-            if module.body:
+            if module.body or target:
                 raise bsl.BslError("Объявления должны предшествовать телу модуля", node.line)
             if isinstance(node, bsl.Var):
                 if module.methods:
@@ -320,9 +328,12 @@ def _expr(node: bsl.Node) -> ast.Node:
 
 
 def _body(items: list[bsl.Node]) -> list[ast.Node]:
-    if any(isinstance(s, bsl.Pre) for s in items):
-        items = _Directives(module=True).items(items)
-    return [_stmt(s) for s in items]
+    if not any(isinstance(s, bsl.Pre) for s in items):
+        return [_stmt(s) for s in items]
+    body = []
+    for s, target in _Directives(module=True).items(items, body):
+        target.append(_stmt(s))
+    return body
 
 
 def _stmt(node: bsl.Node) -> ast.Node:

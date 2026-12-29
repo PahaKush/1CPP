@@ -22,12 +22,14 @@ from .context import (
     CHECK_MODES,
     FORM_CLIENT_SIDES,
     NO_CONTEXT_DIRECTIVES,
+    SHARED_HEADER,
+    SHARED_HEADER_SYMBOLS,
     ModuleContext,
     directive_compiled,
     directives_split,
     header_conflicts,
     header_scopes,
-    inferred_form_views,
+    inferred_directed_views,
     method_views,
     remote_clients,
     remote_symbols,
@@ -60,6 +62,7 @@ from .platform_data import (
     GLOBAL_FUNCTION_NAMES_1C,
     THIS_OBJECT,
     available_in,
+    declaration_conflict,
     extra_declaration_conflict,
     function_annotation_error,
     module_var_conflict,
@@ -133,6 +136,15 @@ def method_call_error(method: FuncDecl, count: int, *, statement: bool, qualifie
     return _arity_error(qualified or method.name, count, required_args(method), len(method.params))
 
 
+def active_statements(body, symbols):
+    """Один уровень операторов после выбора ветвей препроцессора."""
+    for node in body:
+        if isinstance(node, PreprocIf):
+            yield from active_statements(active_body(node.branches, node.else_body, symbols), symbols)
+        elif not isinstance(node, RegionMark):
+            yield node
+
+
 def check_methods_only(module: Module, context: ModuleContext | None = None) -> None:
     """B015. Состав модуля с учётом активных веток."""
     kind = context.module_kind() if context is not None else None
@@ -142,22 +154,12 @@ def check_methods_only(module: Module, context: ModuleContext | None = None) -> 
         symbols = kind.view_symbols()
         views = [symbols[k] for k in kind.modes]
 
-    def first_statement(body, symbols):
-        for node in body:
-            if isinstance(node, PreprocIf):
-                stmt = first_statement(active_body(node.branches, node.else_body, symbols), symbols)
-                if stmt is not None:
-                    return stmt
-            elif not isinstance(node, RegionMark):
-                return node
-        return None
-
     for d in module.variables:
         if views is None or any(guard_active(d.preproc, s) for s in views):
             raise CompileError(f"{where} нет Перем модуля (1С: «Данный модуль может содержать только определения "
                                "процедур и функций»)", d.line, d.col)
     if module.body:
-        active = (first_statement(module.body, s) for s in (CONTEXTS.values() if views is None else views))
+        active = (next(active_statements(module.body, s), None) for s in (CONTEXTS.values() if views is None else views))
         s = min((n for n in active if n is not None), key=lambda n: (n.line, n.col), default=None)
         if s is not None:
             raise CompileError(f"{where} нет операторов вне методов (1С: «Обнаружено логическое завершение "
@@ -168,14 +170,17 @@ def check_client_headers(module: Module, context: ModuleContext) -> None:
     """B020. При автоопределении конфликт должен быть доказан и для формы, и для команды."""
     def conflicts(command):
         headers = []
+        shared = []
         for m in module.methods:
             side = form_side(m)
+            if side == SHARED_HEADER and guard_active(m.preproc, SHARED_HEADER_SYMBOLS):
+                shared.append((m.name.lower(), m))
             if guard_active(m.preproc, remote_symbols(command)):
                 headers.append((m.name.lower(), "S", side, m))
             for k, _ in context.active_views(m):
                 if k in "TW":
                     headers.append((m.name.lower(), k, side, m))
-        return header_conflicts(headers, command=command)
+        return header_conflicts(headers, command=command, shared=shared)
 
     possible = {(id(m), k) for m, k, _ in conflicts(True)} if context.inferred_form else None
     for m, k, _ in conflicts(context.is_command):
@@ -199,9 +204,15 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
             check_client_headers(module, context)
 
     def check(decls, seen: set[str]) -> None:
+        started = False
         for d in decls:
-            if not isinstance(d, VarDecl):
+            if isinstance(d, RegionMark):
                 continue
+            if not isinstance(d, VarDecl):
+                started = True
+                continue
+            if started:
+                raise CompileError("Перем — только в начале метода", d.line, d.col)
             for name, _ in d.names:
                 if name.lower() in seen:
                     raise CompileError(f"Переменная {name} уже объявлена", d.line, d.col)
@@ -243,7 +254,13 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
                 pos = d.name_positions[i] if i < len(d.name_positions) else (d.line, d.col)
                 raise CompileError(f"Переменная с указанным именем уже определена ({name}): это {conflict}", *pos)
     for m in module.methods:
-        check(m.body, {p.name.lower() for p in m.params})
+        params = {p.name.lower() for p in m.params}
+        if any(isinstance(s, PreprocIf) for s in m.body) and any(isinstance(n, VarDecl) for n in walk(m.body)):
+            # В исходном BSL локальные Перем могут находиться в альтернативных ветках.
+            for _, symbols in method_modes(module, m, syntax, form, for_checks=False):
+                check(active_statements(m.body, symbols), params.copy())
+        else:
+            check(m.body, params)
         if m.extension and context and context.extension_headers:
             target = m.extension[1]
             headers = context.extension_headers()
@@ -275,9 +292,18 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
                 conflict = conflict and bool(syntax.active_views(m))
             else:
                 active = method_modes(module, m, syntax, form)
-                base = conflict and any(k in CHECK_MODES and (info is None or available_in(info[1], k))
+                base = conflict and any(k in CHECK_MODES and (info is None or declaration_conflict(info[1], k))
                                         for k, _ in active)
                 conflict = base or info is not None and any(extra_declaration_conflict(info[0], k) for k, _ in active)
+        elif conflict and m.preproc and key not in EXPRESSION_ONLY_CALLS:
+            info = platform_context().methods.get(key)
+            if info and info[1] and not declaration_conflict(info[1], "W"):
+                # Без описателя &НаКлиенте возможна в общем модуле, форме и команде.
+                active = method_modes(module, m, None, False)
+                if form:
+                    active.extend(inferred_directed_views(m))
+                    active.extend(inferred_directed_views(m, command=True))
+                conflict = not active or any("ВебКлиент" not in symbols for _, symbols in active)
         if conflict:
             raise CompileError(
                 f"{m.name} — функция глобального контекста 1С, свой метод так назвать нельзя (в 1С — «Ожидается "
@@ -644,7 +670,7 @@ def method_modes(module: Module | None, m: FuncDecl | None, context: ModuleConte
     if context is not None:
         kinds = context.active_views(m)
     elif form:
-        return list(inferred_form_views(m))
+        return list(inferred_directed_views(m))
     else:
         kinds = [(k, s) for k, s in CONTEXTS.items() if not m or not m.preproc or guard_active(m.preproc, s)]
     if m is None:

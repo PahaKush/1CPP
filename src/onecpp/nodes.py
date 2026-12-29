@@ -330,6 +330,10 @@ class FuncDecl(Node):
     extension_line: int = field(default=0, kw_only=True, compare=False, repr=False)
     extension_col: int = field(default=0, kw_only=True, compare=False, repr=False)
 
+    def display_name(self, spelling: str = "") -> str:
+        """Имя для диагностики с учётом исходного модуля при компоновке."""
+        return ".".join(self.origin) if self.origin else spelling or self.name
+
     @property
     def preproc(self) -> tuple:
         """Ветки #Если вокруг метода без областей (область ветку не выбирает). Один метод в разных ветках одного #Если

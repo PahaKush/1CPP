@@ -55,6 +55,11 @@ _COMMON_EXTRA_SOURCES = {"U": "STW", "M": "TW", "A": "TW", "B": "S"}
 UNVERIFIED_COMMON_VIEWS = "".join(k for k in EXTRA_VIEWS if k not in _COMMON_EXTRA_SOURCES)
 
 
+def missing_exports(caller, exported) -> str:
+    """Виды вызывающего модуля, в которых заведомо нет экспорта."""
+    return ", ".join(label for k, (_, label) in CHECK_MODES.items() if k in caller and k not in exported)
+
+
 def this_object_modes(kind: str, modes: str, *, is_global: bool | None = None,
                       catalog_manager: bool = False) -> str | None:
     if kind == "Common" and is_global is not None:
@@ -112,6 +117,7 @@ class ModuleKind:
     object_properties_known: bool = False  # свойства в списке подтверждены для данного объекта
     manager_methods_only: bool = False
     this_object_modes: str | None = None  # доступность ЭтотОбъект вне собственных свойств, None — неизвестна
+    owner_names_complete: bool = False  # XML владельца подтверждает отсутствие реквизита
 
     @property
     def methods_only(self) -> bool:
@@ -121,6 +127,10 @@ class ModuleKind:
     def measured_values(self) -> bool:
         """Для общих модулей, форм и команд доступность чтения сверена с /CheckModules."""
         return self.common or self.directives
+
+    @property
+    def checks_absent_values(self) -> bool:
+        return self.measured_values or self.owner_names_complete
 
     def forbids_async(self, mode: str, side: str | None) -> bool:
         """Проверка заголовка Асинх в одном активном виде (W319 и B007)."""
@@ -153,13 +163,14 @@ class ModuleKind:
     @classmethod
     def for_module(cls, modes: str, kind: str, own: tuple[str, ...], attrs: frozenset[str], *,
                    split: bool, catalog_manager: bool = False, object_properties_known: bool = False,
-                   manager_methods_only: bool = False, global_common: bool | None = None) -> ModuleKind:
+                   manager_methods_only: bool = False, global_common: bool | None = None,
+                   owner_names_complete: bool = False) -> ModuleKind:
         """Из описания модуля выгрузки или явного контекста в режимы синтаксической проверки BSL."""
         syntax = syntax_modes(modes, kind, split)
         return cls(bsl_contexts(modes) or None, split, "S" if split else None, own, attrs,
                    common=kind == "Common", modes=syntax, command=kind == "CommandModule",
                    catalog_manager=catalog_manager, object_module=kind == "ObjectModule",
-                   object_properties_known=object_properties_known,
+                   object_properties_known=object_properties_known, owner_names_complete=owner_names_complete,
                    manager_methods_only=manager_methods_only,
                    this_object_modes=this_object_modes(kind, modes, is_global=global_common, catalog_manager=catalog_manager))
 
@@ -227,6 +238,7 @@ class ModuleContext:
     found_in_dump: bool = False
     inferred_form: bool = False  # у нового файла директивы есть и в форме, и в команде
     global_common: bool | None = None
+    owner_names_complete: bool = False
 
     @property
     def directives_split(self) -> bool:
@@ -294,6 +306,7 @@ class ModuleContext:
         return ModuleKind.for_module(self.modes, self.kind, self.own_families, self.own_vars,
                                      split=self.directives_split, catalog_manager=self.catalog_manager,
                                      object_properties_known=self.object_properties_known,
+                                     owner_names_complete=self.owner_names_complete,
                                      manager_methods_only=self.manager_methods_only, global_common=self.global_common)
 
     def syntax_context(self) -> ModuleContext:
@@ -316,13 +329,14 @@ def view_symbols(split: bool, command: bool, side: str | None) -> dict[str, froz
     return SHARED_VIEW_SYMBOLS if side in NO_CONTEXT_DIRECTIVES else FORM_VIEW_SYMBOLS
 
 
-def inferred_form_views(method):
-    """Без выгрузки сохраняем полные имена видов и разделяем стороны U в методах и теле формы."""
-    modes = CONTEXT_OPTIONS["form"].projection_modes(ALL_VIEWS.replace("X", ""))
+def inferred_directed_views(method, *, command=False):
+    """Без выгрузки сохраняем полные имена видов и разделяем стороны U в форме и команде."""
+    kind = CONTEXT_OPTIONS["command" if command else "form"]
+    modes = kind.projection_modes(ALL_VIEWS.replace("X", ""))
     side = directive_key(method.directive) if method and method.directive else None
     if method is not None:
-        modes = method_views(side, modes, True)
-    symbols = view_symbols(True, False, side)
+        modes = method_views(side, modes, True, command=command)
+    symbols = view_symbols(True, command, side)
     for k in modes:
         if method and method.preproc and not guard_active(method.preproc, symbols[k]):
             continue
@@ -350,7 +364,7 @@ def header_scopes(sides: dict[str, str | None], kind: ModuleKind) -> set[tuple[s
     """Имя занимает место в активных видах метода. Параметры проверяются и в остальных."""
     if not (kind.directives or kind.common):
         return {(k, False) for k in sides}
-    return {(k, (k == "K" or k in U_SIDES) and side in NO_CONTEXT_DIRECTIVES)
+    return {(k, (k in FORM_CLIENT_SIDES or k in "Ks") and side in NO_CONTEXT_DIRECTIVES)
             for k, side in sides.items()
             if not (kind.directives and not kind.command and side == "наклиентенасервере")
             and method_views(side, k, kind.directives, command=kind.command)}
@@ -376,25 +390,23 @@ def server_header_visible(side: str | None, *, command: bool) -> bool:
     return side == "насервере" or not command and side == "насерверебезконтекста"
 
 
-def header_conflicts(headers, *, command: bool):
-    """Пары конфликтующих заголовков формы в видах S, T и W.
+SHARED_HEADER_SYMBOLS = frozenset({"Клиент"})
+SHARED_HEADER = "наклиентенасерверебезконтекста"
 
-    Двусторонний бесконтекстный метод на одном из клиентов также занимает
-    серверное имя, если этот же заголовок попал на сервер.
-    """
-    dual = "наклиентенасерверебезконтекста"
-    shared = {id(node) for _, mode, side, node in headers if side == dual and mode in "TW"}
+
+def header_conflicts(headers, *, command: bool, shared):
+    """Клиент видит заголовки сервера и отдельную проекцию с одним символом Клиент."""
     server = {}
+    if not command:
+        for name, node in shared:
+            server.setdefault(name, []).append((SHARED_HEADER, node))
     for name, mode, side, node in headers:
-        if mode != "S":
-            continue
-        if (server_header_visible(side, command=command)
-                or not command and side == dual and id(node) in shared):
+        if mode == "S" and server_header_visible(side, command=command):
             server.setdefault(name, []).append((side, node))
     for name, mode, side, node in headers:
         if mode in "TW":
             for other_side, other in server.get(name, ()):
-                if side == "наклиенте" or side == dual and other_side == "насерверебезконтекста":
+                if side == "наклиенте" or side == SHARED_HEADER and other_side == "насерверебезконтекста":
                     yield node, mode, other
 
 

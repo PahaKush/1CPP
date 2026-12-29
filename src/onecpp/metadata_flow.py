@@ -101,7 +101,8 @@ def metadata_results(body, nodes, ctx, symbols: Symbols, active, bindings: CallB
 
     if not schema:
         return results
-    roots = {name: folder for name, folder in METADATA_ROOTS.items() if folder in ("Catalogs", "Documents")}
+    roots = {name: folder for name, folder in METADATA_ROOTS.items()
+             if folder in ("Catalogs", "Documents") and name not in symbols.outer}
     roots.update(ctx.attribute_types)
     object_names = THIS_OBJECT if ctx.kind == "ObjectModule" and ctx.attribute_types else frozenset()
     root_names = roots.keys() | object_names
