@@ -294,6 +294,21 @@ class EnumValue:
 
 
 _ENUMS = {
+    ("ТипУзлаXML", "XMLNodeType"): (
+        ("Ничего", "None", "Ничего"), ("НачалоЭлемента", "StartElement", "Начало элемента"),
+        ("КонецЭлемента", "EndElement", "Конец элемента"), ("Текст", "Text", "Текст"),
+        ("Атрибут", "Attribute", "Атрибут"), ("Комментарий", "Comment", "Комментарий"),
+        ("СекцияCDATA", "CDATASection", "Секция CDATA"), ("ОбъявлениеXML", "XMLDeclaration", "Объявление XML"),
+        ("ПробельныеСимволы", "Whitespace", "Пробельные символы"),
+        ("ИнструкцияОбработки", "ProcessingInstruction", "Инструкция обработки"),
+    ),
+    ("ТипЗначенияJSON", "JSONValueType"): (
+        ("Ничего", "None", "Нет"), ("НачалоМассива", "ArrayStart", "Начало массива"),
+        ("КонецМассива", "ArrayEnd", "Конец массива "), ("НачалоОбъекта", "ObjectStart", "Начало объекта"),
+        ("КонецОбъекта", "КонецОбъекта", "Конец объекта"), ("ИмяСвойства", "PropertyName", "Имя свойства "),
+        ("Число", "Number", "Число"), ("Строка", "String", "Строка"), ("Булево", "Boolean", "Булево"),
+        ("Null", "Null", "Значение Null"),
+    ),
     ("НаправлениеПоиска", "SearchDirection"): (("СНачала", "FromBegin", "С начала"), ("СКонца", "FromEnd", "С конца")),
     ("НаправлениеСортировки", "SortDirection"): (("Возр", "Asc", "По возрастанию"), ("Убыв", "Desc", "По убыванию")),
     ("ДопустимыйЗнак", "AllowedSign"): (("Любой", "Any", "Любой"), ("Неотрицательный", "Nonnegative", "Неотрицательный")),
@@ -373,6 +388,10 @@ _TYPE_TABLE = {
     "Число": ("Число", "Number"), "Строка": ("Строка", "String"), "Булево": ("Булево", "Boolean"),
     "Дата": ("Дата", "Date"), "Неопределено": ("Не определено", "Undefined"), "Null": ("Null", None),
     "Тип": ("Тип", "Type"), "Массив": ("Массив", "Array"), "Структура": ("Структура", "Structure"),
+    "ЧтениеJSON": ("Чтение JSON", "JSONReader"),
+    "ЗаписьJSON": ("Запись JSON", "JSONWriter"),
+    "ЧтениеXML": ("Чтение XML", "XMLReader"),
+    "ЗаписьXML": ("Запись XML", "XMLWriter"),
     "Соответствие": ("Соответствие", "Map"), "КлючИЗначение": ("Ключ и значение", "KeyAndValue"),
     "ИнформацияОбОшибке": ("Информация об ошибке", "ErrorInfo"),
     "ФиксированныйМассив": ("Фиксированный массив", "FixedArray"), "ТаблицаЗначений": ("Таблица значений", "ValueTable"),
@@ -1104,6 +1123,7 @@ _NO_CONSTRUCTOR = {
 
 
 def new_object(type_name_: str, args: list, *, dynamic: bool = False):
+    from .streams import stream_types
     from .tables import CONSTRUCTORS as TABLES
     from .values import CONSTRUCTORS, copy_from_fixed
 
@@ -1150,6 +1170,10 @@ def new_object(type_name_: str, args: list, *, dynamic: bool = False):
     # как Тип(): имя, похожее на тип (ТаблицаЗначений, СправочникОбъект.Товары), в 1С может быть — предел эмулятора, а
     # не «Тип не определен», которую перехватила бы Попытка
     known = type_by_name(type_name_)
+    if stream := stream_types().get(known.name):
+        if args:
+            raise OneCError(f"Конструктор не обнаружен ({type_name_})")
+        return stream()
     if dynamic:
         # Новый("Number") сообщает исходное написание, Новый(Тип("Number")) — имя типа на языке платформы.
         if known.name in _PRIMITIVE_TYPES:

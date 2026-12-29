@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 PahaKush
 
+"""Чтение и запись JSON в памяти по значениям и отдельным событиям."""
 
 import re
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from json.decoder import scanstring
 
 from . import runtime as rt
+from .streams import TextStream, TextWriter
 from .values import FixedArray, FixedStructure
 
 _READ = "ПрочитатьЗначениеJSON"
@@ -77,6 +80,9 @@ class _Reader:
                     self.pos += 1
             self.pos += 1
             return out
+        return self.scalar()
+
+    def scalar(self):
         match = _SCALAR.match(self.source, self.pos)
         if not match:
             raise ValueError
@@ -92,6 +98,91 @@ class _Reader:
             # Грамматику уже проверил _SCALAR. Здесь превышен предел показателя Decimal.
             raise rt.EmulatorLimit(f"{_READ}: слишком большой порядок числа") from None
         return rt.bounded_decimal(number, _READ).normalize(rt.EXACT)
+
+
+_MARKERS = {"[": "НачалоМассива", "]": "КонецМассива", "{": "НачалоОбъекта", "}": "КонецОбъекта"}
+
+
+class JSONReader(TextStream):
+    TYPE = "ЧтениеJSON"
+
+    def __init__(self):
+        self.reader = None
+
+    def property_value(self, key):
+        if self.reader is None:
+            return None
+        if key == "ТипТекущегоЗначения":
+            return rt.ENUM_VALUES["ТипЗначенияJSON"][self.kind]
+        if key == "ТекущаяСтрока":
+            return Decimal(self.line)
+        if key == "ТекущаяПозиция":
+            return Decimal(self.reader.pos - self.line_start)
+        if key == "ТекущееЗначение":
+            if self.kind in _MARKERS.values() or self.kind == "Ничего":
+                raise rt.OneCError("Ошибка при получении значения атрибута контекста (ТекущееЗначение)",
+                                   cause=rt.ErrorInfo("Текущее значение JSON не может быть получено"))
+            return self.value
+        return super().property_value(key)
+
+    def invoke(self, key, args):
+        if key == "УстановитьСтроку":
+            self.reader = _Reader(self.source(key, args[0]))
+            self.kind, self.value = "Ничего", None
+            self.line = self.line_start = self.depth = 0
+        elif key == "Закрыть":
+            self.reader = None
+        elif key in ("Прочитать", "Пропустить"):
+            if self.reader is None:
+                raise rt._context_error(key, reason="Источник данных JSON не открыт")
+            if key == "Пропустить":
+                if self.kind == "ИмяСвойства" and not self._read(key):
+                    return False
+                if self.kind in ("НачалоМассива", "НачалоОбъекта"):
+                    depth = self.depth
+                    while self.depth >= depth and self._read(key):
+                        pass
+            return self._read(key)
+        else:
+            return super().invoke(key, args)
+
+    def _read(self, key):
+        reader = self.reader
+        start = reader.pos
+        try:
+            ch = reader.peek()
+            if not ch:
+                self.kind, self.value = "Ничего", None
+                return False
+            reader.count += 1
+            rt.check_collection_work(reader.count, self.TYPE)
+            value = None
+            if ch in _MARKERS:
+                reader.pos += 1
+                kind = _MARKERS[ch]
+                self.depth = self.depth + 1 if ch in "[{" else max(0, self.depth - 1)
+                _check_depth(self.depth)
+            elif ch in ('"', "'"):
+                value = reader.string()
+                kind = "Строка"
+                if reader.peek() == ":":
+                    reader.pos += 1
+                    kind = "ИмяСвойства"
+            else:
+                value = reader.scalar()
+                kind = "Null" if value is None else "Булево" if isinstance(value, bool) else "Число"
+            if kind not in ("НачалоОбъекта", "НачалоМассива", "ИмяСвойства") and reader.peek() == ",":
+                reader.pos += 1
+        except ValueError:
+            reader.pos = start
+            raise rt._context_error(key, reason="Непредвиденный символ при чтении JSON") from None
+        self.kind, self.value = kind, value
+        self.line = max(self.line, 1)
+        breaks = reader.source.count("\n", start, reader.pos)
+        if breaks:
+            self.line += breaks
+            self.line_start = reader.source.rindex("\n", start, reader.pos) + 1
+        return True
 
 
 def read_json_value(source):
@@ -156,3 +247,51 @@ def write_json_value(value):
             raise rt._context_error(_WRITE, reason="Значение содержит данные недопустимых типов.")
 
     return rt.join_limited(parts(value, 0), "", _WRITE)
+
+
+@dataclass
+class _Container:
+    opening: str
+    empty: bool = True
+    needs_value: bool = False
+
+
+class JSONWriter(TextWriter):
+    TYPE = "ЗаписьJSON"
+    unopened = "Приемник данных JSON не открыт"
+
+    def write(self, key, args):
+        top = self.stack[-1] if self.stack else None
+        if key in ("ЗаписатьКонецМассива", "ЗаписатьКонецОбъекта"):
+            array = key == "ЗаписатьКонецМассива"
+            if not top or top.needs_value or (top.opening == "[") != array:
+                raise rt._context_error(key, reason="Неверный порядок записи JSON")
+            self.append(("" if top.empty else "\r\n") + ("]" if array else "}"))
+            self.stack.pop()
+            return
+
+        prop = key == "ЗаписатьИмяСвойства"
+        opening = {"ЗаписатьНачалоОбъекта": "{", "ЗаписатьНачалоМассива": "["}.get(key)
+        if opening:
+            _check_depth(len(self.stack) + 1)
+            text = opening
+        elif prop or (key == "ЗаписатьЗначение" and len(args) == 1):
+            value = args[0]
+            allowed = (str,) if prop else (str, bool, Decimal, type(None))
+            if not isinstance(value, allowed):
+                raise rt._context_error(key, reason=rt.parameter_reason(1))
+            text = write_json_value(value) + (": " if prop else "")
+        else:
+            return super().write(key, args)
+
+        needs_name = top is not None and top.opening == "{" and not top.needs_value
+        if prop != needs_name or (not top and self.parts):
+            raise rt._context_error(key, reason="Неверный порядок записи JSON")
+        if top and not top.needs_value:
+            text = ("\r\n" if top.empty else ",\r\n") + text
+        self.append(text)
+        if top:
+            top.empty = False
+            top.needs_value = prop
+        if opening:
+            self.stack.append(_Container(opening))
