@@ -27,6 +27,7 @@ class PendingTask:
     line: int
     state: Literal["ready", "notification", "external", "waiting", "cycle"]
     waits_for: int | None = None
+    col: int = 0
 
 
 @dataclass
@@ -152,7 +153,7 @@ class Scheduler:
             state = "external" if target._external else "waiting"
             if frame.promise in members or target._cyclic:
                 state = "cycle"
-            yield PendingTask(frame.promise._number, frame.method.name, frame.line, state, target._number)
+            yield PendingTask(frame.promise._number, frame.method.name, frame.line, state, target._number, frame.col)
 
     def pending_tasks(self) -> tuple[PendingTask, ...]:
         """Снимок готовых записей в порядке очереди и ожидающих в порядке подписки."""
@@ -161,10 +162,10 @@ class Scheduler:
             if isinstance(item, Operation):
                 tasks.append(PendingTask(item.promise._number, item.name, 0, "ready"))
             elif isinstance(item, Notification):
-                tasks.append(PendingTask(item.number, item.method, item.error.line, "notification"))
+                tasks.append(PendingTask(item.number, item.method, item.error.line, "notification", col=item.error.col))
             else:
                 frame = item.frame
-                tasks.append(PendingTask(frame.promise._number, frame.method.name, frame.line, "ready"))
+                tasks.append(PendingTask(frame.promise._number, frame.method.name, frame.line, "ready", col=frame.col))
         tasks.extend(self._blocked_tasks(self._cycles()))
         return tuple(tasks)
 
@@ -192,4 +193,4 @@ class Scheduler:
             task = tasks[task.waits_for]
         else:
             chain.append("…")
-        return rt.EmulatorLimit(summary + ". " + " → ".join(chain), first.line)
+        return rt.EmulatorLimit(summary + ". " + " → ".join(chain), first.line, col=first.col)

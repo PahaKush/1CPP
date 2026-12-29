@@ -39,6 +39,7 @@ from .lexer import RESERVED_PREFIX as RESERVED_PREFIX
 from .nodes import (
     LITERALS,
     LVALUES,
+    TEST_HOOKS,
     ArrayLit,
     AssignStmt,
     AugAssign,
@@ -74,6 +75,7 @@ from .nodes import (
     StructLit,
     SwitchStmt,
     Ternary,
+    TestMark,
     ThrowStmt,
     TryStmt,
     UnaryOp,
@@ -87,6 +89,7 @@ from .preproc import BRANCH_KINDS, Block, Region
 
 # &Устарела и &Deprecated -> слово в первой строке описания метода в BSL
 DEPRECATED_WORDS = {"устарела": "Устарела", "deprecated": "Deprecated"}
+TEST_MARKS = {"тест", "тег", "параметры", "ожидается", "пропустить"}
 CMP_TOKENS = {"OP_EQ": "==", "OP_NEQ": "!=", "OP_GTE": ">=", "OP_LTE": "<="}
 MIXED_PREPROC = ("В одном #Если нельзя смешивать объявления и операторы тела модуля. "
                  "Вынесите операторы в отдельный #Если после объявлений")
@@ -439,14 +442,49 @@ class Parser:
     def annotation_name(self, tok: Token) -> str:
         name = tok.value[1:]
         key = name.lower()
-        if key not in COMPILE_DIRECTIVES and key not in EXTENSION_ANNOTATIONS and key not in DEPRECATED_WORDS:
+        if (key not in COMPILE_DIRECTIVES and key not in EXTENSION_ANNOTATIONS
+                and key not in DEPRECATED_WORDS and key not in TEST_MARKS):
             raise self.error(f"Неизвестная аннотация {tok.value}: 1C++ знает &Устарела (&Deprecated), "
-                             "&Перед, &После, &Вместо и директивы компиляции (&НаКлиенте, &НаСервере…)", tok)
+                             "&Перед, &После, &Вместо, тестовые аннотации и директивы компиляции", tok)
         return name
 
+    def test_literal(self) -> Node:
+        tok = self.cur()
+        if tok.type == "LBRACK":
+            return self.array_literal(self.test_literal)
+        if tok.type == "OP" and tok.value in "+-":
+            self.eat()
+            return self.at(NumberLit(tok.value + self.eat("NUMBER", "число").value), tok)
+        if tok.type not in ("NUMBER", "DATE", "STRING", "TRUE", "FALSE", "UNDEF", "NULL"):
+            raise self.error("В аннотации теста допустимы только литералы и массивы")
+        return self.parse_primary()
+
+    def test_mark(self, tok: Token) -> TestMark:
+        kind = tok.value[1:].lower()
+        label, value = "", None
+        if kind == "тест":
+            if self.cur().type == "LPAREN":
+                raise self.error("&Тест указывается без скобок")
+        else:
+            self.eat("LPAREN", "(")
+            if kind != "ожидается":
+                text = self.eat("STRING", "строка в кавычках")
+                label = text.value.strip()
+                if not label or "\n" in label:
+                    raise self.error(f"{tok.value}: нужна непустая строка без переносов", text)
+            if kind == "параметры":
+                self.eat("COMMA", ",")
+                value = self.array_literal(self.test_literal)
+            elif kind == "ожидается":
+                value = self.test_literal()
+            self.eat("RPAREN", ")")
+        return TestMark(kind, tok.line, tok.col, label, value)
+
     def parse_annotated_method(self) -> FuncDecl:
-        """Директива компиляции, аннотация расширения и &Устарела перед методом."""
+        """Директива компиляции и аннотации перед методом."""
         head = self.cur()
+        tests = []
+        seen = set()
         deprecated = None
         mark = None
         mark_end = (0, 0)
@@ -460,6 +498,14 @@ class Parser:
         while self.cur().type == "ANNOTATION":
             tok = self.eat()
             name = self.annotation_name(tok)
+            if name.lower() in TEST_MARKS:
+                annotation = self.test_mark(tok)
+                key = annotation.kind, annotation.label.casefold() if annotation.kind in ("тег", "параметры") else ""
+                if key in seen:
+                    raise self.error(f"Повторная аннотация {tok.value} или имя набора", tok)
+                seen.add(key)
+                tests.append(annotation)
+                continue
             if name.lower() in EDIT_ANNOTATIONS:
                 raise self.error(f"{tok.value} требует сохранения текста. Оставьте модуль в BSL и проверьте bslcheck", tok)
             if name.lower() in EXTENSION_ANNOTATIONS:
@@ -506,6 +552,15 @@ class Parser:
         if not self.is_method_start() or self.cur().type == "ANNOTATION":
             raise self.error("Аннотация — только перед объявлением метода")
         m = self.parse_func_decl()
+        m.test_marks = tuple(tests)
+        if tests:
+            if not m.is_test:
+                raise self.error("Укажите &Тест перед методом без префикса Тест_", head)
+            if extension or m.name.lower() in TEST_HOOKS:
+                raise self.error("Тест нельзя совмещать с расширением, подготовкой или очисткой", head)
+            for mark_test in tests:
+                if mark_test.kind == "ожидается" and not m.is_func:
+                    raise CompileError("&Ожидается допустима только для функции", mark_test.line, mark_test.col)
         m.extension, m.extension_line, m.extension_col = extension, extension_line, extension_col
         m.deprecated, m.deprecated_word, m.directive = deprecated, word, directive
         if mark is not None:
@@ -956,6 +1011,17 @@ class Parser:
             else:
                 return node
 
+    def array_literal(self, read_element) -> ArrayLit:
+        tok = self.eat("LBRACK", "[")
+        elements = []
+        while self.cur().type != "RBRACK":
+            elements.append(read_element())
+            if self.cur().type != "COMMA":
+                break
+            self.eat()
+        self.eat("RBRACK", "]")
+        return self.at(ArrayLit(elements), tok)
+
     def parse_primary(self) -> Node:
         tok = self.cur()
         t = tok.type
@@ -981,17 +1047,7 @@ class Parser:
             self.eat()
             return self.at(NullLit(), tok)
         if t == "LBRACK":
-            self.eat()
-            elements: list[Node] = []
-            if self.cur().type != "RBRACK":
-                elements.append(self.parse_expr())
-                while self.cur().type == "COMMA":
-                    self.eat()
-                    if self.cur().type == "RBRACK":
-                        break  # запятая в конце литерала, как в C#; у вызова Ф(1, ) — нет: в 1С это пропуск аргумента
-                    elements.append(self.parse_expr())
-            self.eat("RBRACK", "]")
-            return self.at(ArrayLit(elements), tok)
+            return self.array_literal(self.parse_expr)
         if t == "LBRACE":
             return self.parse_struct()
         if t == "NEW":
@@ -1187,7 +1243,8 @@ def method_docs(module: Module, comments: list, code: str) -> set[int]:
         # Собираем описание перед каждой аннотацией и перед самим заголовком.
         positions = []
         for line, col in ((m.line, m.col), (m.directive_line, m.directive_col),
-                          (m.extension_line, m.extension_col), (m.deprecated_line, m.deprecated_col)):
+                          (m.extension_line, m.extension_col), (m.deprecated_line, m.deprecated_col),
+                          *((a.line, a.col) for a in m.test_marks)):
             if not line or lines[line - 1][:col - 1].strip():
                 continue
             k = line - 1
@@ -1201,4 +1258,7 @@ def method_docs(module: Module, comments: list, code: str) -> set[int]:
                 k -= 1
         m.doc_lines = tuple(sorted(positions))
         m.doc = [own[k] for k in m.doc_lines]
+        if m.test_marks and (setting := next(m.test_comments(), None)):
+            _, _, line = setting
+            raise CompileError("Не смешивайте аннотации и комментарии теста", line, lines[line - 1].index("//") + 1)
     return used

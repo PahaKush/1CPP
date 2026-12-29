@@ -275,7 +275,7 @@ def audit_private(a):
         if not views[id(m)] or module in unknown:
             continue
         name = m.origin[1] if m.origin else m.name
-        if name.lower().startswith("тест_") or name.lower() in {
+        if m.is_test_entry or name.lower() in {
             "лаб", "обработкапроведения", "обработкаудаленияпроведения", "posting", "undoposting"
         }:
             continue

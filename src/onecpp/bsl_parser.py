@@ -206,6 +206,7 @@ def tokenize(
 
 @dataclass
 class Node:
+    col: int = field(default=0, kw_only=True, compare=False, repr=False)
     line: int = field(default=0, kw_only=True)
     end: int = field(default=0, kw_only=True)
 
@@ -213,12 +214,10 @@ class Node:
 @dataclass
 class Name(Node):
     name: str
-    col: int = field(default=0, kw_only=True, compare=False, repr=False)
 
 
 @dataclass
 class Lit(Node):
-    col: int = field(default=0, kw_only=True, compare=False, repr=False)
     kind: str  # num, str, date, true, false, undef, null
     text: str
 

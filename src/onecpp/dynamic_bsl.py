@@ -141,7 +141,10 @@ class _Parser(bsl.Parser):
             raise self.error("Встроенная функция допустима только в выражении")
         if self.is_op("("):
             raise self.error("Оператор не может начинаться со скобки")
-        return super().statement()
+        col = self.cur().col
+        node = super().statement()
+        node.col = col
+        return node
 
     def check_assignment_target(self, start: bsl.Tok, target: bsl.Node) -> None:
         if not isinstance(target, (bsl.Name, bsl.Prop, bsl.Index)):
@@ -340,38 +343,38 @@ def _stmt(node: bsl.Node) -> ast.Node:
     line = node.line
     match node:
         case bsl.Assign(target, value):
-            return ast.AssignStmt(_expr(target), _expr(value), line=line)
+            return ast.AssignStmt(_expr(target), _expr(value), line=line, col=node.col)
         case bsl.CallStmt(expr):
-            return ast.ExprStmt(_expr(expr), line=line)
+            return ast.ExprStmt(_expr(expr), line=line, col=node.col)
         case bsl.Execute(expr):
-            return ast.ExprStmt(ast.FuncCall("Выполнить", [_expr(expr)], line=line), line=line)
+            return ast.ExprStmt(ast.FuncCall("Выполнить", [_expr(expr)], line=line, col=node.col), line=line, col=node.col)
         case bsl.If(branches, other):
             arms = [(_expr(cond), _body(body)) for cond, body, _, _ in branches]
-            return ast.IfStmt(arms, _body(other) if other is not None else None, line=line)
+            return ast.IfStmt(arms, _body(other) if other is not None else None, line=line, col=node.col)
         case bsl.While(cond, body):
-            return ast.WhileStmt(_expr(cond), _body(body), line=line)
+            return ast.WhileStmt(_expr(cond), _body(body), line=line, col=node.col)
         case bsl.ForEach(var, coll, body):
-            return ast.ForEachStmt(var, _expr(coll), _body(body), var_position=node.var_position, line=line)
+            return ast.ForEachStmt(var, _expr(coll), _body(body), var_position=node.var_position, line=line, col=node.col)
         case bsl.ForTo(var, start, stop, body):
             target = ast.VarRef(var, line=node.var_position[0], col=node.var_position[1])
-            init = ast.AssignStmt(target, _expr(start), line=line)
-            return ast.RangeForStmt(init, _expr(stop), _body(body), line=line)
+            init = ast.AssignStmt(target, _expr(start), line=line, col=node.col)
+            return ast.RangeForStmt(init, _expr(stop), _body(body), line=line, col=node.col)
         case bsl.Break():
-            return ast.BreakStmt(line=line)
+            return ast.BreakStmt(line=line, col=node.col)
         case bsl.Continue():
-            return ast.ContinueStmt(line=line)
+            return ast.ContinueStmt(line=line, col=node.col)
         case bsl.Return(expr):
-            return ast.ReturnStmt(_expr(expr) if expr is not None else None, line=line)
+            return ast.ReturnStmt(_expr(expr) if expr is not None else None, line=line, col=node.col)
         case bsl.Try(body, handler):
-            return ast.TryStmt(_body(body), _body(handler), line=line)
+            return ast.TryStmt(_body(body), _body(handler), line=line, col=node.col)
         case bsl.Raise(expr):
             args = node.args_with_message()
             values = _args(args) if args is not None else None
-            return ast.ThrowStmt(_expr(expr) if expr is not None else None, values, line=line)
+            return ast.ThrowStmt(_expr(expr) if expr is not None else None, values, line=line, col=node.col)
         case bsl.Goto(label):
-            return Goto(label.lower(), line=line)
+            return Goto(label.lower(), line=line, col=node.col)
         case bsl.Label(label):
-            return Label(label.lower(), line=line)
+            return Label(label.lower(), line=line, col=node.col)
         case bsl.Handler():
             raise EmulatorLimit("Выполнить: ДобавитьОбработчик/УдалитьОбработчик")
         case _:

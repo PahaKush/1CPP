@@ -145,7 +145,11 @@ def _shift_lines(tree: FuncDecl, offset: int, blocks: dict[Block | Region, Block
                 clone.branch_lines = [shifted(line) for line in clone.branch_lines]
             blocks[block] = clone
     tree = copy.deepcopy(tree, {id(b): blocks[b] for b, _ in tree.nest})
-    for n in walk(tree):
+    roots = [tree]
+    if tree.test_marks:
+        tree.test_marks = tuple(replace(mark, line=shifted(mark.line)) for mark in tree.test_marks)
+        roots.extend(mark.value for mark in tree.test_marks if mark.value is not None)
+    for n in walk(roots):
         if n.line:
             n.line += offset
         for name in _position_fields(type(n)):

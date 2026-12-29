@@ -95,6 +95,12 @@ def _clock_factory(text: str):
     return partial(VirtualClock, now)
 
 
+def _tag(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("тег не может быть пустым")
+    return text.strip()
+
+
 def _positive_int(text: str) -> int:
     try:
         value = int(text)
@@ -515,19 +521,29 @@ def _vm_source(path: Path, source: str):
     return parse(source)
 
 
+def _print_result(result):
+    status = result.status
+    where = _where(result.file, result.line, result.col)
+    detail = f" — {result.message}" if result.message and len(result.problems) < 2 else ""
+    _print(f"{status} {where} {result.case.title} ({result.duration * 1000:.2f} мс){detail}")
+    if len(result.problems) > 1:
+        for issue in result.problems:
+            _print(f"  {issue.phase} {_where(issue.file, issue.line, issue.col)} — {issue.message}")
+    if status != "PASS":
+        for message in result.messages:
+            _print(f"  {message}")
+
+
 def _test(path: Path, a) -> int:
-    from collections import Counter
 
     from .linker import LinkError, link, module_files, read_modules
     from .local_files import LocalFiles
     from .storage import MemoryFiles
-    from .testing import run_tests
+    from .testing import plan_tests, report_tests
     from .vm import DEFAULT_MAX_STEPS
 
     files = {}
-    counts = Counter()
     pattern = a.keyword.casefold()
-    code = 0
     current = path
 
     def parse_source(name, text):
@@ -548,24 +564,22 @@ def _test(path: Path, a) -> int:
         else:
             _error(f"{path}: укажите файл .1cpp, .bsl или каталог общих модулей")
             return 2
-        files_factory = LocalFiles(a.file_root).fork if a.file_root is not None else MemoryFiles
-        results = run_tests(source, select=lambda c: pattern in c.title.casefold(), files_factory=files_factory,
-                            clock_factory=a.clock_factory, max_steps=a.max_steps or DEFAULT_MAX_STEPS)
-        for result in results:
-            status = result.status
-            counts[status] += 1
-            where = _where(files.get(result.module, path), result.line, result.col)
-            detail = f" — {result.message}" if result.message else ""
-            _print(f"{status} {where} {result.case.title} ({result.duration * 1000:.2f} мс){detail}")
-            if status != "PASS":
-                for message in result.messages:
-                    _print(f"  {message}")
-            if status in ("UNSUPPORTED", "TIMEOUT"):
-                code = 4
-            elif status in ("FAIL", "ERROR") or status == "SKIP" and a.strict:
-                code = code or 1
-            if a.fail_fast and code:
-                break
+        required = {tag.casefold() for tag in a.tag}
+        excluded = {tag.casefold() for tag in a.exclude_tag}
+
+        def selected(case):
+            tags = {tag.casefold() for tag in case.tags}
+            return (pattern in case.title.casefold() and (not required or not tags.isdisjoint(required))
+                    and tags.isdisjoint(excluded))
+
+        plan = plan_tests(source, select=selected,
+                          files={k: str(v) for k, v in files.items()} or {"": str(path)})
+        files_factory = MemoryFiles
+        if plan.selected and not a.list_tests and a.file_root is not None:
+            files_factory = LocalFiles(a.file_root).fork
+        report = report_tests(plan, listing=a.list_tests, strict=a.strict, fail_fast=a.fail_fast,
+                              files_factory=files_factory, clock_factory=a.clock_factory, on_result=_print_result,
+                              max_steps=a.max_steps or DEFAULT_MAX_STEPS)
     except CompileError as e:
         file = files.get(e.module, path) if isinstance(e, LinkError) else path
         _error(f"ERROR {_where(file, e.line, e.col)}: {e.message}")
@@ -573,11 +587,25 @@ def _test(path: Path, a) -> int:
     except EmulatorLimit as e:
         _error(f"UNSUPPORTED {_where(current, e.line)}: {e.message}")
         return 4
-    if not counts:
-        _error(f"{path}: не найдено тестов Тест_*" + (f" по фильтру «{a.keyword}»" if pattern else ""))
-        return 2
-    _print(f"Всего {sum(counts.values())}. " + ", ".join(f"{key} {count}" for key, count in counts.items()))
-    return code
+    if report.stop == "empty":
+        message = "не найдено тестов" + (f" по фильтру «{a.keyword}»" if pattern else "")
+        for key, tags in (("--tag", a.tag), ("--exclude-tag", a.exclude_tag)):
+            message += "".join(f" {key} «{tag}»" for tag in tags)
+        _error(f"{path}: {message}")
+    elif report.listing:
+        for case in plan.selected:
+            reason = f" — SKIP {case.skip}" if case.skip else ""
+            label = f" — {case.label}" if case.label else ""
+            tags = f" ({', '.join(case.tags)})" if case.tags else ""
+            _print(f"{case.id} {_where(case.file, case.line, case.col)}{label}{tags}{reason}")
+    else:
+        _print(f"Всего {len(report.results)}. " + ", ".join(f"{k} {v}" for k, v in report.statuses.items()))
+    c = report.counts
+    _print(f"Найдено {c['found']}, исключено {c['filtered']}, выбрано {c['selected']}, "
+           f"запущено {c['started']}, пропущено {c['skipped']}, не запущено {c['not_run']}")
+    if report.stop == "fail_fast":
+        _print(f"Остановка по --fail-fast ({report.results[-1].status})")
+    return report.exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -620,6 +648,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("args", nargs="*")
     p_test = sub.add_parser("test", help="выполнить тесты в отдельных ВМ", allow_abbrev=False)
     p_test.add_argument("file", help="файл .1cpp, .bsl или каталог общих модулей")
+    p_test.add_argument("--list", dest="list_tests", action="store_true", help="показать выборку без запуска ВМ")
+    p_test.add_argument("--tag", action="append", default=[], type=_tag, help="включить любой из заданных тегов")
+    p_test.add_argument("--exclude-tag", action="append", default=[], type=_tag, help="исключить тег")
     p_test.add_argument("-k", dest="keyword", default="", metavar="ИМЯ", help="часть имени теста без учёта регистра")
     p_test.add_argument("--strict", action="store_true", help="считать пропущенный тест ошибкой")
     p_test.add_argument("--fail-fast", action="store_true", help="остановиться на первой ошибке")

@@ -294,6 +294,23 @@ class Param(Node):
     name_position: tuple[int, int] = field(default=(0, 0), kw_only=True, compare=False, repr=False)
 
 
+@dataclass(frozen=True)
+class TestMark:
+
+    kind: str
+    line: int = field(compare=False, repr=False)
+    col: int = field(compare=False, repr=False)
+    label: str = ""
+    value: Node | None = None
+
+
+TEST_HOOKS = ("передкаждымтестом", "послекаждоготеста")
+
+
+def is_test_name(name: str) -> bool:
+    return name.lower().startswith("тест_")
+
+
 @dataclass
 class FuncDecl(Node):
     is_func: bool
@@ -329,6 +346,29 @@ class FuncDecl(Node):
     extension: tuple[str, str] | None = field(default=None, kw_only=True)
     extension_line: int = field(default=0, kw_only=True, compare=False, repr=False)
     extension_col: int = field(default=0, kw_only=True, compare=False, repr=False)
+    test_marks: tuple[TestMark, ...] = field(default=(), kw_only=True)
+
+    @property
+    def is_test(self) -> bool:
+        name = self.origin[1] if self.origin else self.name
+        return is_test_name(name) or any(a.kind == "тест" for a in self.test_marks)
+
+    @property
+    def is_test_entry(self) -> bool:
+        name = self.origin[1] if self.origin else self.name
+        return self.is_test or name.lower() in TEST_HOOKS
+
+    def doc_entries(self):
+        for i, comment in enumerate(self.doc):
+            label, sep, value = comment.removeprefix("//").partition(":")
+            if sep:
+                yield label.strip().lower(), value.strip(), self.doc_lines[i] if i < len(self.doc_lines) else self.line
+
+    def test_comments(self):
+        """Пустая строка «Параметры:» открывает раздел описания метода по стандарту БСП."""
+        for key, value, line in self.doc_entries():
+            if key in ("ожидается", "пропустить") or (key == "параметры" and value):
+                yield key, value, line
 
     def display_name(self, spelling: str = "") -> str:
         """Имя для диагностики с учётом исходного модуля при компоновке."""

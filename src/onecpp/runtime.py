@@ -1570,7 +1570,7 @@ def _str_find(s, sub, direction=_ABSENT, start=_ABSENT, occurrence=_ABSENT):
     return Decimal(found + 1)
 
 
-def _filled(v) -> bool:
+def filled(v) -> bool:
     if v is None or v is NULL:
         return False
     if isinstance(v, bool):
@@ -2157,7 +2157,7 @@ def _builtins(vm) -> dict:
         "окр": _round,
         "макс": lambda first, *rest: _extreme(">", first, *rest),
         "мин": lambda first, *rest: _extreme("<", first, *rest),
-        "значениезаполнено": _filled,
+        "значениезаполнено": filled,
         "типзнч": type_of,
         "тип": type_by_name,
         "информацияобошибке": lambda: replace(vm.current_error) if vm.current_error else ErrorInfo(""),
