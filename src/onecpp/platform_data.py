@@ -365,11 +365,13 @@ CLIENT_CONTEXT_1C = frozenset({"кодвозвратадиалога", "режи
 
 UNUSED_RESULT_FUNCTIONS = frozenset("""
 стрнайти стрразделить стрсоединить стрначинаетсяс стрзаканчиваетсяна стршаблон стрсравнить нстр значениезаполнено
-числопрописью текущаяуниверсальнаядата имяпользователя полноеимяпользователя имякомпьютера каталогвременныхфайлов
+числопрописью текущаяуниверсальнаядата текущаядатасеанса текущаяуниверсальнаядатавмиллисекундах
+имяпользователя полноеимяпользователя имякомпьютера каталогвременныхфайлов
 транзакцияактивна краткоепредставлениеошибки подробноепредставлениеошибки этоадресвременногохранилища xmlстрока xmlтип
 xmlтипзнч base64строка значениевстрокувнутр получитьизвременногохранилища получитьимявременногофайла
 strfind strsplit strconcat strstartswith strendswith strtemplate valueisfilled
-base64string brieferrordescription computername currentuniversaldate detailerrordescription getfromtempstorage
+base64string brieferrordescription computername currentuniversaldate currentsessiondate currentuniversaldateinmilliseconds
+detailerrordescription getfromtempstorage
 gettempfilename istempstorageurl nstr numberinwords strcompare tempfilesdir transactionactive userfullname username
 valuetostringinternal xmlstring xmltype xmltypeof
 """.split())
@@ -389,9 +391,10 @@ _RESULT_TYPES = {
     "Строка": """стрзаменить лев прав сред сокрлп сокрл сокрп врег нрег трег символ строка стршаблон стрсоединить формат
                  нстр xmlстрока стрполучитьстроку описаниеошибки краткоепредставлениеошибки подробноепредставлениеошибки
                  значениевстрокувнутр""",
-    "Число": """стрдлина стрнайти найти стрчислострок стрчисловхождений кодсимвола цел окр число pow sqrt log log10 exp sin
+    "Число": """текущаяуниверсальнаядатавмиллисекундах
+                стрдлина стрнайти найти стрчислострок стрчисловхождений кодсимвола цел окр число pow sqrt log log10 exp sin
                 cos tan asin acos atan стрсравнить год месяц день час минута секунда деньгода деньнедели неделягода""",
-    "Дата": """текущаядата currentdate текущаяуниверсальнаядата currentuniversaldate
+    "Дата": """текущаядата текущаядатасеанса текущаяуниверсальнаядата
                началогода началоквартала началомесяца началонедели началодня началочаса началоминуты
                конецгода конецквартала конецмесяца конецнедели конецдня конецчаса конецминуты добавитьмесяц дата""",
     "Булево": "стрначинаетсяс стрзаканчиваетсяна значениезаполнено булево пустаястрока",
@@ -464,7 +467,7 @@ _INTENTIONAL_CHECKS = frozenset({
     "xmlзначение", "предопределенноезначение", "base64значение", "значениеизстрокивнутр",
 })
 _EXTERNAL_RESULTS = frozenset({
-    "текущаядата", "текущаяуниверсальнаядата", "currentdate", "currentuniversaldate",
+    *rt.CLOCK_FUNCTIONS,
     "получитьизвременногохранилища", "получитьимявременногофайла", "getfromtempstorage", "gettempfilename",
 })
 

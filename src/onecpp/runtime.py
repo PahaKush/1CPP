@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import NamedTuple as NamedTuple
 
+from .clock import CLOCK_FUNCTIONS
 from .collation import COLLATION_ORDER as COLLATION_ORDER
 from .collation import collation_key
 from .dates import (  # noqa: F401 — экспорт runtime
@@ -1406,7 +1407,7 @@ _MEASURED = """
     стрначинаетсяс стрзаканчиваетсяна стрчисловхождений base64строка base64значение значениевстрокувнутр
     значениеизстрокивнутр прочитатьзначениеjson записатьзначениеjson
 """.split()
-BUILTIN_ARITY_1C = {name: platform_signatures()[name][1:3] for name in _MEASURED}
+BUILTIN_ARITY_1C = {name: platform_signatures()[name][1:3] for name in (*_MEASURED, *CLOCK_FUNCTIONS)}
 
 
 def builtin_arity(name: str) -> tuple[int, int] | None:
@@ -1425,9 +1426,9 @@ COUNT_BEFORE_SKIP = {"base64строка", "base64значение", "значе
 def builtin_rejects_skip(name: str, *, first: bool = False, count: int = 1) -> bool:
     key = name.lower()
     key = BUILTIN_ALIASES.get(key, key)
-    if count > 1 and key in COUNT_BEFORE_SKIP:
-        return False
     arity = BUILTIN_ARITY_1C.get(key)
+    if arity == (0, 0) or count > 1 and key in COUNT_BEFORE_SKIP:
+        return False
     return key not in BUILTINS_SKIP_OK and (
         key in BUILTINS_NO_SKIP_EXTRA or first and key in BUILTINS_NO_SKIP_FIRST
         or arity is not None and (first or arity != (1, 1))
@@ -2016,7 +2017,11 @@ BUILTIN_NAMES = (BUILTIN_EXPRESSION_ONLY | EVALUATE_WORDS | EXECUTE_WORDS | GLOB
 
 def make_builtins(vm) -> dict:
     """Функции глобального контекста, доступные программам в эмуляторе."""
+    def clock_call(read):
+        return lambda: read(vm.clock)
+
     table = _builtins(vm) | DATE_BUILTINS
+    table.update({name: clock_call(read) for name, read in CLOCK_FUNCTIONS.items()})
     table.update({en: table[ru] for en, ru in BUILTIN_ALIASES.items()})
     return table
 

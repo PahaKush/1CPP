@@ -8,9 +8,11 @@ from __future__ import annotations
 import asyncio
 import math
 from contextvars import copy_context
+from decimal import Decimal
 from functools import partial
 
 from . import runtime as rt
+from .clock import VirtualClock
 from .scheduler import MAX_PENDING
 from .vm import VM
 
@@ -43,10 +45,8 @@ class AsyncAdapter:
                 await self._driver
             if self._pending or not self._answers.empty() or self.vm.pending_tasks():
                 self.vm.cancel_pending()
-            for _, timer in self._pending.values():
-                if timer is not None:
-                    timer.cancel()
-            self._pending.clear()
+            for promise in tuple(self._pending):
+                self._take(promise)
             self._answers = self._context = None
             tasks = tuple(self._tasks)
             for task in tasks:
@@ -68,10 +68,16 @@ class AsyncAdapter:
     def submit(self, operation, *args, timeout: float | None = None) -> rt.Promise:
         """Запланировать асинхронную функцию и сразу вернуть обещание ВМ."""
         self._check_loop()
+        clock = self.vm.clock
+        deadline = None
         if timeout is not None:
             timeout = float(timeout)
             if not math.isfinite(timeout) or timeout < 0:
                 raise ValueError("Таймаут должен быть конечным неотрицательным числом секунд")
+            if timeout and isinstance(clock, VirtualClock):
+                # Вверх до целой миллисекунды без погрешности умножения float.
+                n, d = Decimal(str(timeout)).as_integer_ratio()
+                deadline = clock._deadline((n * 1000 + d - 1) // d)
         if len(self._tasks) + self._answers.qsize() >= MAX_PENDING:
             raise rt.EmulatorLimit(f"Число внешних операций больше {MAX_PENDING}")
 
@@ -83,30 +89,39 @@ class AsyncAdapter:
         context = self._context.copy()
         task = context.run(self._loop.create_task, execute())
         self._tasks.add(task)
-        timer = None
+        cancel_timer = None
         if timeout is not None:
-            timer = self._loop.call_later(timeout, self._stop, promise, "Истекло время ожидания", context=context)
-        self._pending[promise] = task, timer
+            expire = partial(self._stop, promise, "Истекло время ожидания")
+            if deadline is not None:
+                cancel_timer = clock._schedule(deadline, expire)
+            elif isinstance(clock, VirtualClock):
+                cancel_timer = self._loop.call_soon(expire, context=context).cancel
+            else:
+                cancel_timer = self._loop.call_later(timeout, expire, context=context).cancel
+        self._pending[promise] = task, cancel_timer
         task.add_done_callback(partial(self._completed, promise), context=context)
         return promise
+
+    def _take(self, promise):
+        request = self._pending.pop(promise, None)
+        if request is None:
+            return None
+        task, cancel_timer = request
+        if cancel_timer is not None:
+            cancel_timer()
+        return task
 
     def _completed(self, promise, task):
         self._tasks.discard(task)
         if not task.cancelled():
             task.exception()  # забрать также позднюю ошибку после отмены
-        request = self._pending.pop(promise, None)
-        if request is not None:
-            if request[1] is not None:
-                request[1].cancel()
+        if self._take(promise) is not None:
             self._answers.put_nowait((promise, task, None))
 
     def _stop(self, promise, message):
-        request = self._pending.pop(promise, None)
-        if request is None:
+        task = self._take(promise)
+        if task is None:
             return False
-        task, timer = request
-        if timer is not None:
-            timer.cancel()
         task.cancel()
         self._answers.put_nowait((promise, None, rt.OneCError(message)))
         return True

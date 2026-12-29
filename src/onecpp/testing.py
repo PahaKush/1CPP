@@ -12,6 +12,7 @@ from time import perf_counter
 
 from . import runtime as rt
 from .bytecode import compile_program
+from .clock import Clock, VirtualClock
 from .errors import CompileError
 from .external import ExternalType, Method
 from .linker import Linked, LinkError, link_error
@@ -148,12 +149,25 @@ class _Checks:
     def skip(self, reason):
         raise _Verdict("SKIP", rt.from_utf16(rt.present(reason)), self.vm.frames[-1].line)
 
+    def advance(self, milliseconds):
+        clock = self.vm.clock
+        line = self.vm.frames[-1].line
+        if not isinstance(clock, VirtualClock):
+            raise _Verdict("ERROR", "Для продвижения времени задайте виртуальные часы (--now)", line)
+        try:
+            clock.advance(milliseconds)
+        except ValueError as exc:
+            raise _Verdict("ERROR", str(exc), line) from None
+        except OverflowError:
+            raise _Verdict("ERROR", "Время выходит за границы дат 1С", line) from None
+
 
 _CHECKS = ExternalType("Проверка", {
     "Равно": Method(_Checks.equal, procedure=True),
     "Верно": Method(_Checks.truth, procedure=True),
     "ОжидаетсяИсключение": Method(_Checks.raises, procedure=True),
     "Пропустить": Method(_Checks.skip, procedure=True),
+    "ПродвинутьВремя": Method(_Checks.advance, procedure=True),
 })
 
 
@@ -211,11 +225,11 @@ def _failure(error):
     return "UNSUPPORTED" if isinstance(error, rt.EmulatorLimit) else "ERROR"
 
 
-def _run(program, case, method, before, after, env_factory, max_steps, linked):
+def _run(program, case, method, before, after, env_factory, clock_factory, max_steps, linked):
     start = perf_counter()
     if case.skip is not None:
         return Result(case, "SKIP", case.module, case.line, case.col, 0.0, case.skip, ())
-    vm = VM(program, env=env_factory(), max_steps=max_steps)
+    vm = VM(program, env=env_factory(), clock=clock_factory(), max_steps=max_steps)
     status, message, actual, line = "PASS", "", None, 0
     try:
         vm.run_main()
@@ -247,6 +261,7 @@ def _run(program, case, method, before, after, env_factory, max_steps, linked):
 
 def run_tests(source: str | Module | Linked, *, select: Callable[[Case], bool] | None = None,
               env_factory: Callable[[], rt.RuntimeEnv] = rt.RuntimeEnv,
+              clock_factory: Callable[[], Clock] = Clock,
               max_steps: int | None = DEFAULT_MAX_STEPS) -> Iterator[Result]:
     """Один байт-код на набор, отдельные окружение и ВМ для каждого запуска."""
     linked = source if isinstance(source, Linked) else None
@@ -268,7 +283,7 @@ def run_tests(source: str | Module | Linked, *, select: Callable[[Case], bool] |
             for case in discover(tree, name):
                 if select is None or select(case):
                     method = entries[name, case.name.lower()] if case.skip is None else None
-                    yield _run(program, case, method, before, after, env_factory, max_steps, linked)
+                    yield _run(program, case, method, before, after, env_factory, clock_factory, max_steps, linked)
         except CompileError as e:
             if linked:
                 raise LinkError(name, e.message, e.line, e.col) from None

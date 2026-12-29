@@ -5,9 +5,9 @@
 
     onecpp bsl программа.1cpp [-o модуль.bsl] [--tabs] [--check] [--comments] [--context …]   транспиляция в код 1С
     onecpp bytecode программа.1cpp [-o листинг.txt]                 листинг байт-кода
-    onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--timeout С] [арг ...]
-    onecpp run каталог --entry Модуль.Метод [--max-steps N] [арг ...]
-    onecpp test файл.1cpp|модуль.bsl|каталог [-k ИМЯ] [--strict] [--fail-fast] [--max-steps N]
+    onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--now ДАТА] [--timeout С] [арг ...]
+    onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА] [арг ...]
+    onecpp test файл.1cpp|модуль.bsl|каталог [-k ИМЯ] [--strict] [--fail-fast] [--max-steps N] [--now ДАТА]
     onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
                                                                     проверки (common — общий модуль: без Перем и тела)
     onecpp check каталог [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] то же для конфигурации: <Имя>.1cpp —
@@ -53,9 +53,12 @@ import os
 import re
 import sys
 from dataclasses import replace
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from . import __version__
+from .clock import Clock, VirtualClock
 from .context import CONTEXT_MODES, form_module
 from .errors import CompileError
 from .lexer import read_source
@@ -78,6 +81,17 @@ def _arg(text: str):
         return parse_number(text) if text.strip() else text
     except OneCError:
         return text
+
+
+def _clock_factory(text: str):
+    try:
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?(?:Z|[+-]\d\d:[0-5]\d)?", text, re.ASCII):
+            raise ValueError
+        now = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        VirtualClock(now)  # проверить также границы UTC до чтения модуля
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError("ожидается дата и время вида 2024-02-29T23:59:59.999+03:00") from None
+    return partial(VirtualClock, now)
 
 
 def _positive_int(text: str) -> int:
@@ -266,7 +280,7 @@ def _run_dir(path: Path, a) -> int:
         except CompileError as e:
             raise link_error(linked, e) from None
         _warn([linked.display(w) for w in program.warnings], path)
-        vm = VM(program, max_steps=a.max_steps, env=a.env)
+        vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory())
         try:
             vm.run_main()
             result = vm.deref(vm.call(entry, *[_arg(x) for x in a.args]))
@@ -431,7 +445,7 @@ def _run_file(module, a) -> int:
 
     program = compile_program(module)
     _warn(program.warnings, path)
-    vm = VM(program, max_steps=a.max_steps, env=a.env)
+    vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory())
     try:
         vm.run_main()
         result = vm.deref(vm.call(a.entry, *[_arg(x) for x in a.args])) if a.entry else None
@@ -484,7 +498,7 @@ def _test(path: Path, a) -> int:
             _error(f"{path}: укажите файл .1cpp, .bsl или каталог общих модулей")
             return 2
         results = run_tests(source, select=lambda c: pattern in c.title.casefold(),
-                            max_steps=a.max_steps or DEFAULT_MAX_STEPS)
+                            clock_factory=a.clock_factory, max_steps=a.max_steps or DEFAULT_MAX_STEPS)
         for result in results:
             status = result.status
             counts[status] += 1
@@ -556,6 +570,9 @@ def main(argv: list[str] | None = None) -> int:
     p_test.add_argument("--strict", action="store_true", help="считать пропущенный тест ошибкой")
     p_test.add_argument("--fail-fast", action="store_true", help="остановиться на первой ошибке")
     p_test.add_argument("--max-steps", type=_positive_int, help="лимит инструкций на один случай")
+    for parser in (p_run, p_test):
+        parser.add_argument("--now", dest="clock_factory", type=_clock_factory, default=Clock, metavar="ДАТА",
+                            help="начало виртуального времени ВМ, например 2024-02-29T23:59:59.999+03:00 (без зоны UTC)")
     p_chk = sub.add_parser("check", help="статический анализ: ошибки компиляции и предупреждения (onecpp.lint)")
     p_chk.add_argument("file", help="файл .1cpp или каталог конфигурации из общих модулей <Имя>.1cpp")
     p_chk.add_argument("--strict", action="store_true", help="есть предупреждения — код 1")
@@ -595,6 +612,9 @@ def main(argv: list[str] | None = None) -> int:
         if rest:
             a = p_run.parse_intermixed_args(argv[1:])
         a.command = "run"
+        if a.engine != "vm" and a.clock_factory is not Clock:
+            _error("Параметр --now действует только в эмуляторе")
+            return 2
         if a.engine != "vm" and a.config:
             _error("Параметр --config при запуске действует только в эмуляторе")
             return 2

@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 
 from . import runtime as rt
 from .bytecode import ExpressionCode, MethodInfo, Program, compile_expression
+from .clock import Clock
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .platform_data import global_write_error
 from .runtime import to_vm as to_vm
@@ -131,10 +132,11 @@ class Continuation:
 
 class VM:
     def __init__(self, program: Program, max_steps: int | None = DEFAULT_MAX_STEPS, *, env: rt.RuntimeEnv | None = None,
-                 on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
+                 clock: Clock | None = None, on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
         """max_steps ограничивает число операций. None снимает ограничение."""
         self.p = program
         self.env = env if env is not None else rt.RuntimeEnv()
+        self.clock = clock if clock is not None else Clock()
         self.stack: list = []
         self.tmp: list[Cell] = []
         self.frames: list[Frame] = []
