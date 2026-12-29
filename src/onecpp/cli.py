@@ -8,7 +8,8 @@
     onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--now ДАТА]
                [--file-root КАТАЛОГ [--allow-write]] [--timeout С] [арг ...]
     onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ [--allow-write]] [арг ...]
-    onecpp test файл.1cpp|модуль.bsl|каталог [-k ИМЯ] [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ]
+    onecpp test файл.1cpp|модуль.bsl|каталог [--list] [--format text|json|junit] [-k ИМЯ] [--tag ТЕГ] [--exclude-tag ТЕГ]
+                [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ]
     onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
                                                                     проверки (common — общий модуль: без Перем и тела)
     onecpp check каталог [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] то же для конфигурации: <Имя>.1cpp —
@@ -534,17 +535,17 @@ def _print_result(result):
             _print(f"  {message}")
 
 
-def _test(path: Path, a) -> int:
-
+def _test_report(path: Path, a):
     from .linker import LinkError, link, module_files, read_modules
     from .local_files import LocalFiles
     from .storage import MemoryFiles
-    from .testing import plan_tests, report_tests
+    from .testing import Problem, Report, plan_tests, report_tests
     from .vm import DEFAULT_MAX_STEPS
 
     files = {}
     pattern = a.keyword.casefold()
     current = path
+    plan = None
 
     def parse_source(name, text):
         nonlocal current
@@ -555,15 +556,13 @@ def _test(path: Path, a) -> int:
         if path.is_dir():
             files = module_files(path, suffixes=(".1cpp", ".bsl"))
             if not files:
-                _error(f"{path}: нет модулей *.1cpp и *.bsl")
-                return 2
+                raise ValueError("нет модулей *.1cpp и *.bsl")
             source = link(read_modules(path, files=files), vm_only=True, parse_source=parse_source)
             current = path
         elif path.suffix.lower() in (".1cpp", ".bsl"):
             source = _vm_source(path, read_source(path))
         else:
-            _error(f"{path}: укажите файл .1cpp, .bsl или каталог общих модулей")
-            return 2
+            raise ValueError("укажите файл .1cpp, .bsl или каталог общих модулей")
         required = {tag.casefold() for tag in a.tag}
         excluded = {tag.casefold() for tag in a.exclude_tag}
 
@@ -576,24 +575,44 @@ def _test(path: Path, a) -> int:
                           files={k: str(v) for k, v in files.items()} or {"": str(path)})
         files_factory = MemoryFiles
         if plan.selected and not a.list_tests and a.file_root is not None:
+            current = Path(a.file_root)
             files_factory = LocalFiles(a.file_root).fork
-        report = report_tests(plan, listing=a.list_tests, strict=a.strict, fail_fast=a.fail_fast,
-                              files_factory=files_factory, clock_factory=a.clock_factory, on_result=_print_result,
-                              max_steps=a.max_steps or DEFAULT_MAX_STEPS)
-    except CompileError as e:
-        file = files.get(e.module, path) if isinstance(e, LinkError) else path
-        _error(f"ERROR {_where(file, e.line, e.col)}: {e.message}")
-        return 2
-    except EmulatorLimit as e:
-        _error(f"UNSUPPORTED {_where(current, e.line)}: {e.message}")
-        return 4
+    except (CompileError, EmulatorLimit, OSError, ValueError) as e:
+        module = e.module if isinstance(e, LinkError) else ""
+        file = files.get(module, current)
+        if isinstance(e, OSError) and e.filename:
+            file = Path(e.filename)
+        status = "UNSUPPORTED" if isinstance(e, EmulatorLimit) else "ERROR"
+        issue = Problem("analysis", status, getattr(e, "message", str(e)), str(file),
+                        module or (file.stem if file in files.values() else ""),
+                        getattr(e, "line", 0), getattr(e, "col", 0))
+        return Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,))
+    report = report_tests(plan, listing=a.list_tests, strict=a.strict, fail_fast=a.fail_fast,
+                          files_factory=files_factory, clock_factory=a.clock_factory,
+                          on_result=_print_result if a.format == "text" else None,
+                          max_steps=a.max_steps or DEFAULT_MAX_STEPS)
     if report.stop == "empty":
         message = "не найдено тестов" + (f" по фильтру «{a.keyword}»" if pattern else "")
         for key, tags in (("--tag", a.tag), ("--exclude-tag", a.exclude_tag)):
             message += "".join(f" {key} «{tag}»" for tag in tags)
-        _error(f"{path}: {message}")
+        return replace(report, problems=(Problem("selection", "ERROR", message, str(path), "", 0, 0),))
+    return report
+
+
+def _test(path: Path, a) -> int:
+    report = _test_report(path, a)
+    if a.format != "text":
+        from .reports import json_report, junit_report
+
+        _print(json_report(report) if a.format == "json" else junit_report(report))
+        return report.exit_code
+    if report.problems:
+        for issue in report.problems:
+            _error(f"{issue.status} {_where(issue.file, issue.line, issue.col)}: {issue.message}")
+        if report.stop == "analysis":
+            return report.exit_code
     elif report.listing:
-        for case in plan.selected:
+        for case, _ in report.items():
             reason = f" — SKIP {case.skip}" if case.skip else ""
             label = f" — {case.label}" if case.label else ""
             tags = f" ({', '.join(case.tags)})" if case.tags else ""
@@ -649,6 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     p_test = sub.add_parser("test", help="выполнить тесты в отдельных ВМ", allow_abbrev=False)
     p_test.add_argument("file", help="файл .1cpp, .bsl или каталог общих модулей")
     p_test.add_argument("--list", dest="list_tests", action="store_true", help="показать выборку без запуска ВМ")
+    p_test.add_argument("--format", choices=("text", "json", "junit"), default="text", help="формат отчёта")
     p_test.add_argument("--tag", action="append", default=[], type=_tag, help="включить любой из заданных тегов")
     p_test.add_argument("--exclude-tag", action="append", default=[], type=_tag, help="исключить тег")
     p_test.add_argument("-k", dest="keyword", default="", metavar="ИМЯ", help="часть имени теста без учёта регистра")

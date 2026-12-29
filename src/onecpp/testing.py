@@ -48,17 +48,21 @@ class Case:
 
     @property
     def id(self) -> str:
-        prefix = Path(self.file).stem + "." if self.file and not self.module else ""
-        return prefix + self._key
+        prefix = self.suite + "." if self.suite else ""
+        return prefix + self.local_id
 
     @property
-    def _key(self):
-        prefix = self.module + "." if self.module else ""
-        return prefix + self.name + (f"[{self.number}]" if self.number else "")
+    def suite(self) -> str:
+        return self.module or Path(self.file).stem
+
+    @property
+    def local_id(self) -> str:
+        return self.name + (f"[{self.number}]" if self.number else "")
 
     @property
     def title(self):
-        return self._key + (" — " + self.label if self.label else "")
+        prefix = self.module + "." if self.module else ""
+        return prefix + self.local_id + (" — " + self.label if self.label else "")
 
 
 @dataclass(frozen=True)
@@ -361,19 +365,26 @@ def run_tests(source: str | Module | Linked | TestPlan, *, select: Callable[[Cas
 
 @dataclass(frozen=True)
 class Report:
-    plan: TestPlan
+    plan: TestPlan | None
     results: tuple[Result, ...]
     exit_code: int
     stop: str = ""
     listing: bool = False
+    problems: tuple[Problem, ...] = ()
+
+    def items(self) -> Iterator[tuple[Case, Result | None]]:
+        if self.plan:
+            for i, case in enumerate(self.plan.selected):
+                yield case, self.results[i] if i < len(self.results) else None
 
     @property
     def counts(self) -> dict[str, int]:
-        found, selected = len(self.plan.cases), len(self.plan.selected)
+        found = len(self.plan.cases) if self.plan else 0
+        selected = len(self.plan.selected) if self.plan else 0
         return dict(found=found, filtered=found - selected, selected=selected,
                     started=sum(r.case.skip is None for r in self.results),
                     skipped=sum(r.status == "SKIP" for r in self.results),
-                    not_run=selected - len(self.results) if self.stop == "fail_fast" else 0)
+                    not_run=0 if self.listing else selected - len(self.results))
 
     @property
     def statuses(self):
