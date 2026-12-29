@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .errors import line_col
 from .metadata_types import QUERY_FOLDERS, QUERY_STANDARD
 
 _TOKEN = re.compile(r'//[^\r\n]*|"(?:[^"]|"")*"|&\w+|\d+\.\d+|\w+|[^\s]', re.UNICODE)
@@ -16,6 +17,7 @@ _ALIAS = {"select": "выбрать", "from": "из", "as": "как", "into": "�
           "totals": "итоги", "index": "индексировать", "for": "для",
           "left": "левое", "right": "правое", "join": "соединение", "on": "по", "inner": "внутреннее"}
 _END = {"из", "поместить", "где", "сгруппировать", "имеющие", "упорядочить", "итоги", "объединить", "индексировать", "для"}
+_TABLE_KEYWORDS = _END | {"выбрать", "как", "по", "соединение"}
 _JOIN = {"соединение", "левое", "правое", "внутреннее", "полное", "full", "outer", "внешнее"}
 _LOGICAL = {"и", "and", "или", "or"}
 _GROUP_START = {"где", "по", "("} | _LOGICAL
@@ -48,7 +50,7 @@ class Projection:
 
 @dataclass
 class Statement:
-    tokens: list[str]
+    tokens: list[str]  # Пусто, если разбор оператора прерван.
     columns: Projection | None = None
     create: str = ""
     drop: str = ""
@@ -236,19 +238,28 @@ def _source_starts(tokens):
                 yield i + 1
 
 
+def _missing_name(tokens):
+    for i, t in enumerate(tokens):
+        if t.startswith("&") and not t[1:].isidentifier():
+            return i, "после «&» ожидается имя параметра"
+        if t == "поместить" and not _name_position(tokens, i):
+            name = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if not name.isidentifier() or name in _TABLE_KEYWORDS:
+                return i + 1 if name else i, "после ПОМЕСТИТЬ ожидается имя временной таблицы"
+    return None
+
+
 def parse_text(text, report):
     params = set()
     groups = [[]]
     depth = 0
     for match in _TOKEN.finditer(text):
-        t = match[0].lower()
+        t = match[0]
         if t.startswith("//"):
             continue
         if t == '"':
             report("W804", "незакрытая строка в тексте запроса")
             return None
-        if t.startswith("&"):
-            params.add(t[1:])
         if t == "(":
             depth += 1
         elif t == ")":
@@ -258,15 +269,24 @@ def parse_text(text, report):
         if not depth and t == ";":
             groups.append([])
         else:
-            groups[-1].append(t)
+            groups[-1].append(match)
     if depth:
         report("W804", "несогласованные скобки в запросе")
         return None
     statements = []
-    for group in groups:
-        if not group:
+    for matches in groups:
+        if not matches:
             continue
+        group = [m[0].lower() for m in matches]
         _normalize(group)
+        if missing := _missing_name(group):
+            i, message = missing
+            line, col = line_col(text, matches[i].start())
+            report("W804", f"{message} (в запросе строка {line}, колонка {col})")
+            # Сохраняем место в пакете, чтобы результатом не стал предыдущий оператор.
+            statements.append(Statement([]))
+            continue
+        params.update(t[1:] for t in group if t.startswith("&"))
         stmt = Statement(group)
         tokens = list(top_level(group))
         if tokens[0] == "уничтожить" and len(tokens) == 2:
@@ -285,7 +305,7 @@ def parse_text(text, report):
                     invalid = i > 0 and tokens[i - 1] == "как" and _ALIAS.get(t, t) in {"из", "поместить", "где", "для", "по"}
                 elif t == "поместить":
                     stmt.create = following
-                    invalid = not following
+                    continue
                 else:
                     invalid = (t in {",", "выбрать", "из"} and (following in _END or following in ("", ","))
                                or t == "индексировать" and following == "по" and not stmt.create
@@ -510,7 +530,7 @@ def _unknown_fields(tokens, single, prefix, references, fields, args, report):
 def inspect_statement(stmt, lookup, style, report):
     groups = {}
     ts = list(top_level(stmt.tokens, groups))
-    if ts[0] != "выбрать" or _position(ts, "объединить") < len(ts):
+    if not ts or ts[0] != "выбрать" or _position(ts, "объединить") < len(ts):
         return
     sources = {i: _source(ts, i, groups) for i in _source_starts(ts)}
     prefixes = Counter(prefix for _, prefix, _ in sources.values() if prefix)

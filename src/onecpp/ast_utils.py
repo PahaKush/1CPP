@@ -160,6 +160,18 @@ def child_fields(cls: type) -> tuple[str, ...]:
     return names
 
 
+def children(node, node_type=Node):
+    """Непосредственные дочерние узлы в порядке текста."""
+    for name in child_fields(type(node)):
+        stack = [getattr(node, name)]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, node_type):
+                yield v
+            elif isinstance(v, (list, tuple)):
+                stack.extend(reversed(v))
+
+
 def walk(node):
     """Обход дерева в порядке текста, сверху вниз и слева направо.
     Явный стек устраняет повторную передачу узлов через цепочку вложенных генераторов.

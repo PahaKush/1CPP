@@ -13,7 +13,7 @@ from decimal import Decimal
 from functools import cached_property
 
 from .. import runtime as rt
-from ..ast_utils import CALLS, LOOPS, byref_cells, chain_head, child_fields, walk
+from ..ast_utils import CALLS, LOOPS, byref_cells, chain_head, child_fields, children, walk
 from ..ast_utils import sub_bodies as sub_bodies
 from ..configuration import deprecation_text
 from ..nodes import (
@@ -276,18 +276,6 @@ def walk_until(node, stop):
     yield node
     for name in child_fields(type(node)):
         yield from walk_until(getattr(node, name), stop)
-
-
-def children(node: Node):
-    """Непосредственные дочерние узлы в порядке текста."""
-    for name in child_fields(type(node)):
-        stack = [getattr(node, name)]
-        while stack:
-            v = stack.pop()
-            if isinstance(v, Node):
-                yield v
-            elif isinstance(v, (list, tuple)):
-                stack.extend(reversed(v))
 
 
 # ---------- одна область: метод или тело модуля ----------

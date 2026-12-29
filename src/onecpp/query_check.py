@@ -12,7 +12,7 @@ from sys import maxsize
 
 from . import bsl_parser as b
 from . import nodes as c
-from .ast_utils import CALLS, LOOPS, walk
+from .ast_utils import CALLS, LOOPS, children
 from .metadata_types import FAMILIES, METADATA_ROOTS, QUERY_FOLDERS, QUERY_SLICES
 from .paths import (
     LoopPaths,
@@ -134,6 +134,8 @@ class Query(ManagerOwner):
     reported: Counter = field(default_factory=Counter, compare=False)
     syntax: set[int] = field(default_factory=set, compare=False)
     parameters: Parameters = field(default_factory=Parameters, compare=False)
+    # Копии запроса на разных путях разделяют запрет подстановки после первого выполнения.
+    template_key: object = field(default_factory=object, compare=False, repr=False)
 
     def __deepcopy__(self, memo):
         # После разбора текст и пакет запроса заменяются только целиком.
@@ -273,14 +275,13 @@ def _merge_objects(objects):
 
 
 def _join(states):
-    """Оставить совпадающие значения и связи на всех путях, доходящих до точки."""
+    """Оставить в первом живом состоянии совпадающие значения и связи всех путей."""
     live = [s for s in states if s is not None]
     if len(live) < 2:
         return live[0] if live else None
     first = live[0]
-    scalars = first.scalars.copy()
-    guards = first.guards.copy()
-    unfinished = first.unfinished.copy()
+    scalars = first.scalars
+    guards = first.guards
     for other in live[1:]:
         for key in list(scalars):
             value, incoming = scalars[key], other.scalars.get(key)
@@ -292,9 +293,10 @@ def _join(states):
             elif guards[table] is not None:
                 guards[table] &= other.guards[table]
         # Продолжение в одной ветке не снимает ошибку на остальных путях.
-        unfinished |= other.unfinished
-    shared = _merge_objects([s.objects for s in live]) if first.objects else {}
-    return QueryState(shared, scalars, guards, unfinished)
+        first.unfinished |= other.unfinished
+    if first.objects:
+        first.objects = _merge_objects([s.objects for s in live])
+    return first
 
 
 def _known_text(env):
@@ -509,6 +511,9 @@ def _execute(query, report, variant):
     for missing in sorted(k for k in expected if params.has(k) is False):
         report("W801", f"перед выполнением не установлен параметр &{missing}")
     params.unused.difference_update(expected)
+    if any(not stmt.tokens for stmt in batch):
+        # Неразобранный оператор мог использовать остальные параметры.
+        params.unused.clear()
     for extra in sorted(params.unused):
         report("W802", f"параметр {extra} отсутствует в тексте запроса")
     tables = query.manager if query.manager is not None else TempTables()
@@ -569,7 +574,9 @@ def _scalar(node, env):
     return None
 
 
-def _loop_test(cond, env):
+def _known_bool(cond, env, values=None):
+    if values is not None and isinstance(value := values.get(id(cond)), bool):
+        return value
     if isinstance(cond, (b.Bin, c.BinOp)):
         a, bnd = _scalar(cond.left, env), _scalar(cond.right, env)
         if a is not None and type(a) is type(bnd):
@@ -577,6 +584,16 @@ def _loop_test(cond, env):
                     "=": a == bnd, "==": a == bnd, "!=": a != bnd, "<>": a != bnd}.get(cond.op)
     value = _scalar(cond, env)
     return value if isinstance(value, bool) else None
+
+
+def _collection(obj, key):
+    if isinstance(obj, ManagerOwner) and key in _MANAGER:
+        return obj.manager
+    if isinstance(obj, Query) and key in ("параметры", "parameters"):
+        return obj.parameters
+    if isinstance(obj, Result) and obj.kind == "table" and key in ("колонки", "columns"):
+        return obj.columns
+    return None
 
 
 class Queries:
@@ -654,7 +671,7 @@ class Queries:
             # При накоплении в цикле префикс мог измениться на предыдущей итерации.
             known = query.text is not None and not (self.loops and query.inherited_text)
             value = query.text + value if known and value is not None else None
-        pending = self.templates.pop(id(query), None)
+        pending = self.templates.pop(query.template_key, None)
         replacement = self.replace_source(query, expr, env, pending) if pending and not append else None
         if replacement is not None:
             value = replacement
@@ -674,7 +691,7 @@ class Queries:
             if query.reported[key] > previous[key]:
                 self.report(expr)(code, message)
                 if source is not None:
-                    self.templates.setdefault(id(query), []).append((source, len(self.issues) - 1))
+                    self.templates.setdefault(query.template_key, []).append((source, len(self.issues) - 1))
                 if code == "W804":
                     index = len(self.issues) - 1
                     query.syntax.add(index)
@@ -708,6 +725,13 @@ class Queries:
     def resolve(self, expr, env, values):
         if isinstance(expr, _NAME):
             return env.get(expr.name.lower())
+        if isinstance(expr, c.BoolLit) or isinstance(expr, b.Lit) and expr.kind in ("true", "false"):
+            return _scalar(expr, env)
+        if isinstance(expr, c.StringLit) or isinstance(expr, b.Lit) and expr.kind == "str":
+            return _string(expr, env)
+        if isinstance(expr, (b.Un, c.UnaryOp)) and expr.op in ("Не", "!"):
+            value = _known_bool(expr.operand, env, values)
+            return not value if value is not None else None
         if isinstance(expr, (c.FuncCall, b.Call)) and expr.args:
             name = expr.name.lower()
             if name in ("стршаблон", "strtemplate") and name not in self.own:
@@ -730,19 +754,12 @@ class Queries:
         obj = values.get(id(expr.obj))
         key = _member(expr)
         if isinstance(expr, _PROP):
-            if key in _MANAGER:
-                if obj is None and isinstance(expr.obj, _NAME):
-                    obj = ManagerOwner(TempTables(default=None))
-                    env.bind(expr.obj.name.lower(), obj)
-                if isinstance(obj, ManagerOwner):
-                    return obj.manager
-            if isinstance(obj, Query) and key in ("параметры", "parameters"):
-                return obj.parameters
-            if isinstance(obj, Result) and obj.kind == "table" and key in ("колонки", "columns"):
-                return obj.columns
+            if key in _MANAGER and obj is None and isinstance(expr.obj, _NAME):
+                obj = ManagerOwner(TempTables(default=None))
+                env.bind(expr.obj.name.lower(), obj)
             if isinstance(obj, Result) and obj.kind in ("row", "selection") and obj.columns.has(key) is False:
                 self.report(expr)("W803", f"в результате запроса нет поля {key}")
-            return None
+            return _collection(obj, key)
         if isinstance(obj, Columns):
             obj.update(key, expr.args, env)
         if isinstance(obj, TempTables) and key in ("закрыть", "close"):
@@ -757,10 +774,10 @@ class Queries:
             if key in _SET_PARAMETER and expr.args:
                 obj.parameters.change(_string(expr.args[0], env), True)
         if isinstance(obj, ManagerOwner) and key in QUERY_EXECUTE_METHODS:
-            self.templates.pop(id(obj), None)
             if (not isinstance(obj, Query) or obj.text is None) and obj.manager is not None:
                 obj.manager.reset(unknown=True)
             if isinstance(obj, Query):
+                self.templates.pop(obj.template_key, None)
                 self.confirmed_syntax.update(obj.syntax)
                 obj.syntax.clear()
                 if self.handlers and obj.manager is not None and obj.parsed and len(obj.parsed[1]) > 1:
@@ -795,22 +812,24 @@ class Queries:
             return
         if not isinstance(target, (*_PROP, b.Index, c.IndexAccess)):
             return
-        # Присваивание свойству структуры меняет лишь существующий параметр.
         receiver = target.obj
         if isinstance(receiver, _NAME):
             obj = env.get(receiver.name.lower())
-        elif (isinstance(receiver, _PROP) and isinstance(receiver.obj, _NAME)
-              and _member(receiver) in ("параметры", "parameters")):
-            query = env.get(receiver.obj.name.lower())
-            obj = query.parameters if isinstance(query, Query) else None
+        elif isinstance(receiver, _PROP) and isinstance(receiver.obj, _NAME):
+            obj = _collection(env.get(receiver.obj.name.lower()), _member(receiver))
         else:
             return
         if isinstance(obj, Parameters):
+            # Запись по имени или индексу меняет только существующий параметр.
             key = _member(target) if isinstance(target, _PROP) else _string(target.index, env)
             if key is not None and obj.has(key.lower()):
                 obj.change(key, True)
             return
         if isinstance(target, _PROP) and isinstance(receiver, _NAME):
+            if isinstance(expr, c.AugAssign):
+                if not isinstance(obj, Result):
+                    self.forget(receiver, env)
+                return
             owner = receiver.name.lower()
             query = obj
             key = _member(target)
@@ -833,67 +852,132 @@ class Queries:
                 self.set_text(query, expr, env, values)
 
     def argument(self, arg, env, values, keeps_keys):
+        if id(arg) not in values:
+            return
         if isinstance(arg, (b.Tern, c.Ternary)):
             self.argument(arg.then, env, values, keeps_keys)
             self.argument(arg.other, env, values, keeps_keys)
             return
-        value = values.get(id(arg))
+        # После слияния веток ссылка должна вести к общей коллекции, а не к копии одной ветки.
+        value = values[id(arg)]
+        if isinstance(arg, _NAME):
+            value = env.get(arg.name.lower())
+        elif isinstance(arg, _PROP) and isinstance(arg.obj, _NAME):
+            value = _collection(env.get(arg.obj.name.lower()), _member(arg))
         if isinstance(value, TempTables):
             # Вызов мог пересоздать таблицы. Связь между пользователями менеджера сохраняется.
             value.reset(unknown=True)
             return
         if (query := _text_owner(arg, env)) is not None:
             query.forget_text()
-        if isinstance(value, Result) and value.kind == "table" and not keeps_keys:
+        if keeps_keys and isinstance(value, (Result, Parameters, Columns)):
+            return
+        if isinstance(value, Result) and value.kind == "table":
             value.columns.reset(unknown=True)
         if isinstance(value, (Parameters, Columns)):
-            if keeps_keys:
-                return
             value.reset(unknown=True)
         if isinstance(arg, _NAME):
             self.forget(arg, env)
 
+    def operands(self, node, env, values, node_type):
+        """Отдаём следующий операнд после вычисления предыдущего, когда известен его результат."""
+        if isinstance(node, (b.Bin, c.BinOp)) and node.op in ("И", "Или", "&&", "||"):
+            yield node.left, env
+            left = _known_bool(node.left, env, values)
+            stop = node.op in ("Или", "||")
+            if left is stop:
+                values[id(node)] = stop
+                return
+            skipped = deepcopy(env) if left is None else None
+            yield node.right, env
+            right = _known_bool(node.right, env, values)
+            if skipped is not None:
+                _join((env, skipped))
+            values[id(node)] = right if left is not None or right is stop else None
+        elif isinstance(node, (b.Tern, c.Ternary)):
+            yield node.cond, env
+            taken = _known_bool(node.cond, env, values)
+            if taken is not None:
+                branch = node.then if taken else node.other
+                yield branch, env
+                values[id(node)] = values[id(branch)]
+                return
+            memo = {}
+            other = deepcopy(env, memo)
+            yield node.then, env
+            yield node.other, other
+            _join((env, other))
+            first, second = values[id(node.then)], values[id(node.other)]
+            if isinstance(first, (int, str)):
+                same = type(first) is type(second) and first == second
+            else:
+                # Равенство содержимого двух разных запросов не означает общей ссылки.
+                same = second is not None and memo.get(id(first)) is second
+            values[id(node)] = first if same else None
+        else:
+            for child in children(node, node_type):
+                yield child, env
+
     def expression(self, expr, env, *, convert=False):
-        nodes = b.nodes if isinstance(expr, b.Node) else walk
+        """Стек итераторов сохраняет порядок вычисления без рекурсии на длинных цепочках."""
         values = {}
-        parts = list(nodes(expr))
-        if self.handlers and (convert or any(isinstance(n, _MAY_RAISE) for n in parts)):
+        if expr is None:
+            return values
+        if convert:
             self.possible_failure(env)
-        for n in reversed(parts):
-            values[id(n)] = self.resolve(n, env, values)
-            if isinstance(n, (b.Call, c.FuncCall, *_METHOD)):
-                global_call = isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() not in self.own
-                args = n.args
-                keeps_keys = False
-                if global_call:
-                    effects = global_argument_effects(n.name)
-                    if effects.preserves:
-                        continue
-                    keeps_keys = effects.keeps_keys
-                    args = effects.affected(args)
-                elif isinstance(n, _METHOD):
-                    obj = values.get(id(n.obj))
-                    key = _member(n)
-                    if (isinstance(obj, Query) and key in _SET_PARAMETER
-                            or isinstance(obj, Parameters) and key in _INSERT):
-                        args = args[2:]  # Имя и значение — входные аргументы.
-                    elif isinstance(obj, Parameters) and key in (*_DELETE, "свойство", "property"):
-                        args = args[1:]  # У Свойство второй аргумент выходной.
-                for arg in args:
-                    self.argument(arg, env, values, keeps_keys)
-                if isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() in ("выполнить", "execute", "вычислить", "eval"):
-                    self.finish_path(env)
-                    env.clear()
-                # Вызов мог использовать параметры или изменить переданный объект до ошибки.
-                self.possible_failure(env)
+        check_failure = bool(self.handlers) and not convert
+        node_type = b.Node if isinstance(expr, b.Node) else c.Node
+        stack = [(expr, env, None)]
+        while stack:
+            node, state, pending = stack.pop()
+            if pending is None:
+                if check_failure and isinstance(node, _MAY_RAISE):
+                    self.possible_failure(state)
+                    check_failure = False
+                pending = self.operands(node, state, values, node_type)
+            child = next(pending, None)
+            if child is not None:
+                stack.append((node, state, pending))
+                stack.append((*child, None))
+                continue
+            if id(node) not in values:
+                values[id(node)] = self.resolve(node, state, values)
+            if isinstance(node, (b.Call, c.FuncCall, *_METHOD)):
+                self.call_effects(node, state, values)
         return values
+
+    def call_effects(self, n, env, values):
+        global_call = isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() not in self.own
+        args = n.args
+        keeps_keys = False
+        if global_call:
+            effects = global_argument_effects(n.name)
+            if effects.preserves:
+                return
+            keeps_keys = effects.keeps_keys
+            args = effects.affected(args)
+        elif isinstance(n, _METHOD):
+            obj = values.get(id(n.obj))
+            key = _member(n)
+            if (isinstance(obj, Query) and key in _SET_PARAMETER
+                    or isinstance(obj, Parameters) and key in _INSERT):
+                args = args[2:]  # Имя и значение — входные аргументы.
+            elif isinstance(obj, Parameters) and key in (*_DELETE, "свойство", "property"):
+                args = args[1:]  # У Свойство второй аргумент выходной.
+        for arg in args:
+            self.argument(arg, env, values, keeps_keys)
+        if isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() in ("выполнить", "execute", "вычислить", "eval"):
+            self.finish_path(env)
+            env.clear()
+        # Вызов мог использовать параметры или изменить переданный объект до ошибки.
+        self.possible_failure(env)
 
     def condition(self, cond, env, *, header=False):
         if env is None:
             return None, None
         if self.loops and not header:
             # Не проверяем на первом проходе ветку, доступную лишь после изменения счётчика.
-            taken = _loop_test(cond, env)
+            taken = _known_bool(cond, env)
             if taken is not None:
                 self.expression(cond, env, convert=True)
                 return (env, None) if taken else (None, env)
@@ -941,7 +1025,7 @@ class Queries:
         else:
             cond = stmt.cond
             if first is None:
-                first = _loop_test(cond, env)
+                first = _known_bool(cond, env)
             forever = (cond is None or isinstance(cond, c.BoolLit) and cond.value
                        or isinstance(cond, b.Lit) and cond.kind == "true")
             inside, env = self.condition(cond, env, header=True)
@@ -951,7 +1035,7 @@ class Queries:
         paths, after, count = self.loop_pass(stmt, inside, count)
         again = None
         if after is not None and isinstance(stmt, (b.While, c.WhileStmt, c.CForStmt)):
-            again = _loop_test(stmt.cond, after)
+            again = _known_bool(stmt.cond, after)
             self.expression(stmt.cond, after, convert=stmt.cond is not None)
         mark = len(self.issues)
         proven = forever or count is not None or again is True and first is True
@@ -1084,6 +1168,8 @@ class Queries:
             return None
         expr = stmt.value if isinstance(stmt, b.Assign) else stmt.expr if isinstance(stmt, c.AssignStmt) else stmt
         assignment = isinstance(stmt, _ASSIGN)
+        if assignment and not isinstance(stmt.target, _NAME):
+            self.expression(stmt.target, env)
         test = _availability_test(expr, env, self.requirements) if assignment and self.lookup else None
         values = self.expression(expr, env)
         if assignment:
@@ -1096,13 +1182,11 @@ class Queries:
             query = _text_owner(stmt.target, env)
             if stmt.op == "+" and query is not None:
                 self.set_text(query, stmt.expr, env, values, append=True)
-            elif isinstance(stmt.target, c.VarRef) and (
-                    stmt.op == "+" or stmt.op == "-" and env.counter(stmt.target.name.lower()) is not None):
+            elif (not isinstance(stmt.target, c.VarRef) or stmt.op == "+"
+                  or stmt.op == "-" and env.counter(stmt.target.name.lower()) is not None):
                 self.assign(stmt.target, stmt, env, values)
             else:
-                target = stmt.target.obj if isinstance(stmt.target, c.PropAccess) else stmt.target
-                if isinstance(target, _NAME):
-                    self.forget(target, env)
+                self.forget(stmt.target, env)
         elif isinstance(stmt, (b.Return, c.ReturnStmt, b.Raise, c.ThrowStmt)):
             self.finish_path(env)
             return None
