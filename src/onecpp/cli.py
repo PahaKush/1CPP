@@ -650,7 +650,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bslchk.add_argument("paths", nargs="+", metavar="ПУТЬ", help="модуль .bsl или каталог выгрузки")
     p_bslchk.add_argument("--context", choices=("auto", *CONTEXT_MODES), default="auto",
                           help="контекст модуля; auto — по пути в выгрузке (модуль формы, объекта, общий модуль…)")
-    p_bslchk.add_argument("--config", metavar="ВЫГРУЗКА", help="XML для проверки типов, запросов и текста расширений (W338)")
+    p_bslchk.add_argument("--config", metavar="ВЫГРУЗКА", help="Выгрузка для проверки типов, запросов и расширений (W338, W341)")
     for parser in (p_run, p_chk, p_bslchk):
         parser.add_argument("--metadata-extension", action="append", default=[], metavar="ВЫГРУЗКА",
                             help="добавить метаданные расширения к --config (можно повторить)")

@@ -450,22 +450,28 @@ class Printer:
 
     def if_stmt(self, s: If, level: int) -> None:
         pad = self.pad(level)
+
+        def branch(head, body, line, end):
+            # У перенесённых областей исходные номера меньше номера заголовка.
+            # Сначала печатаем заголовок, затем читаем промежутки перед областями.
+            first = 0
+            while first < len(body) and body[first].line < line:
+                first += 1
+            if not first:
+                self.gap(line, level + 1, closing=True)
+            self.emit(pad + head + self.tail(end))
+            if first:
+                self.block(body[:first], level + 1, line)
+            self.last = max(self.last, end)
+            for st in body[first:]:
+                self.stmt(st, level + 1)
+
         for k, (cond, body, line, then_line) in enumerate(s.branches):
             text = self.ex(cond, P_TERN, level)
-            if k == 0:
-                self.emit(pad + f"Если ({text}) {{")
-            else:
-                self.gap(line, level + 1, closing=True)
-                self.emit(pad + f"}} ИначеЕсли ({text}) {{")
-            self.trailing(then_line)
-            for st in body:
-                self.stmt(st, level + 1)
+            head = "} ИначеЕсли" if k else "Если"
+            branch(f"{head} ({text}) {{", body, line, then_line)
         if s.else_body is not None:
-            self.gap(s.else_line, level + 1, closing=True)
-            self.out.append(pad + "} Иначе {")
-            self.trailing(s.else_line)
-            for st in s.else_body:
-                self.stmt(st, level + 1)
+            branch("} Иначе {", s.else_body, s.else_line, s.else_line)
         self.gap(s.end, level + 1, closing=True)
         self.out.append(pad + "}")
         self.trailing(s.end)
@@ -693,16 +699,22 @@ def _normalize_regions(items: list) -> None:
         for left, right in pairwise(bodies):
             if not left or _pre_kind(left[-1]) != "region":
                 continue
-            depth = 0
+            depth = needed = 0
             for stmt in right:
                 kind = _pre_kind(stmt)
                 if kind == "region":
                     depth += 1
                 elif kind == "endregion":
-                    if not depth:
-                        right.insert(0, left.pop())
-                        break
-                    depth -= 1
+                    if depth:
+                        depth -= 1
+                    else:
+                        needed += 1
+            start = len(left)
+            while needed and start and _pre_kind(left[start - 1]) == "region":
+                start -= 1
+                needed -= 1
+            right[:0] = left[start:]
+            del left[start:]
 
 
 def _statement_blocks(items: list):
@@ -856,7 +868,8 @@ def _separate_module(module: Module) -> Module:
             parent = parents[id(targets)]
             first = previous if previous in parent else min(parent, default=1)
             targets.add(first)
-        first = min(targets)
+        # У общего закрытия комментарии остаются в секции последнего оператора.
+        first = previous if previous in targets and _pre_kind(node) in ("endif", "endregion") else min(targets)
         start = _declaration_start(node)
         if start <= cursor and previous != first:
             raise BslError("При разделении секций нужны отдельные строки объявлений и операторов", start, 1)
@@ -872,7 +885,7 @@ def _separate_module(module: Module) -> Module:
 
 
 def convert(text: str, taken=frozenset(), *, temporary_prefix: str = "") -> Result:
-    """BSL -> 1C++. taken резервирует имена, temporary_prefix задаёт основу имён введённых переменных."""
+    """BSL -> 1C++. Параметры taken и temporary_prefix сохранены для совместимости."""
     if patch := bsl_lexer.extension_patch(text):
         line, col, name = patch
         raise BslError(f"{name} не поддерживается при переводе. Оставьте модуль в BSL и проверьте bslcheck", line, col)
