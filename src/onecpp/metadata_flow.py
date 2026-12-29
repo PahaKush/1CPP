@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 PahaKush
 
-"""Типы из метаданных для обоих деревьев. Объекты базы в ВМ не создаются."""
+"""Уточнение типов по структурам и метаданным для обоих деревьев."""
 
 from __future__ import annotations
 
@@ -22,6 +22,58 @@ _NAMES = (b.Name, c.VarRef)
 _METHODS = (b.Method, c.MethodCall)
 _PROPS = (b.Prop, c.PropAccess)
 _ASSIGN = (b.Assign, c.AssignStmt)
+_SIMPLE_VALUES = (*_NAMES, b.Lit, *c.LITERALS)
+
+
+def _string(node):
+    if isinstance(node, c.StringLit):
+        return node.value
+    return node.text if isinstance(node, b.Lit) and node.kind == "str" else None
+
+
+def _simple_value(node):
+    return (isinstance(node, _SIMPLE_VALUES)
+            or isinstance(node, (b.New, c.NewObj)) and node.type_name is not None and not node.args)
+
+
+def structure_args(expr):
+    if isinstance(expr, (b.New, c.NewObj)) and (expr.type_name or "").lower() in ("структура", "structure"):
+        return expr.args or ()
+    return ()
+
+
+def structure_guard(block, index, cond, local):
+    """Для С.Свойство("К", Х) найти именно выражение, переданное в конструктор под ключом К."""
+    if not isinstance(cond, _METHODS):
+        return None
+    method = cond.name if isinstance(cond, b.Method) else cond.method
+    if (method.lower() not in ("свойство", "property") or len(cond.args) != 2
+            or not isinstance(cond.obj, _NAMES) or not local(cond.obj.name)
+            or not isinstance(cond.args[1], _NAMES) or not local(cond.args[1].name)
+            or (key := _string(cond.args[0])) is None):
+        return None
+    for i in range(index - 1, -1, -1):
+        stmt = block[i]
+        if not isinstance(stmt, _ASSIGN) or not isinstance(stmt.target, _NAMES):
+            break
+        expr = stmt.value if isinstance(stmt, b.Assign) else stmt.expr
+        if stmt.target.name.lower() != cond.obj.name.lower():
+            # Перезапись локальной переменной не меняет уже заполненное поле.
+            if local(stmt.target.name) and _simple_value(expr):
+                continue
+            break
+        args = structure_args(expr)
+        if not args or (names := _string(args[0])) is None:
+            break
+        keys = [v.strip().lower() for v in names.split(",")]
+        key = key.strip().lower()
+        if keys.count(key) != 1 or len(args) != len(keys) + 1:
+            break
+        value = args[1 + keys.index(key)]
+        if isinstance(value, _NAMES) and not all(_simple_value(arg) for arg in args[1:]):
+            break  # другой аргумент мог подменить ячейку
+        return cond.args[1].name.lower(), value
+    return None
 
 
 class CallBindings:
@@ -66,7 +118,7 @@ def metadata_results(body, nodes, ctx, symbols: Symbols, active, bindings: CallB
         nodes = tuple(nodes)
     calls = []
     schema = bool(ctx.metadata_member)
-    direct = {id(stmt) for stmt in body if isinstance(stmt, _ASSIGN)}
+    top_level = {id(stmt) for stmt in body}
     writes = set()
     blocked = set()
     for n in nodes:
@@ -76,7 +128,7 @@ def metadata_results(body, nodes, ctx, symbols: Symbols, active, bindings: CallB
             schema = False
         if isinstance(n, (*_ASSIGN, c.AugAssign)) and isinstance(n.target, _NAMES):
             key = n.target.name.lower()
-            if key in writes or id(n) not in direct:
+            if key in writes or id(n) not in top_level or isinstance(n, c.AugAssign):
                 blocked.add(key)
             writes.add(key)
         elif isinstance(n, (b.ForEach, b.ForTo, c.ForEachStmt)):
@@ -131,13 +183,20 @@ def metadata_results(body, nodes, ctx, symbols: Symbols, active, bindings: CallB
             cache[id(node)] = t
         return t
 
+    # Оба обхода дают оператор раньше его аргументов и индексов. Тип единственной
+    # записи верхнего уровня виден только со следующего оператора.
+    pending = None
     for n in nodes:
+        if pending and id(n) in top_level:
+            name, t = pending
+            known[name] = t
+            pending = None
         if isinstance(n, _ASSIGN) and isinstance(n.target, _NAMES):
             name = n.target.name.lower()
             if name not in blocked and not symbols.may_alias(name):
                 value = n.value if isinstance(n, b.Assign) else n.expr
                 if t := infer(value):
-                    known[name] = t
+                    pending = name, t
         elif isinstance(n, (*_PROPS, *_METHODS, *_NAMES)):
             if (t := infer(n)) and t not in ("Catalogs", "Documents") and "." not in t:
                 results[id(n)] = t

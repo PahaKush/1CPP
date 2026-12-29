@@ -85,16 +85,20 @@ def key_values(text: str, stop: list | None = None) -> list[tuple[str, str]]:
         i = j + 1
 
 
-def localized_entries(text: str) -> dict[str, str]:
+def parse_localized(text: str) -> tuple[dict[str, str], KeyValuesStop | None]:
     """НСтр сохраняет префикс до пустого ключа. Ошибка в записи с ключом отменяет весь результат."""
     stop: list[KeyValuesStop] = []
     pairs = key_values(text, stop)
     if stop and stop[0].code:
-        return {}
+        return {}, stop[0]
     entries = {}
     for key, value in pairs:
         entries.setdefault(key.lower(), value)
-    return entries
+    return entries, stop[0] if stop else None
+
+
+def localized_entries(text: str) -> dict[str, str]:
+    return parse_localized(text)[0]
 
 
 def localized_text(text: str, language: str) -> str:

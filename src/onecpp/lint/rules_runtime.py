@@ -13,7 +13,7 @@ from functools import lru_cache
 from types import SimpleNamespace
 
 from .. import runtime as rt
-from ..format_strings import key_values, localized_entries, localized_text
+from ..format_strings import key_values, parse_localized
 from ..formatting import KEY_ALIASES, KEYS, KEYS_BY_TYPE, UNCLOSED_IGNORED, UNCLOSED_TAIL
 from ..nodes import (
     ArrayLit,
@@ -404,10 +404,12 @@ class RuntimeRules:
             texts = [first.value]
         elif isinstance(first, FuncCall) and not self.user_method(first) and rt.BUILTIN_ALIASES.get(first.name.lower(), first.name.lower()) == "нстр" \
                 and first.args and isinstance(first.args[0], StringLit):
-            text = first.args[0].value
+            entries, stop = parse_localized(first.args[0].value)
             language = first.args[1] if len(first.args) > 1 else None
-            texts = ([localized_text(text, language.value)] if isinstance(language, StringLit) and language.value
-                     else list(localized_entries(text).values()) or [""])
+            selected = language.value.lower() if isinstance(language, StringLit) else ""
+            if stop and (not entries or selected and selected not in entries):
+                return  # Шаблон потерян из-за ошибки НСтр. Её уже отмечает W329.
+            texts = [entries.get(selected, "")] if selected else list(entries.values()) or [""]
         else:
             return
         args = list(n.args[1:])

@@ -14,13 +14,10 @@ from ..lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from ..nodes import (
     ACCESSES,
     ASSIGNMENTS,
-    AssignStmt,
     AugAssign,
     BinOp,
     FuncCall,
-    IfStmt,
     MethodCall,
-    NewObj,
     Node,
     StringLit,
     SwitchStmt,
@@ -85,26 +82,6 @@ class Audit:
         self.empty_receivers = set()
         self.counters = []
         self.handlers = []
-
-    def property_guard(self, prev, stmt, scope):
-        """С.Свойство сразу после создания локальной структуры, как для B018."""
-        if not (isinstance(stmt, IfStmt) and isinstance(prev, AssignStmt) and isinstance(prev.target, VarRef)
-                and isinstance(prev.expr, NewObj) and prev.expr.type_name.lower() in ("структура", "structure")
-                and prev.expr.args and isinstance(prev.expr.args[0], StringLit)):
-            return
-        cond = stmt.branches[0][0]
-        if not (isinstance(cond, MethodCall) and cond.method.lower() in ("свойство", "property")
-                and isinstance(cond.obj, VarRef) and cond.obj.name.lower() == prev.target.name.lower()
-                and scope.is_local(cond.obj.name.lower()) and len(cond.args) == 2
-                and isinstance(cond.args[0], StringLit) and isinstance(cond.args[1], VarRef)
-                and scope.is_local(cond.args[1].name.lower())):
-            return
-        keys = [v.strip().lower() for v in prev.expr.args[0].value.split(",")]
-        key = cond.args[0].value.lower()
-        if keys.count(key) == 1 and len(prev.expr.args) == len(keys) + 1:
-            kind = self.a.expr_type(prev.expr.args[1 + keys.index(key)], {})
-            if kind:
-                self.property_results[id(cond)] = cond.args[1].name.lower(), kind
 
     def statement(self, stmt):
         if self.counters and isinstance(stmt, ASSIGNMENTS):

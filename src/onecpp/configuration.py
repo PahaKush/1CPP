@@ -217,14 +217,10 @@ def _object_names(path: Path) -> frozenset[str]:
 _XML_SCALARS = {"xs:string": "Строка", "xs:decimal": "Число", "xs:boolean": "Булево", "xs:datetime": "Дата"}
 
 
-@lru_cache(maxsize=1024)
-def _attribute_types(path: Path) -> dict[str, str]:
+def _attribute_types(obj: ET.Element) -> dict[str, str]:
     """Только однозначный тип собственного реквизита. Не колонки табличных частей."""
-    xml = _xml_root(path)
-    if xml is None or not len(xml):
-        return {}
     out = {}
-    for props in xml[0].findall("./{*}ChildObjects/{*}Attribute/{*}Properties"):
+    for props in obj.findall("./{*}ChildObjects/{*}Attribute/{*}Properties"):
         name = props.findtext("./{*}Name", "").strip().lower()
         kinds = props.findall("./{*}Type/{*}Type")
         if not name or len(kinds) != 1 or props.find("./{*}Type/{*}TypeSet") is not None:
@@ -235,6 +231,58 @@ def _attribute_types(path: Path) -> dict[str, str]:
         elif key.startswith(("cfg:catalogref.", "cfg:documentref.")):
             out[name] = key[4:]
     return out
+
+
+@dataclass(frozen=True)
+class _ObjectTypes:
+    attributes: dict[str, str] = field(default_factory=dict)
+    ref_standard: dict[str, str] | None = None
+    folders: bool = False
+
+    def reference_field(self, folder: str, key: str) -> str | None:
+        if self.ref_standard is None:
+            return None
+        if pair := QUERY_STANDARD[folder].get(key):
+            return self.ref_standard.get(pair[0])
+        return self.attributes.get(key)
+
+
+@lru_cache(maxsize=1024)
+def _object_types(folder: Path) -> _ObjectTypes:
+    obj = _owner_xml(folder)
+    if obj is None:
+        return _ObjectTypes()
+    attrs = _attribute_types(obj)
+    props = _child(obj, "Properties")
+    if props is None:
+        return _ObjectTypes(attrs)
+
+    def value(key: str) -> str:
+        return props.findtext(f"./{{*}}{key}", "").strip()
+
+    def enabled(key: str) -> bool:
+        return bool(re.fullmatch(r"[1-9][0-9]*", value(key + "Length")))
+
+    if not value("Name"):
+        return _ObjectTypes(attrs)
+    if value("Name").lower() != folder.name.lower():
+        return _ObjectTypes()
+    standard = {"пометкаудаления": "Булево"}
+    folders = False
+    if _local(obj) == "Catalog":
+        folders = value("HierarchyType") == "HierarchyFoldersAndItems"
+        standard["этогруппа"] = "Булево"
+        if enabled("Description"):
+            standard["наименование"] = "Строка"
+        key, name = "Code", "код"
+    elif _local(obj) == "Document":
+        standard.update(дата="Дата", проведен="Булево")
+        key, name = "Number", "номер"
+    else:
+        return _ObjectTypes(attrs)
+    if enabled(key) and (kind := {"Number": "Число", "String": "Строка"}.get(value(key + "Type"))):
+        standard[name] = kind
+    return _ObjectTypes(attrs, standard, folders)
 
 
 def _form_data(root) -> tuple[frozenset[str], frozenset[str]]:
@@ -306,10 +354,16 @@ class Configuration:
         return frozenset(k for k, (compiled, visible) in self.common.items()
                          if "S" in compiled and "T" not in compiled and "T" in visible)
 
+    @cached_property
+    def app_names_by_mode(self) -> tuple[tuple[str, frozenset[str]], ...]:
+        """Экспортные переменные приложения входят и в ключ кэша результатов BSL."""
+        return tuple((k, frozenset(n for n in self.app_vars if k in self.app_var_modes.get(n, ALL_MODES)))
+                     for k in ALL_MODES)
+
     def names_by_mode(self, *, common: bool = False) -> dict[str, frozenset[str]]:
         values = platform_value_names(common)
-        return {k: frozenset(n for n, (_, vis) in self.common.items() if k in vis) | values[k]
-                | frozenset(n for n in self.app_vars if k in self.app_var_modes.get(n, ALL_MODES)) for k in ALL_MODES}
+        return {k: frozenset(n for n, (_, vis) in self.common.items() if k in vis) | values[k] | app
+                for k, app in self.app_names_by_mode}
 
     def functions_by_mode(self) -> dict[str, frozenset[str]]:
         platform = platform_functions()
@@ -541,7 +595,7 @@ def common_signatures(cfg: Configuration, name: str) -> dict[str, list[MethodSig
 
 
 @lru_cache(maxsize=512)
-def _export_results(path: Path, compiled: str):
+def _export_results(path: Path, compiled: str, app_names):
     """Без повторного разбора для каждого вызова. Храним только результаты, без деревьев BSL."""
     from . import bsl_parser
     from .bsl_results import method_index, returned_types
@@ -554,7 +608,7 @@ def _export_results(path: Path, compiled: str):
         except bsl_parser.BslError:
             continue
         kind = ModuleKind(compiled, common=True)
-        results = returned_types(items, kind, method_index(items, kind, view.modes), exports=True)
+        results = returned_types(items, kind, method_index(items, kind, view.modes), exports=True, app_names=app_names)
         for key, (t, active, low, high) in results.items():
             for mode in active:
                 out[mode, key] = t, low, high
@@ -593,7 +647,7 @@ def common_result(cfg: Configuration, module: str, method: str, count: int, acti
     if not set(active) <= set(visible):
         return None
     path = cfg.path / "CommonModules" / cfg.common_names.get(module, module) / "Ext" / "Module.bsl"
-    results = _export_results(path, compiled)
+    results = _export_results(path, compiled, cfg.app_names_by_mode)
     modes = "".join(k if k in compiled else "S" for k in active)
     result = _result_in_views(results, method, count, modes)
     if result and cfg.extensions:
@@ -615,7 +669,7 @@ def _result_in_views(results, method, count, active):
 
 
 def metadata_member(cfg: Configuration, base: str, key: str, count: int | None, active: str) -> str | None:
-    """Результат обращения по известной цепочке менеджер → объект → реквизит."""
+    """Результат обращения по известной цепочке менеджер → объект или ссылка → реквизит."""
     if base in ("Catalogs", "Documents") and count is None:
         if key in _metadata_objects(cfg.path, base)[0]:
             return FAMILIES[base].en.lower() + "manager." + key
@@ -634,16 +688,21 @@ def metadata_member(cfg: Configuration, base: str, key: str, count: int | None, 
         return prefix + "ref." + name
     if not set(active) <= set(KIND_MODES["ObjectModule"]):
         return None
+    path = cfg.path / folder / stem
     if kind == prefix + "manager" and count is not None:
         create = ("создатьэлемент", "createitem") if folder == "Catalogs" else ("создатьдокумент", "createdocument")
-        if count == 0 and key in create:
+        group = folder == "Catalogs" and key in ("создатьгруппу", "createfolder")
+        if count == 0 and (key in create or group and _object_types(path).folders):
             return prefix + "object." + name
-        results = _export_results(cfg.path / folder / stem / "Ext" / "ManagerModule.bsl", KIND_MODES["ManagerModule"])
+        results = _export_results(path / "Ext" / "ManagerModule.bsl",
+                                  KIND_MODES["ManagerModule"], cfg.app_names_by_mode)
         return _result_in_views(results, key, count, active)
+    if kind == prefix + "ref" and count is None:
+        return _object_types(path).reference_field(folder, key)
     if kind == prefix + "object" and count is None:
         if key in ("ссылка", "ref"):
             return prefix + "ref." + name
-        return _attribute_types(cfg.path / folder / f"{stem}.xml").get(key)
+        return _object_types(path).attributes.get(key)
     return None
 
 
@@ -1021,7 +1080,7 @@ def clear_configuration_cache() -> None:
     """Сброс всех индексов, зависящих от содержимого выгрузок, включая BSL и метаданные."""
     for cached in (_read_configuration, _common_signatures, _export_results, _metadata_objects, _extension_headers,
                    _subfolders, _replaced_exports,
-                   _accounting_without_dimensions, _attribute_types, _manager_members, _query_fields, _query_index,
+                   _accounting_without_dimensions, _object_types, _manager_members, _query_fields, _query_index,
                    _query_common_attributes, _exchange_objects):
         cached.cache_clear()
 
@@ -1108,12 +1167,16 @@ _PROPERTY_TYPES = {folder.lower(): family.en for folder, family in FAMILIES.item
 _PROPERTY_TYPES.update(calculationregisters="CalculationRegister", sequences="Sequence")
 
 
-def _owner_names_complete(kind: str, folder: Path) -> bool:
-    if kind not in ("ObjectModule", "ManagerModule"):
-        return False
+def _owner_xml(folder: Path) -> ET.Element | None:
     xml = _xml_root(folder.with_suffix(".xml"))
-    return (xml is not None and len(xml) > 0 and _local(xml[0]) == _PROPERTY_TYPES.get(folder.parent.name.lower())
-            and not _adopted(xml[0]))
+    if (xml is not None and len(xml) > 0 and _local(xml[0]) == _PROPERTY_TYPES.get(folder.parent.name.lower())
+            and not _adopted(xml[0])):
+        return xml[0]
+    return None
+
+
+def _owner_names_complete(kind: str, folder: Path) -> bool:
+    return kind in ("ObjectModule", "ManagerModule") and _owner_xml(folder) is not None
 
 
 def module_own(
@@ -1428,7 +1491,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
         form = kind == "Form"
         directed = kind in DIRECTED_KINDS
         if kind == "ObjectModule" and not cfg.extensions and extension is None:
-            attributes = _attribute_types(folder.with_suffix(".xml"))
+            attributes = _object_types(folder).attributes
         families, own, handlers = module_own(kind, folder, extension=extension)
         owner_names_complete = _owner_names_complete(kind, folder)
         if families and families[0] in ("O", "M", "R", "V") and not (

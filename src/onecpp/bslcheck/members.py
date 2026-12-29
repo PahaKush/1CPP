@@ -14,10 +14,10 @@ from typing import TYPE_CHECKING
 from .. import bsl_parser
 from ..ast_utils import compile_side
 from ..bsl_lexer import Tok
-from ..bsl_results import member_type, method_index, query_chain, returned_types
+from ..bsl_results import member_type, method_index, method_symbols, query_chain, returned_types
 from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKind, method_views
 from ..lexer import EVALUATE_WORDS
-from ..metadata_flow import CallBindings, metadata_results
+from ..metadata_flow import CallBindings, metadata_results, structure_args, structure_guard
 from ..metadata_types import METADATA_ROOTS
 from ..platform_data import QUERY_TYPES, platform_members, platform_type_names, preserves_args
 from ..symbols import Symbols
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from ..bsl_views import PreprocLine
 
 
-def _branch_fact(cond, previous, symbols):
+def _branch_fact(cond, block, index, symbols, facts):
     if isinstance(cond, bsl_parser.Bin) and cond.op in ("=", "<>"):
         for value, name in ((cond.left, cond.right), (cond.right, cond.left)):
             if (isinstance(value, bsl_parser.Call) and value.name.lower() in ("типзнч", "typeof")
@@ -35,21 +35,9 @@ def _branch_fact(cond, previous, symbols):
                     and isinstance(name, bsl_parser.Call) and name.name.lower() in ("тип", "type")
                     and len(name.args) == 1 and isinstance(name.args[0], bsl_parser.Lit) and name.args[0].kind == "str"):
                 return value.args[0].name.lower(), platform_type_names().get(name.args[0].text.lower())
-    # Только что созданная локальная структура. Между конструктором и проверкой нет вызовов или записей.
-    if (isinstance(cond, bsl_parser.Method) and cond.name.lower() in ("свойство", "property")
-            and isinstance(cond.obj, bsl_parser.Name) and len(cond.args) == 2
-            and isinstance(cond.args[0], bsl_parser.Lit) and cond.args[0].kind == "str"
-            and isinstance(cond.args[1], bsl_parser.Name) and not symbols.may_alias(cond.args[1].name)
-            and isinstance(previous, bsl_parser.Assign) and isinstance(previous.target, bsl_parser.Name)
-            and previous.target.name.lower() == cond.obj.name.lower() and not symbols.may_alias(cond.obj.name)
-            and isinstance(previous.value, bsl_parser.New)
-            and (previous.value.type_name or "").lower() in ("структура", "structure")):
-        args = previous.value.args or []
-        if args and isinstance(args[0], bsl_parser.Lit) and args[0].kind == "str":
-            keys = [key.strip().lower() for key in args[0].text.split(",")]
-            key = cond.args[0].text.strip().lower()
-            if keys.count(key) == 1 and len(args) == len(keys) + 1:
-                return cond.args[1].name.lower(), member_type(args[1 + keys.index(key)], {}, {}, "")
+    if index and (guard := structure_guard(block, index, cond, lambda name: not symbols.may_alias(name))):
+        key, value = guard
+        return key, member_type(value, {}, {}, "", facts)
     return None, None
 
 
@@ -120,7 +108,7 @@ def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, depende
                 for j, (cond, branch, _, _) in enumerate(stmt.branches):
                     inspect(cond, state)
                     yes = state.copy()
-                    key, t = _branch_fact(cond, block[i - 1] if i and not j else None, symbols)
+                    key, t = _branch_fact(cond, block, i if not j else 0, symbols, facts)
                     if t:
                         if isinstance(cond, b.Bin) and cond.op == "<>":
                             state[key] = t
@@ -157,6 +145,9 @@ def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, depende
             else:
                 if isinstance(stmt, b.Assign) and isinstance(stmt.target, b.Name):
                     key = stmt.target.name.lower()
+                    for arg in structure_args(stmt.value):
+                        if isinstance(arg, b.Name) and arg.name.lower() in state:
+                            facts[id(arg)] = state[arg.name.lower()]
                     inspect(stmt.value, state)
                     t = assigned_type(stmt.value, state) if key in tracked else None
                     forget(state, key)
@@ -232,7 +223,8 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, services, co
     module_vars: dict[str, set[str]] = {}
     default = DEFAULT_METHOD_DIRECTIVES.get(kind.default_method) if kind.directives else None
     own = method_index(items, kind, modes, default)
-    returns = {} if pre else returned_types(items, kind, own)
+    app_names = ((k, config.app_vars_for({k})) for k in modes) if config else ()
+    returns = {} if pre else returned_types(items, kind, own, app_names=app_names)
     for item in items:
         if isinstance(item, bsl_parser.Var):
             side = compile_side(item.directives, default)
@@ -260,15 +252,13 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, services, co
                 active = method_views(side, modes, kind.directives, command=kind.command)
                 if not active:
                     continue
-        params = {p.name.lower(): p for p in method.params} if method else {}
-        local = frozenset(name.lower() for item in body if isinstance(item, bsl_parser.Var) for name, _ in item.names)
         outer = config.app_vars_for(set(active)) if config is not None else frozenset()
         visible = frozenset()
         if not kind.directives or side not in NO_CONTEXT_DIRECTIVES:
             visible = frozenset(name for name, scopes in module_vars.items()
                                 if side == "наклиентенасервере" or not scopes.isdisjoint(active))
             outer = outer | kind.attrs
-        symbols = Symbols(params, local, visible, outer)
+        symbols = method_symbols(method, visible, outer)
         types: dict[str, str | None] = {}
         nodes = list(bsl_parser.nodes(body))
         for n in nodes:

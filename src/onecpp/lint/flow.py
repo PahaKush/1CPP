@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from ..ast_utils import CALLS, LOOPS, byref_cells, eval_touched, walk
 from ..lexer import EVALUATE_WORDS, EXECUTE_WORDS
+from ..metadata_flow import structure_guard
 from ..nodes import (
     ACCESSES,
     ASSIGNMENTS,
@@ -212,7 +213,7 @@ class Flow:
         self.types = types if types is not None else {}
         self.track_types = not isinstance(analyzer, Probe) and (
             analyzer.audit or analyzer.performance or not QUERY_TYPES.isdisjoint(self.types.values())
-            or any(one_var_call(n, FILLED)
+            or any(isinstance(n, FuncCall) and n.name.lower() in FILLED
                    or isinstance(n, NewObj) and platform_type_names().get(n.type_name.lower()) in QUERY_TYPES
                    or isinstance(n, MethodCall) and n.method.lower() in QUERY_CHAIN_METHODS
                    for n in scope.nodes))
@@ -440,13 +441,10 @@ class Flow:
             )
 
     def value_kind(self, e: Node) -> str | None:
-        if isinstance(e, VarRef):
-            # Общий тип присваиваний не гарантирует, что одно из них уже выполнилось.
-            return self.read_types.get(id(e))
         if (isinstance(e, UnaryOp) and e.op == "!" or
                 isinstance(e, BinOp) and e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||")):
             return "Булево"
-        return self.a.expr_type(e, self.types, reads=self.read_types)
+        return self.a.expr_type(e, None, reads=self.read_types)
 
     def read(self, e: Node | None, state):
         """Вычислить выражение слева направо: проверить чтения, вернуть состояние после (переданные
@@ -473,11 +471,16 @@ class Flow:
             return state
         if isinstance(e, FuncCall) and e.name.lower() in FILLED and len(e.args) == 1 and not self.a.user_method(e):
             arg = e.args[0]
-            boolean = (known_kinds(state, arg.name.lower()) == {"Булево"} if isinstance(arg, VarRef)
-                       else self.value_kind(arg) == "Булево")
+            if isinstance(arg, VarRef) and not self.never_written(arg.name):
+                boolean = known_kinds(state, arg.name.lower()) == {"Булево"}
+            else:
+                # Для цепочки вызовов нужны типы получателей в момент чтения.
+                state = self.read(arg, state)
+                boolean = self.value_kind(arg) == "Булево"
             if boolean:
                 self.a.add("W340", e, f"{e.name} для Булево всегда возвращает Истина, даже для Ложь. "
                                       "Проверьте само значение")
+            return state
         checked = undef_check_var(e)
         if checked is not None and not self.never_written(checked.name):
             return state  # Х == Неопределено, ЗначениеЗаполнено(Х), ТипЗнч(Х) — чтение ради проверки
@@ -640,7 +643,11 @@ class Flow:
                 return None
             if self.audit:
                 if index and isinstance(s, IfStmt):
-                    self.audit.property_guard(stmts[index - 1], s, self.scope)
+                    cond = s.branches[0][0]
+                    if guard := structure_guard(stmts, index, cond, self.scope.is_local):
+                        key, value = guard
+                        if kind := self.value_kind(value):
+                            self.audit.property_results[id(cond)] = key, kind
                 self.audit.statement(s)
             state = self.stmt(s, state)
         return state

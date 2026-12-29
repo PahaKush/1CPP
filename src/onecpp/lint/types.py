@@ -268,8 +268,9 @@ class Types:
         """От простых возвратов к вызывающим функциям. Цикл без доказанного типа остаётся неизвестным."""
         pending = {}
         callers = {}
-        for m in self.module.methods:
-            if not m.is_func or m.is_async or "fall" in outcomes(m.body):
+        for scope in self.scopes():
+            m = scope.method
+            if m is None or not m.is_func or m.is_async or "fall" in outcomes(m.body):
                 continue
             values = [n.expr for n in self.nodes(m.body) if isinstance(n, ReturnStmt)]
             if not values:
@@ -278,7 +279,7 @@ class Types:
             if (len(values) == 1 and isinstance(values[0], VarRef) and len(m.body) >= 2
                     and isinstance(m.body[-1], ReturnStmt) and isinstance(a := m.body[-2], AssignStmt)
                     and isinstance(a.target, VarRef) and a.target.name.lower() == values[0].name.lower()
-                    and values[0].name.lower() not in self.outer_of(m) | self.vars_of(m)):
+                    and scope.is_local(values[0].name)):
                 values = [a.expr]
             pending[id(m)] = values
             for value in values:
@@ -391,16 +392,19 @@ class Types:
             for call in receivers.get(name, ()):
                 lost.extend(a.name.lower() for a in self.overwritten(call, types))
 
-    def expr_type(self, e: Node, known: dict, deps: set[str] | None = None,
+    def expr_type(self, e: Node, known: dict | None, deps: set[str] | None = None,
                   reads: dict[int, str | None] | None = None) -> str | None:
         """Тип значения выражения, если он один: литерал и Новый (literal_type), функция платформы, метод значения
-        известного типа. В deps попадают только имена, от типов которых зависит результат."""
+        известного типа. Без known учитываем только конкретные чтения переменных.
+        В deps попадают только имена, от типов которых зависит результат."""
         if id(e) in self.external_types:
             return self.external_types[id(e)]
         t = literal_type(e)
         if t is not None:
             return t
         if isinstance(e, VarRef):
+            if known is None:
+                return reads.get(id(e)) if reads is not None else None
             key = e.name.lower()
             if deps is not None:
                 deps.add(key)
