@@ -304,6 +304,10 @@ _ENUMS = {
     ("ПорядокБайтов", "ByteOrder"): (
         ("LittleEndian", "LittleEndian", "Little-endian"), ("BigEndian", "BigEndian", "Big-endian"),
     ),
+    ("ИспользованиеByteOrderMark", "ByteOrderMarkUse"): (
+        ("Авто", "Auto", "Авто"), ("Использовать", "Use", "Использовать"),
+        ("НеИспользовать", "DontUse", "Не использовать"),
+    ),
     ("ПозицияВПотоке", "PositionInStream"): (
         ("Начало", "Begin", "Начало"), ("Текущая", "Current", "Текущая"), ("Конец", "End", "Конец"),
     ),
@@ -401,6 +405,10 @@ GLOBAL_OBJECTS = {"символы": SYMBOLS, "chars": SYMBOLS} | {
 
 
 _TYPE_TABLE = {
+    "ИнтернетПрокси": ("ИнтернетПрокси", "InternetProxy"),
+    "HTTPЗапрос": ("HTTPЗапрос", "HTTPRequest"),
+    "HTTPОтвет": ("HTTPОтвет", "HTTPResponse"),
+    "HTTPСоединение": ("HTTPСоединение", "HTTPConnection"),
     "Обещание": ("Обещание", "Promise"),
     "Число": ("Число", "Number"), "Строка": ("Строка", "String"), "Булево": ("Булево", "Boolean"),
     "Дата": ("Дата", "Date"), "Неопределено": ("Не определено", "Undefined"), "Null": ("Null", None),
@@ -1293,6 +1301,10 @@ def new_object(type_name_: str, args: list, *, dynamic: bool = False):
     # как Тип(): имя, похожее на тип (ТаблицаЗначений, СправочникОбъект.Товары), в 1С может быть — предел эмулятора, а
     # не «Тип не определен», которую перехватила бы Попытка
     known = type_by_name(type_name_)
+    if known.name in ("HTTPЗапрос", "HTTPОтвет", "HTTPСоединение"):
+        from .http_transport import construct
+
+        return construct(known.name, args)
     if known.name in ("ПотокВПамяти", "БуферДвоичныхДанных", "Поток"):
         from .binary_streams import construct
 

@@ -6,10 +6,11 @@
     onecpp bsl программа.1cpp [-o модуль.bsl] [--tabs] [--check] [--comments] [--context …]   транспиляция в код 1С
     onecpp bytecode программа.1cpp [-o листинг.txt]                 листинг байт-кода
     onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--now ДАТА]
-               [--file-root КАТАЛОГ [--allow-write]] [--timeout С] [арг ...]
-    onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ [--allow-write]] [арг ...]
+               [--file-root КАТАЛОГ [--allow-write]] [--http-scenario ФАЙЛ] [--timeout С] [арг ...]
+    onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА]
+               [--file-root КАТАЛОГ [--allow-write]] [--http-scenario ФАЙЛ] [арг ...]
     onecpp test файл.1cpp|модуль.bsl|каталог [--list] [--format text|json|junit] [-k ИМЯ] [--tag ТЕГ] [--exclude-tag ТЕГ]
-                [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ]
+                [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ] [--http-scenario ФАЙЛ]
     onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
                                                                     проверки (common — общий модуль: без Перем и тела)
     onecpp check каталог [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] то же для конфигурации: <Имя>.1cpp —
@@ -292,18 +293,24 @@ def _check_dir(path: Path, a, extern: frozenset[str]) -> int:
 
 
 def _execute_vm(program, a, entry):
+    from .http_transport import HTTPMismatch, HTTPScenario
     from .local_files import LocalFiles
     from .vm import VM
 
+    http = HTTPScenario.load(a.http_scenario) if a.http_scenario is not None else None
     files = LocalFiles(a.file_root, writable=a.allow_write) if a.file_root is not None else None
-    vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory(), files=files)
+    vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory(), files=files, http=http)
     try:
         vm.run_main()
         if entry:
             result = serialize(vm.deref(vm.call(entry, *[_arg(x) for x in a.args])))
+        if vm.http is not None:
+            vm.http.verify()
         vm.files.finish()
-    except BaseException:
+    except BaseException as e:
         vm.files.abort()
+        if isinstance(e, HTTPMismatch):
+            raise OneCError(e.message, e.line, col=e.col) from None
         raise
     finally:
         for message in vm.messages:
@@ -536,6 +543,7 @@ def _print_result(result):
 
 
 def _test_report(path: Path, a):
+    from .http_transport import HTTPScenario
     from .linker import LinkError, link, module_files, read_modules
     from .local_files import LocalFiles
     from .storage import MemoryFiles
@@ -573,6 +581,10 @@ def _test_report(path: Path, a):
 
         plan = plan_tests(source, select=selected,
                           files={k: str(v) for k, v in files.items()} or {"": str(path)})
+        http = None
+        if a.http_scenario is not None:
+            current = Path(a.http_scenario)
+            http = HTTPScenario.load(current)
         files_factory = MemoryFiles
         if plan.selected and not a.list_tests and a.file_root is not None:
             current = Path(a.file_root)
@@ -585,10 +597,10 @@ def _test_report(path: Path, a):
         status = "UNSUPPORTED" if isinstance(e, EmulatorLimit) else "ERROR"
         issue = Problem("analysis", status, getattr(e, "message", str(e)), str(file),
                         module or (file.stem if file in files.values() else ""),
-                        getattr(e, "line", 0), getattr(e, "col", 0))
+                        getattr(e, "line", getattr(e, "lineno", 0)), getattr(e, "col", getattr(e, "colno", 0)))
         return Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,))
     report = report_tests(plan, listing=a.list_tests, strict=a.strict, fail_fast=a.fail_fast,
-                          files_factory=files_factory, clock_factory=a.clock_factory,
+                          files_factory=files_factory, clock_factory=a.clock_factory, http=http,
                           on_result=_print_result if a.format == "text" else None,
                           max_steps=a.max_steps or DEFAULT_MAX_STEPS)
     if report.stop == "empty":
@@ -676,6 +688,7 @@ def main(argv: list[str] | None = None) -> int:
     p_test.add_argument("--fail-fast", action="store_true", help="остановиться на первой ошибке")
     p_test.add_argument("--max-steps", type=_positive_int, help="лимит инструкций на один случай")
     for parser in (p_run, p_test):
+        parser.add_argument("--http-scenario", metavar="ФАЙЛ", help="сценарий HTTP в формате JSON без доступа к сети")
         parser.add_argument("--file-root", metavar="КАТАЛОГ", help="загрузить в ВМ снимок локального каталога")
         parser.add_argument("--now", dest="clock_factory", type=_clock_factory, default=Clock, metavar="ДАТА",
                             help="начало виртуального времени ВМ, например 2024-02-29T23:59:59.999+03:00 (без зоны UTC)")
@@ -723,6 +736,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if a.engine != "vm" and a.file_root is not None:
             _error("Параметр --file-root действует только в эмуляторе")
+            return 2
+        if a.engine != "vm" and a.http_scenario is not None:
+            _error("Параметр --http-scenario действует только в эмуляторе")
             return 2
         if a.engine != "vm" and a.clock_factory is not Clock:
             _error("Параметр --now действует только в эмуляторе")

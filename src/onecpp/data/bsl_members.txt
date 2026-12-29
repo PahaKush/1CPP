@@ -9,6 +9,12 @@ m	HTTPЗапрос	HTTPRequest	УстановитьТелоИзДвоичных�
 m	HTTPЗапрос	HTTPRequest	УстановитьТелоИзСтроки	SetBodyFromString	1	3	p
 p	HTTPЗапрос	HTTPRequest	АдресРесурса	ResourceAddress
 p	HTTPЗапрос	HTTPRequest	Заголовки	Headers
+m	HTTPОтвет	HTTPResponse	ПолучитьИмяФайлаТела	GetBodyFileName	0	0	f
+m	HTTPОтвет	HTTPResponse	ПолучитьТелоКакДвоичныеДанные	GetBodyAsBinaryData	0	0	f
+m	HTTPОтвет	HTTPResponse	ПолучитьТелоКакПоток	GetBodyAsStream	0	0	f
+m	HTTPОтвет	HTTPResponse	ПолучитьТелоКакСтроку	GetBodyAsString	0	1	f
+p	HTTPОтвет	HTTPResponse	Заголовки	Headers
+p	HTTPОтвет	HTTPResponse	КодСостояния	StatusCode
 m	HTTPСоединение	HTTPConnection	ВызватьHTTPМетод	CallHTTPMethod	2	3	f
 m	HTTPСоединение	HTTPConnection	ВызватьHTTPМетодАсинх	CallHTTPMethodAsync	2	3	f
 m	HTTPСоединение	HTTPConnection	Записать	Put	1	1	f

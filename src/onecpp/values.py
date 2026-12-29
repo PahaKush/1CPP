@@ -455,7 +455,9 @@ class ValueListItem(PlatformObject):
 
 
 _SORT_PRIMITIVES = {cls: i for i, cls in enumerate((type(None), type(NULL), bool, Decimal, str, _dt.datetime))}
-_SORT_TYPES = frozenset(TYPES.values()) - {TYPES["Обещание"]}
+_SORT_TYPES = frozenset(TYPES.values()) - {TYPES[name] for name in (
+    "Обещание", "HTTPЗапрос", "HTTPОтвет", "HTTPСоединение", "ИспользованиеByteOrderMark", "ИнтернетПрокси", "ПорядокБайтов",
+)}
 _SORT_OBJECTS = _SORT_TYPES - {TYPES["Запрос"], TYPES["ОтчетОбъект"]}
 
 

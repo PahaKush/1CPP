@@ -56,13 +56,13 @@ def encode(text, encoding, *, bom=False):
     return data
 
 
-def decode(data, encoding=None):
+def decode(data, encoding=None, *, errors="strict"):
     for name, prefix in _BOM.items():
         if data.startswith(prefix) and encoding in (None, name):
             encoding, data = name, data[len(prefix):]
             break
     try:
-        return rt.to_utf16(data.decode(encoding or "utf-8"))
+        return rt.to_utf16(data.decode(encoding or "utf-8", errors))
     except UnicodeError:
         raise rt.OneCError("Ошибка декодирования текста") from None
 

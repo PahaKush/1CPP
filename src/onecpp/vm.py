@@ -9,6 +9,7 @@ import math
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from . import runtime as rt
 from .bytecode import ExpressionCode, MethodInfo, Program, compile_expression
@@ -19,6 +20,9 @@ from .runtime import to_vm as to_vm
 from .runtime_base import CallError, VMError
 from .scheduler import Notification, PendingTask, Scheduler
 from .storage import MemoryFiles, active_vm
+
+if TYPE_CHECKING:
+    from .http_transport import HTTPScenario
 
 MAX_DEPTH = 1000
 DEFAULT_MAX_STEPS = 2_000_000
@@ -134,13 +138,14 @@ class Continuation:
 
 class VM:
     def __init__(self, program: Program, max_steps: int | None = DEFAULT_MAX_STEPS, *, env: rt.RuntimeEnv | None = None,
-                 clock: Clock | None = None, files: MemoryFiles | None = None,
+                 clock: Clock | None = None, files: MemoryFiles | None = None, http: HTTPScenario | None = None,
                  on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
         """max_steps ограничивает число операций. None снимает ограничение."""
         self.p = program
         self.env = env if env is not None else rt.RuntimeEnv()
         self.clock = clock if clock is not None else Clock()
         self.files = files if files is not None else MemoryFiles()
+        self.http = http.start() if http is not None else None
         self.stack: list = []
         self.tmp: list[Cell] = []
         self.frames: list[Frame] = []
@@ -157,9 +162,9 @@ class VM:
         self._step_cap = max_steps if max_steps is not None else math.inf
         self._last_expression: tuple[MethodInfo | None, str, bool, ExpressionCode] | None = None
         self.on_async_error = on_async_error
-        self._queue = Scheduler()
+        self._queue = Scheduler(self.clock)
         self._running = False
-        self._adapter_active = False
+        self._adapter_wakeup: Callable[[], None] | None = None
 
     @property
     def current_error(self) -> rt.ErrorInfo | None:
@@ -297,7 +302,7 @@ class VM:
             self._running = False
 
     def _require_idle(self):
-        if self._queue.ready_count or self._queue.waiting:
+        if self._queue.has_work or self._queue.waiting:
             raise RuntimeError("ВМ ожидает обработки событий через drain")
 
     def call(self, name: str, *args):
@@ -307,7 +312,10 @@ class VM:
 
     def dispatch(self, name: str, *args):
         """Выполняет обработчик до возврата или первого Ждать. Очередью управляет приложение."""
-        return self._invoke(name, args, event=True)
+        result = self._invoke(name, args, event=True)
+        if self._adapter_wakeup and self._queue.has_work:
+            self._adapter_wakeup()
+        return result
 
     def _invoke(self, name, args, *, event):
         idx = self.p.method_index(name)
@@ -449,9 +457,9 @@ class VM:
         return first_error
 
     def run_turn(self) -> int:
-        """Обработать только готовые на входе записи. Возвращает их число, включая уведомления."""
+        """Обработать один оборот очереди, при необходимости перейдя к ближайшему ответу."""
         with self._execution(event=True):
-            size = self._queue.ready_count
+            size = self._queue.prepare_turn()
             error = self._run_turn()
             if error is not None:
                 raise error.error()
@@ -465,7 +473,7 @@ class VM:
     def _drain(self, *, final: bool) -> bool:
         self.check_clean()
         first_error = None
-        while self._queue.ready_count:
+        while self._queue.prepare_turn():
             error = self._run_turn()
             if first_error is None:
                 first_error = error

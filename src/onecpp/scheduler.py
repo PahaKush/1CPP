@@ -8,10 +8,12 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from heapq import heappop, heappush
 from itertools import count
 from typing import TYPE_CHECKING, Literal
 
 from . import runtime as rt
+from .clock import VirtualClock
 
 if TYPE_CHECKING:
     from .vm import Continuation
@@ -25,7 +27,7 @@ class PendingTask:
     number: int
     method: str
     line: int
-    state: Literal["ready", "notification", "external", "waiting", "cycle"]
+    state: Literal["ready", "delayed", "notification", "external", "waiting", "cycle"]
     waits_for: int | None = None
     col: int = 0
 
@@ -45,8 +47,11 @@ class Operation:
 
 
 class Scheduler:
-    def __init__(self):
+    def __init__(self, clock):
         self._ready: deque[Continuation | Notification | Operation] = deque()
+        self._clock = clock if isinstance(clock, VirtualClock) else None
+        self._elapsed = 0
+        self._delayed: list[tuple[int, int, Operation]] = []
         self._numbers = count(1)
         self._waiting: dict[rt.Promise, list[tuple[int, Continuation]]] = {}
         self._waiting_count = 0
@@ -56,11 +61,48 @@ class Scheduler:
     def reset(self):
         self._session = object()
         self._ready.clear()
+        self._delayed.clear()
         self._waiting.clear()
         self._waiting_count = 0
 
     @property
-    def ready_count(self) -> int:
+    def has_work(self) -> bool:
+        return bool(self._ready or self._delayed)
+
+    def _now(self):
+        return int(self._clock.milliseconds()) if self._clock else self._elapsed
+
+    def advance(self, milliseconds):
+        if self._clock is None:
+            self._elapsed += milliseconds
+        else:
+            try:
+                self._clock.advance(milliseconds)
+            except OverflowError:
+                raise rt.EmulatorLimit("Задержка выходит за границы дат 1С") from None
+
+    def _promote_due(self):
+        if self._delayed:
+            now = self._now()
+            while self._delayed and self._delayed[0][0] <= now:
+                self._ready.append(heappop(self._delayed)[2])
+
+    def next_delay(self, *, timers=False) -> int | None:
+        """Ноль для готовой работы, None при отсутствии запланированных событий."""
+        if self._ready:
+            return 0
+        delay = max(0, self._delayed[0][0] - self._now()) if self._delayed else None
+        if timers and self._clock:
+            timeout = self._clock._next_timeout()
+            if timeout is not None:
+                return timeout if delay is None else min(delay, timeout)
+        return delay
+
+    def prepare_turn(self) -> int:
+        """При пустой очереди готовых задач переходим к ближайшему сроку."""
+        if delay := self.next_delay():
+            self.advance(delay)
+        self._promote_due()
         return len(self._ready)
 
     @property
@@ -81,14 +123,19 @@ class Scheduler:
             else:
                 yield task
 
-    def defer(self, name, execute):
+    def defer(self, name, execute, *, delay_ms=0):
         self._check_queue_limit()
         promise = self.promise()
-        self._ready.append(Operation(promise, name, execute))
+        task = Operation(promise, name, execute)
+        if delay_ms:
+            heappush(self._delayed, (self._now() + delay_ms, promise._number, task))
+        else:
+            self._promote_due()
+            self._ready.append(task)
         return promise
 
     def _check_queue_limit(self):
-        if len(self._ready) + self._waiting_count >= MAX_PENDING:
+        if len(self._ready) + len(self._delayed) + self._waiting_count >= MAX_PENDING:
             raise rt.EmulatorLimit(f"Число ожидающих продолжений больше {MAX_PENDING}")
 
     def notify(self, promise: rt.Promise, method: str, error: rt.ErrorInfo):
@@ -166,6 +213,8 @@ class Scheduler:
             else:
                 frame = item.frame
                 tasks.append(PendingTask(frame.promise._number, frame.method.name, frame.line, "ready", col=frame.col))
+        for _, number, operation in sorted(self._delayed):
+            tasks.append(PendingTask(number, operation.name, 0, "delayed"))
         tasks.extend(self._blocked_tasks(self._cycles()))
         return tuple(tasks)
 

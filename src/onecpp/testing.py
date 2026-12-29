@@ -18,6 +18,7 @@ from .assertions import same_value as same_value
 from .bytecode import Program, compile_program
 from .clock import Clock
 from .errors import CompileError
+from .http_transport import HTTPMismatch, HTTPScenario
 from .linker import Linked, LinkError, link_error
 from .nodes import TEST_HOOKS, ArrayLit, DateLit, FuncDecl, Module, NullLit, NumberLit, UndefLit
 from .parser import parse
@@ -236,6 +237,8 @@ def _invoke(vm, case, call):
 
 
 def _failure(error):
+    if isinstance(error, HTTPMismatch):
+        return "FAIL"
     if isinstance(error, StepLimit):
         return "TIMEOUT"
     return "UNSUPPORTED" if isinstance(error, rt.EmulatorLimit) else "ERROR"
@@ -290,6 +293,11 @@ def _run(case, make_vm, plan):
             record("teardown", error)
         for notification in notifications:
             record("teardown", notification.error())
+    if vm.http is not None and not problems:
+        try:
+            vm.http.verify()
+        except HTTPMismatch as error:
+            record("http", error)
     try:
         vm.files.check_closed()
     except (rt.OneCError, rt.EmulatorLimit) as error:
@@ -350,6 +358,7 @@ def run_tests(source: str | Module | Linked | TestPlan, *, select: Callable[[Cas
               env_factory: Callable[[], rt.RuntimeEnv] = rt.RuntimeEnv,
               clock_factory: Callable[[], Clock] = Clock,
               files_factory: Callable[[], MemoryFiles] = MemoryFiles,
+              http: HTTPScenario | None = None,
               max_steps: int | None = DEFAULT_MAX_STEPS) -> Iterator[Result]:
     """Один байт-код на набор, отдельные окружение и ВМ для каждого запуска."""
     if isinstance(source, TestPlan) and select is not None:
@@ -357,7 +366,8 @@ def run_tests(source: str | Module | Linked | TestPlan, *, select: Callable[[Cas
     plan = source if isinstance(source, TestPlan) else plan_tests(source, select=select)
 
     def make_vm():
-        return VM(plan._program, env=env_factory(), clock=clock_factory(), files=files_factory(), max_steps=max_steps)
+        return VM(plan._program, env=env_factory(), clock=clock_factory(), files=files_factory(),
+                  http=http, max_steps=max_steps)
 
     for case in plan.selected:
         yield _run(case, make_vm, plan)
