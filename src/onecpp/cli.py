@@ -5,8 +5,9 @@
 
     onecpp bsl программа.1cpp [-o модуль.bsl] [--tabs] [--check] [--comments] [--context …]   транспиляция в код 1С
     onecpp bytecode программа.1cpp [-o листинг.txt]                 листинг байт-кода
-    onecpp run программа.1cpp [--engine vm|oscript] [--entry Метод] [--max-steps N] [--timeout С] [арг ...]
+    onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--timeout С] [арг ...]
     onecpp run каталог --entry Модуль.Метод [--max-steps N] [арг ...]
+    onecpp test файл.1cpp|модуль.bsl|каталог [-k ИМЯ] [--strict] [--fail-fast] [--max-steps N]
     onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
                                                                     проверки (common — общий модуль: без Перем и тела)
     onecpp check каталог [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] то же для конфигурации: <Имя>.1cpp —
@@ -33,7 +34,7 @@ check показывает и B005, B006 bslcheck по BSL транслятор�
 
 run выполняет программу в эмуляторе байт-кода (vm, по умолчанию) или в
 OneScript (oscript) — настоящей среде BSL с полной стандартной библиотекой.
-Эмулятор работает без предела шагов (вечный цикл — Ctrl+C); --max-steps N
+У run нет предела шагов по умолчанию, у test предел 2 млн на случай. --max-steps N
 останавливает его после N операций, OneScript --timeout С — через С секунд (по
 умолчанию 120). bsl --check проверяет результат через oscript -check (строже
 1С-предупреждений транспилятора: чтение неопределённой переменной — ошибка).
@@ -443,6 +444,76 @@ def _run_file(module, a) -> int:
     return 0
 
 
+def _vm_source(path: Path, source: str):
+    if path.suffix.lower() == ".bsl":
+        from .dynamic_bsl import parse_module
+
+        return parse_module(source)
+    return parse(source)
+
+
+def _test(path: Path, a) -> int:
+    from collections import Counter
+
+    from .linker import LinkError, link, module_files, read_modules
+    from .testing import run_tests
+    from .vm import DEFAULT_MAX_STEPS
+
+    files = {}
+    counts = Counter()
+    pattern = a.keyword.casefold()
+    code = 0
+    current = path
+
+    def parse_source(name, text):
+        nonlocal current
+        current = files[name]
+        return _vm_source(current, text)
+
+    try:
+        if path.is_dir():
+            files = module_files(path, suffixes=(".1cpp", ".bsl"))
+            if not files:
+                _error(f"{path}: нет модулей *.1cpp и *.bsl")
+                return 2
+            source = link(read_modules(path, files=files), vm_only=True, parse_source=parse_source)
+            current = path
+        elif path.suffix.lower() in (".1cpp", ".bsl"):
+            source = _vm_source(path, read_source(path))
+        else:
+            _error(f"{path}: укажите файл .1cpp, .bsl или каталог общих модулей")
+            return 2
+        results = run_tests(source, select=lambda c: pattern in c.title.casefold(),
+                            max_steps=a.max_steps or DEFAULT_MAX_STEPS)
+        for result in results:
+            status = result.status
+            counts[status] += 1
+            where = _where(files.get(result.module, path), result.line, result.col)
+            detail = f" — {result.message}" if result.message else ""
+            _print(f"{status} {where} {result.case.title} ({result.duration * 1000:.2f} мс){detail}")
+            if status != "PASS":
+                for message in result.messages:
+                    _print(f"  {message}")
+            if status in ("UNSUPPORTED", "TIMEOUT"):
+                code = 4
+            elif status in ("FAIL", "ERROR") or status == "SKIP" and a.strict:
+                code = code or 1
+            if a.fail_fast and code:
+                break
+    except CompileError as e:
+        file = files.get(e.module, path) if isinstance(e, LinkError) else path
+        _error(f"ERROR {_where(file, e.line, e.col)}: {e.message}")
+        return 2
+    except EmulatorLimit as e:
+        _error(f"UNSUPPORTED {_where(current, e.line)}: {e.message}")
+        return 4
+    if not counts:
+        _error(f"{path}: не найдено тестов Тест_*" + (f" по фильтру «{a.keyword}»" if pattern else ""))
+        return 2
+    _print(f"Всего {sum(counts.values())}. " + ", ".join(f"{key} {count}" for key, count in counts.items()))
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = _Parser(prog="onecpp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
@@ -462,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bc.add_argument("file")
     p_bc.add_argument("-o", "--output")
     p_run = sub.add_parser("run", help="выполнить в эмуляторе")
-    p_run.add_argument("file", help="программа .1cpp или каталог конфигурации из общих модулей <Имя>.1cpp (тогда "
+    p_run.add_argument("file", help="программа .1cpp, модуль .bsl (ВМ) или каталог общих модулей <Имя>.1cpp (тогда "
                                     "--entry Модуль.Метод)")
     p_run.add_argument("--engine", choices=["vm", "oscript"], default="vm",
                        help="vm — эмулятор байт-кода, oscript — OneScript")
@@ -479,6 +550,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--timeout", type=_positive_int, default=120,
                        help="OneScript: остановить через столько секунд (по умолчанию 120)")
     p_run.add_argument("args", nargs="*")
+    p_test = sub.add_parser("test", help="выполнить тесты в отдельных ВМ")
+    p_test.add_argument("file", help="файл .1cpp, .bsl или каталог общих модулей")
+    p_test.add_argument("-k", dest="keyword", default="", metavar="ИМЯ", help="часть имени теста без учёта регистра")
+    p_test.add_argument("--strict", action="store_true", help="считать пропущенный тест ошибкой")
+    p_test.add_argument("--fail-fast", action="store_true", help="остановиться на первой ошибке")
+    p_test.add_argument("--max-steps", type=_positive_int, help="лимит инструкций на один случай")
     p_chk = sub.add_parser("check", help="статический анализ: ошибки компиляции и предупреждения (onecpp.lint)")
     p_chk.add_argument("file", help="файл .1cpp или каталог конфигурации из общих модулей <Имя>.1cpp")
     p_chk.add_argument("--strict", action="store_true", help="есть предупреждения — код 1")
@@ -555,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
     common = a.command == "check" and a.module == "common"
     ctx = None
     try:
+        if a.command == "test":
+            return _test(Path(path), a)
         if a.command in ("check", "run") and Path(path).is_dir():
             if a.command == "run":
                 return _run_dir(Path(path), a)
@@ -562,6 +641,11 @@ def main(argv: list[str] | None = None) -> int:
                               extensions=a.metadata_extension, audit=a.audit, performance=a.performance,
                               queries=a.queries, query_style=a.query_style, style=a.style)
         source = read_source(path)
+        if a.command == "run":
+            if Path(path).suffix.lower() == ".bsl" and a.engine != "vm":
+                _error(f"{path}: прямое исполнение BSL доступно только в ВМ")
+                return 2
+            return _run_file(_vm_source(Path(path), source), a)
         module = parse(source)
         form = None
         if a.command in ("check", "bsl"):
@@ -628,8 +712,6 @@ def main(argv: list[str] | None = None) -> int:
             _print(f"{path}: ошибок нет, предупреждений {warnings}" if warnings else f"{path}: ошибок и предупреждений нет")
             if a.strict and warnings:
                 return 1
-        elif a.command == "run":
-            return _run_file(module, a)
     except CompileError as e:
         _error(f"{_where(path, e.line, e.col)}: {e.message}")
         return 2

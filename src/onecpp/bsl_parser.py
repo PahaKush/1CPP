@@ -398,6 +398,7 @@ class Handler(Node):
 @dataclass
 class Pre(Node):
     text: str
+    col: int = field(default=1, kw_only=True, compare=False, repr=False)
 
 
 @dataclass
@@ -419,6 +420,7 @@ class Param:
 @dataclass
 class MethodDecl(Node):
     name: str
+    col: int = field(default=1, kw_only=True, compare=False, repr=False)
     is_func: bool
     params: list
     export: bool
@@ -527,7 +529,7 @@ class Parser:
         while self.cur().kind != "eof":
             t = self.cur()
             if t.kind == "pre":
-                items.append(Pre(t.text, line=t.line, end=t.end))
+                items.append(Pre(t.text, line=t.line, end=t.end, col=t.col))
                 self.eat()
             elif t.kind == "dir":
                 dirs.append((t.text, t.line))
@@ -615,7 +617,7 @@ class Parser:
         # строка заголовка, а не первой директивы: директивы печатаются по своим строкам, а комментарии между ними и
         # заголовком и перенос перед первым параметром Printer.method считает от строки заголовка
         return MethodDecl(name.text, is_func, params, export, body, is_async, list(dirs), header_end,
-                          line=start.line, end=end.line, name_position=(name.line, name.col))
+                          line=start.line, col=start.col, end=end.line, name_position=(name.line, name.col))
 
     def default_value(self) -> Node:
         sign = self.eat() if self.is_op("-") or self.is_op("+") else None
@@ -660,7 +662,7 @@ class Parser:
             if t.kind == "pre":
                 word = re.match(r"#\s*(\w*)", t.text).group(1).lower()
                 branches += 1 if word in ("если", "if") else -1 if word in ("конецесли", "endif") and branches else 0
-                stmts.append(Pre(t.text, line=t.line, end=t.end))
+                stmts.append(Pre(t.text, line=t.line, end=t.end, col=t.col))
                 self.eat()
                 continue
             if self.is_kw("var"):

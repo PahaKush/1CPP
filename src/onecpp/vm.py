@@ -19,6 +19,11 @@ from .runtime_base import VMError
 from .scheduler import Notification, PendingTask, Scheduler
 
 MAX_DEPTH = 1000
+DEFAULT_MAX_STEPS = 2_000_000
+
+
+class StepLimit(rt.EmulatorLimit):
+    """Исчерпан бюджет инструкций текущей ВМ."""
 
 
 class Cell:
@@ -125,7 +130,7 @@ class Continuation:
 
 
 class VM:
-    def __init__(self, program: Program, max_steps: int | None = 2_000_000, *, env: rt.RuntimeEnv | None = None,
+    def __init__(self, program: Program, max_steps: int | None = DEFAULT_MAX_STEPS, *, env: rt.RuntimeEnv | None = None,
                  on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
         """max_steps ограничивает число операций. None снимает ограничение."""
         self.p = program
@@ -465,7 +470,7 @@ class VM:
             if self.steps > self._step_cap:
                 # Предел эмулятора, а не нарушение модели (VMError, код 3 у onecpp run): честный цикл
                 # в 300 000 итераций — не поломка байт-кода
-                raise rt.EmulatorLimit(
+                raise StepLimit(
                     f"превышен лимит шагов ({self.max_steps}) — похоже на бесконечный цикл",
                     self.frames[-1].line if self.frames else 0,
                 )

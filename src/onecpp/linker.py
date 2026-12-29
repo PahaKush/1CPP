@@ -197,7 +197,8 @@ def _check_module_name(name: str) -> None:
 
 
 def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = False,
-         context_for: Callable[[str, Module], ModuleContext | None] | None = None) -> Linked:
+         context_for: Callable[[str, Module], ModuleContext | None] | None = None,
+         parse_source: Callable[[str, str], Module] | None = None) -> Linked:
     """{имя общего модуля: исходник 1C++} -> склеенный модуль. Ошибка — LinkError с именем модуля.
     for_check — статический анализ по видам компиляции вызова, независимо от символов VM и OneScript.
     vm_only — исполнение только в эмуляторе, с обычными ошибками вызова недоступного метода.
@@ -217,7 +218,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
     variants: dict[str, dict[str, list[FuncDecl]]] = {}  # и варианты метода из веток #Если
     for name in names:
         try:
-            module = parse(sources[name])
+            module = parse_source(name, sources[name]) if parse_source else parse(sources[name])
             ctx = context_for(name, module) if for_check and context_for is not None else None
             if ctx is None or ctx.kind in ("", "Common"):
                 _check_module_name(name)
@@ -411,12 +412,12 @@ class ModuleDiagnostic:
     message: str
 
 
-def module_files(path: str | Path) -> dict[str, Path]:
+def module_files(path: str | Path, *, suffixes=(".1cpp",)) -> dict[str, Path]:
     """Реальные пути модулей без вложенных каталогов. Имена в 1С не различают регистр."""
     paths = {}
     seen = {}
     for file in sorted(Path(path).iterdir()):
-        if file.suffix.lower() != ".1cpp" or not file.is_file():
+        if file.suffix.lower() not in suffixes or not file.is_file():
             continue
         key = file.stem.lower()
         if key in seen:
