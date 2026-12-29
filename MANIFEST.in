@@ -1,0 +1,7 @@
+include CHANGELOG.md
+include docs/analysis.md
+include docs/api.md
+include docs/cli.md
+include docs/language.md
+include docs/project.md
+include docs/vm.md
