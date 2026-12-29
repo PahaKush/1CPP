@@ -258,6 +258,7 @@ class New(Node):
     type_name: str | None  # None — Новый(Тип, Параметры)
     args: list | None  # None — без скобок: Новый Массив
     lp: int = 0
+    name_position: tuple[int, int] = field(default=(0, 0), kw_only=True, compare=False, repr=False)
 
 
 @dataclass
@@ -982,13 +983,14 @@ class Parser:
             if self.is_op("("):
                 lp = self.cur().line
                 args = self.args(dynamic_new=True)
-                return New(None, args, lp, line=t.line, end=self.prev().line)
+                return New(None, args, lp, line=t.line, end=self.prev().line, name_position=(t.line, t.col))
             tname = self.type_name()
+            pos = tname.line, tname.col
             if self.is_op("("):
                 lp = self.cur().line
                 args = self.args()
-                return New(tname.text, args, lp, line=t.line, end=self.prev().line)
-            return New(tname.text, None, line=t.line, end=tname.line)
+                return New(tname.text, args, lp, line=t.line, end=self.prev().line, name_position=pos)
+            return New(tname.text, None, line=t.line, end=tname.line, name_position=pos)
         if self.is_op("?"):
             self.eat()
             self.expect_op("(")

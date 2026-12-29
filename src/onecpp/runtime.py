@@ -25,6 +25,7 @@ from decimal import (  # noqa: F401 — границы Decimal доступны 
 from io import StringIO
 from itertools import repeat
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 from typing import NamedTuple as NamedTuple
 
 from .collation import COLLATION_ORDER as COLLATION_ORDER
@@ -239,6 +240,7 @@ class PlatformObject:
     (props). TYPE — имя типа в TYPES."""
 
     TYPE = ""
+    TYPE_VALUE: TypeValue | None = None
 
     def get_prop(self, name: str):
         raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
@@ -438,6 +440,12 @@ def map_key(v):
 # ---------- типы и представления ----------
 
 
+_VALUE_TYPES = {
+    Array: "Массив", Structure: "Структура", Map: "Соответствие", Promise: "Обещание",
+    KeyValue: "КлючИЗначение", ErrorInfo: "ИнформацияОбОшибке", TypeValue: "Тип",
+}
+
+
 def type_name(v) -> str:
     if v is None:
         return "Неопределено"
@@ -457,14 +465,13 @@ def type_name(v) -> str:
         return v.enum
     if isinstance(v, PlatformObject):
         return v.TYPE
-    return {
-        Array: "Массив", Structure: "Структура", Map: "Соответствие", Promise: "Обещание",
-        KeyValue: "КлючИЗначение", ErrorInfo: "ИнформацияОбОшибке", TypeValue: "Тип",
-    }.get(type(v), type(v).__name__)
+    return _VALUE_TYPES.get(type(v), type(v).__name__)
 
 
 def type_of(v) -> TypeValue:
     """ТипЗнч(Х)."""
+    if isinstance(v, PlatformObject) and v.TYPE_VALUE is not None:
+        return v.TYPE_VALUE
     if isinstance(v, GlobalObject):
         return v.type  # один на объект: ТипЗнч(Символы) = ТипЗнч(Символы)
     name = type_name(v)
@@ -474,6 +481,10 @@ def type_of(v) -> TypeValue:
 def type_name_like(text: str) -> bool:
     """Похоже ли на имя типа («Вид.Имя» из букв, цифр и «_»): иное Тип() не разбирает — «Тип не определен» и в 1С."""
     return _TYPE_NAME_RE.fullmatch(text) is not None
+
+
+if TYPE_CHECKING:
+    from .external import ExternalType
 
 
 @dataclass(frozen=True)
@@ -487,6 +498,8 @@ class RuntimeEnv:
     absent_types: frozenset[str] = frozenset()
     absent_functions: frozenset[str] = frozenset()
     metadata_types: Mapping[str, frozenset[str]] = field(default_factory=dict, repr=False, hash=False)
+    services: tuple[ExternalType, ...] = ()
+    service_types: Mapping[str, ExternalType] = field(init=False, repr=False, compare=False)
 
     @classmethod
     def from_dump(cls, path, *, extensions=(), **options) -> RuntimeEnv:
@@ -524,6 +537,13 @@ class RuntimeEnv:
             object.__setattr__(self, option, frozenset(names))
         if conflict := self.absent_types.intersection(TYPES_BY_NAME):
             raise ValueError(f"Эмулятор уже поддерживает тип {min(conflict)}")
+        object.__setattr__(self, "services", tuple(self.services))
+        index = {}
+        if self.services:
+            from .external import service_index
+
+            index = service_index(self.services, self.absent_types)
+        object.__setattr__(self, "service_types", MappingProxyType(index))
         for name in self.absent_functions:
             if name in BUILTIN_NAMES:
                 raise ValueError(f"Встроенная функция {name} не может отсутствовать")
@@ -539,6 +559,8 @@ def type_by_name(name) -> TypeValue:
     found = TYPES_BY_NAME.get(text.lower())
     if found is not None:
         return found
+    if service := _environment.get().service_types.get(text.lower()):
+        return service.type_value
     if not text:
         raise OneCError("Тип не определен")
     if text.lower() in ("да", "нет") or not type_name_like(text) or _environment.get().missing_type(text.lower()):
@@ -598,6 +620,68 @@ def from_utf16(s: str) -> str:
     if not _SURROGATE.search(s):
         return s
     return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+def _python_scalar(v):
+    if type(v) is str:
+        return to_utf16(v)
+    if v is None or v is NULL or type(v) is bool:
+        return v
+    if type(v) is int:
+        # Нижняя граница числа цифр по длине в битах. Отсекаем большие int до перевода в Decimal.
+        digits = max(0, v.bit_length() - 1) * 30102 // 100000 + 1
+        check_decimal_digits(digits, "Целый аргумент Python")
+        return bounded_decimal(Decimal(v), "Целый аргумент Python")
+    if type(v) in (float, Decimal):
+        number = v if isinstance(v, Decimal) else Decimal(str(v))
+        if not number.is_finite():
+            raise ValueError(f"в 1С нет числа {v}: бесконечность и NaN аргументом не передать")
+        return bounded_decimal(number, "Числовой аргумент Python")
+    if type(v) is _dt.datetime:
+        if v.tzinfo is not None or v.microsecond:
+            raise ValueError("Дата Python должна быть без часового пояса, с точностью до секунды")
+        return v
+    if type(v) in _VALUE_TYPES or isinstance(v, (PlatformObject, GlobalObject, EnumValue)):
+        return v
+    raise ValueError(f"Неподдерживаемый тип значения Python: {type(v).__name__}")
+
+
+def vm_arguments(values):
+    """Один набор аргументов разделяет ссылки. Цикл возникает лишь при возврате к предку."""
+    converted = Array()
+    stack = [(None, iter(values), converted)]
+    arrays = {}
+    work = 0
+    while stack:
+        key, items, target = stack[-1]
+        for item in items:
+            if type(item) not in (list, tuple):
+                target.items.append(_python_scalar(item))
+                continue
+            child = id(item) if type(item) is list else None
+            if child in arrays:
+                if arrays[child] is None:
+                    raise ValueError("В массиве Python обнаружен цикл")
+                target.items.append(arrays[child])
+                continue
+            work += 1 + len(item)
+            check_collection_work(work, "Массивы Python")
+            if child is not None:
+                arrays[child] = None
+            array = Array()
+            target.items.append(array)
+            stack.append((child, iter(item), array))
+            break
+        else:
+            stack.pop()
+            if key is not None:
+                arrays[key] = target
+    return converted.items
+
+
+def to_vm(v):
+    """Значение Python для вызова ВМ или внешнего ответа."""
+    return vm_arguments((v,))[0] if type(v) in (list, tuple) else _python_scalar(v)
 
 
 def serialize(v) -> str:
@@ -994,6 +1078,15 @@ def structure_key_error(context: str) -> OneCError:
     return OneCError(f"Ошибка при вызове метода контекста ({context})")
 
 
+def check_method_args(name, args, as_func, low, high, is_func):
+    if len(args) < low:
+        raise OneCError("Недостаточно фактических параметров")
+    if len(args) > high:
+        raise OneCError("Слишком много фактических параметров")
+    if as_func and not is_func:
+        raise OneCError(f"Обращение к процедуре объекта как к функции ({name})")
+
+
 def call_method(obj, name: str, args: list, as_func: bool = True):
     if isinstance(obj, PlatformObject):
         return obj.call(name, args, as_func)
@@ -1011,13 +1104,7 @@ def call_method(obj, name: str, args: list, as_func: bool = True):
         raise not_object(name)
     if key not in table:
         raise OneCError(f"Метод объекта не обнаружен ({name})", cause=None)
-    low, high, is_func = table[key]
-    if len(args) < low:
-        raise OneCError("Недостаточно фактических параметров")
-    if len(args) > high:
-        raise OneCError("Слишком много фактических параметров")
-    if as_func and not is_func:
-        raise OneCError(f"Обращение к процедуре объекта как к функции ({name})")
+    check_method_args(name, args, as_func, *table[key])
     a = args + [None] * 2
     if isinstance(obj, Array):
         items = obj.items
@@ -1128,6 +1215,8 @@ def new_object(type_name_: str, args: list, *, dynamic: bool = False):
     from .values import CONSTRUCTORS, copy_from_fixed
 
     key = type_name_.lower()
+    if service := _environment.get().service_types.get(key):
+        return service.create(args)
     key = TYPE_ALIASES.get(key, key)
     if key in CONSTRUCTORS:
         return CONSTRUCTORS[key](args)

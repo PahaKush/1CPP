@@ -193,7 +193,18 @@ def _literal_type(value):
     return None
 
 
-def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None, pre: tuple[PreprocLine, ...] = ()
+def _service_constructor(node):
+    if node.type_name:
+        return node.type_name, len(node.args or ())
+    arg = node.args[0]
+    if isinstance(arg, bsl_parser.Call) and arg.name.lower() in ("тип", "type") and len(arg.args) == 1:
+        arg = arg.args[0]
+    if isinstance(arg, bsl_parser.Lit) and arg.kind == "str":
+        return arg.text, 0 if len(node.args) == 1 else None
+    return "", None
+
+
+def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, services, config=None, pre: tuple[PreprocLine, ...] = ()
                   ) -> list[Diagnostic]:
     """B018 по AST BSL. Для локальных значений нужен тип в точке чтения.
     У реквизита тип может задать сама схема."""
@@ -202,7 +213,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
     # слева от «=» и перед точкой, область и правую часть проверим на дереве.
     receivers = {t.low for t, dot in pairwise(toks) if dot.text == "." and t.kind == "ident"}
     candidates = [t.line for t, name in pairwise(toks)
-                  if t.low in ("новый", "new") and name.low in type_names or t.low in ("типзнч", "typeof")
+                  if t.low in ("новый", "new") and (services or name.low in type_names) or t.low in ("типзнч", "typeof")
                   or name.text == "=" and t.low in receivers]
     qualified = config is not None and config.common_result is not None and not pre
     if qualified:
@@ -275,6 +286,14 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
             # В справочнике экспорта известны только виды полной проверки конфигурации.
             checked = "".join(k for k in active if k in config.modes)
             external = metadata_results(body, nodes, config, symbols, checked, bindings)
+        if services:
+            for n in nodes:
+                if isinstance(n, bsl_parser.New):
+                    name, count = _service_constructor(n)
+                    if service := services.get(name.lower()):
+                        external[id(n)] = service.name
+                        if message := service.constructor_error(count):
+                            out.append(Diagnostic(*n.name_position, "B021", message))
 
         def assigned_type(expr, state, active=active, external=external):
             return _literal_type(expr) or member_type(expr, state, returns, active, external)
@@ -317,7 +336,8 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
             if t in ("Число", "Строка", "Булево", "Дата"):
                 add(n, f"Значение не является значением объектного типа ({n.name}): здесь {t}")
                 continue
-            info = platform_members().get(t or "")
+            service = services.get(t.lower()) if t and services else None
+            info = service.members if service else platform_members().get(t or "")
             if isinstance(n, bsl_parser.Method):
                 if info is None:
                     continue

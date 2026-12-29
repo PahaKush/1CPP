@@ -40,7 +40,8 @@ _WORD = re.compile(r"\w*")
 
 def lint(module, info: bool = False, extern=frozenset(), context: ModuleContext | None = None,
          form: bool | None = None, *, audit: bool = False, performance: bool = False,
-         queries: bool = False, query_style: bool = False, linked_contexts=None, style: bool = False) -> list[Diagnostic]:
+         queries: bool = False, query_style: bool = False, linked_contexts=None, style: bool = False,
+         env=None) -> list[Diagnostic]:
     """Предупреждения анализатора. info включает I4xx, style — W5xx, audit — W6xx и уточнение типов,
     performance — W7xx, queries — W8xx, query_style — W8xx и W9xx. module — дерево (Module, плоский список
     parse_program()) или подготовленный модуль (semantic.prepare). Ошибки компиляции — исключением CompileError, как у
@@ -53,7 +54,7 @@ def lint(module, info: bool = False, extern=frozenset(), context: ModuleContext 
     prepared = prepare(module, context, extern=extern, form=form)
     try:
         a = Analyzer(prepared.module, prepared.extern, prepared.context, prepared.form,
-                     audit=audit, performance=performance, linked_contexts=linked_contexts)
+                     audit=audit, performance=performance, linked_contexts=linked_contexts, env=env)
         a.run()
         if queries or query_style:
             a.diags.extend(query_warnings(prepared, query_style))
@@ -101,7 +102,7 @@ def _source_positions(module: Module, source_map: list[int]):
 
 
 def platform_rules(module, source: str | None = None, context=None, transpiled=None,
-                   extern=frozenset()) -> list[Diagnostic]:
+                   extern=frozenset(), *, env=None) -> list[Diagnostic]:
     """B005 (метода, свойства, перечисления, типа нет в контексте: ПоказатьВопрос в &НаСервере fn) и B006 (опечатка в
     функции или типе платформы: СтрДлинна, Новый Масив) — bslcheck по BSL транслятора, в строках 1C++ (карта строк
     транслятора; строки служебных функций пропускаются). Контекст — только явный context (server, client, extconn,
@@ -136,7 +137,7 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
     bsl_lines = normalize_newlines(bsl).split("\n")
     source_lines = normalize_newlines(source).split("\n") if source is not None else []
     out = []
-    for d in check(bsl, kind=kind, extern={n.lower() for n in extern}):
+    for d in check(bsl, kind=kind, extern={n.lower() for n in extern}, env=env):
         if (d.code == "B005" and d.kind in ("p", "e") and config
                 and (d.name.lower() in THIS_OBJECT
                      or kind.directives and (d.name.lower() in FORM_CONTEXT_VALUES or d.name.lower() in ABSENT_VALUES)

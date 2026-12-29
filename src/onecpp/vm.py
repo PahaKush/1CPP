@@ -9,12 +9,12 @@ import math
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from decimal import Decimal
 
 from . import runtime as rt
 from .bytecode import ExpressionCode, MethodInfo, Program, compile_expression
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .platform_data import global_write_error
+from .runtime import to_vm as to_vm
 from .runtime_base import VMError
 from .scheduler import Notification, PendingTask, Scheduler
 
@@ -124,27 +124,6 @@ class Continuation:
     errors: list[rt.ErrorInfo]
 
 
-def to_vm(v):
-    """Преобразует аргумент Python в значение эмулятора."""
-    if isinstance(v, str):
-        return rt.to_utf16(v)
-    if isinstance(v, bool) or v is None:
-        return v
-    if isinstance(v, int):
-        # Нижняя граница числа цифр по длине в битах. Отсекаем большие int до перевода в Decimal.
-        digits = max(0, v.bit_length() - 1) * 30102 // 100000 + 1
-        rt.check_decimal_digits(digits, "Целый аргумент Python")
-        return rt.bounded_decimal(Decimal(v), "Целый аргумент Python")
-    if isinstance(v, (float, Decimal)):
-        number = v if isinstance(v, Decimal) else Decimal(str(v))
-        if not number.is_finite():
-            raise ValueError(f"в 1С нет числа {v}: бесконечность и NaN аргументом не передать")
-        return rt.bounded_decimal(number, "Числовой аргумент Python")
-    if isinstance(v, (list, tuple)):
-        return rt.Array([to_vm(x) for x in v])
-    return v
-
-
 class VM:
     def __init__(self, program: Program, max_steps: int | None = 2_000_000, *, env: rt.RuntimeEnv | None = None,
                  on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
@@ -169,6 +148,7 @@ class VM:
         self.on_async_error = on_async_error
         self._queue = Scheduler()
         self._running = False
+        self._adapter_active = False
 
     @property
     def current_error(self) -> rt.ErrorInfo | None:
@@ -321,7 +301,7 @@ class VM:
             raise rt.OneCError(f"Слишком много фактических параметров в вызове {m.name}")
         if len(args) < m.required:
             raise rt.OneCError(f"Недостаточно фактических параметров в вызове {m.name}")
-        cells = [Cell(to_vm(a)) for a in args]
+        cells = [Cell(a) for a in rt.vm_arguments(args)]
         with self._execution(event=event):
             pc = self.enter(idx, cells, m.is_func, -1)
             self._execute(pc)
@@ -421,6 +401,12 @@ class VM:
     def pending_tasks(self) -> tuple[PendingTask, ...]:
         """Снимок готовых записей в порядке очереди и ожидающих в порядке подписки."""
         return self._queue.pending_tasks()
+
+    def cancel_pending(self) -> None:
+        """Прервать сеанс событий и закрыть приём ответов на его обещания."""
+        if self._running:
+            raise RuntimeError("ВМ уже выполняет код")
+        self._queue.reset()
 
     def _run_turn(self) -> rt.ErrorInfo | None:
         first_error = None

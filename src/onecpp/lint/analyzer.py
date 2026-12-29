@@ -39,7 +39,8 @@ from .types import Types
 
 class Analyzer(Effects, Types, RuntimeRules, LogicRules):
     def __init__(self, module: Module, extern=frozenset(), context: ModuleContext | None = None,
-                 form: bool | None = None, *, audit: bool = False, performance: bool = False, linked_contexts=None):
+                 form: bool | None = None, *, audit: bool = False, performance: bool = False, linked_contexts=None,
+                 env=None):
         self.performance = performance
         self.audit = audit
         self.source_module = module  # для разрешения вызовов важен исходный порядок методов команды
@@ -90,6 +91,9 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
         self._pending_types: dict[int, tuple[dict[str, str], set[str], set[str]]] = {}
         self.result_types: dict[int, str] = {}
         self.external_types: dict[int, str] = {}
+        self.services = env.service_types if env else {}
+        if self.services:
+            self.service_constructors()
         if audit:
             self.infer_external_results()
             self.infer_results()

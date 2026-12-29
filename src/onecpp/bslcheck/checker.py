@@ -299,7 +299,7 @@ def _aggregate(out: list[Diagnostic], module: ModuleKind) -> list[Diagnostic]:
 
 def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = None,
           extern=frozenset(), *, config: ModuleContext | None = None,
-          queries: bool = False, query_style: bool = False) -> list[Diagnostic]:
+          queries: bool = False, query_style: bool = False, env=None) -> list[Diagnostic]:
     """extern — имена глобального контекста конфигурации (нижний регистр): для B005 и B006 — как свои."""
     if kind is None:
         known = config is not None and (config.kind or config.confirmed_form)
@@ -330,11 +330,12 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
                    if any(c in norm for c in WORD_BLANKS) else None)
 
     reports = _MethodReports()
+    services = env.service_types if env else {}
     unknown = _preproc_diagnostics(marks.conditions) + control
     unknown.extend(Diagnostic(e.line, e.col, "B024", e.message) for e in marks.condition_errors)
 
     def view_diagnostics(stream, modes, syntax, branches=()):
-        members = _member_rules(stream, kind, modes, config=config, pre=branches)
+        members = _member_rules(stream, kind, modes, config=config, pre=branches, services=services)
         if members:
             # B004 указывает на точку, B018 — на имя за ней. Соседние обращения независимы.
             invalid = {(d.line, d.col) for d in syntax if d.code == "B004"}
@@ -354,7 +355,7 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
             size = len(sl.toks)
             masks = [sl.modes] * size
             syntax, remote = _check_tokens(sl.toks, kind, extern, norm, line_starts, sl.modes, masks, masks, {},
-                                           reports, remote=remote)
+                                           reports, remote=remote, services=services)
             out.extend(syntax)
             out.extend(view_diagnostics(sl.toks, sl.modes, syntax))
         if server_sides is not None:
@@ -362,7 +363,8 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
         out.extend(reports.diagnostics(out, kind.command))
         return _aggregate(out, kind)
 
-    out, _ = _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports)
+    out, _ = _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports,
+                           services=services)
     if pre_at:
         for sl in possible_views(raw_toks, marks, module_views):
             branch_lines = tuple((bisect.bisect_left(sl.orig_indices, i), text, line, col)
@@ -881,8 +883,8 @@ def _annotation_issues(t: Tok) -> list[Diagnostic]:
     return errors
 
 
-def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports, *, remote=None
-                  ) -> tuple[list[Diagnostic], dict[tuple[str, str], _LocalMethod | None]]:
+def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports, *,
+                  services, remote=None) -> tuple[list[Diagnostic], dict[tuple[str, str], _LocalMethod | None]]:
     n = len(toks)
     facts = _collect_facts(toks, kind, module_views, views, certain, pre_at, reports)
     if remote is not None:
@@ -988,11 +990,11 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
                         add(t, "B004", f"«{t.text}» сразу после «Новый {toks[j].text}» — 1С не компилирует; сначала "
                                        "присвоить значение переменной")
         if t.kind == "ident" and t.low not in KEYWORDS and not facts.name_pos[i] and not after_dot:
-            _platform_rule(add, toks, i, kind, extern, facts, reports)
+            _platform_rule(add, toks, i, kind, extern, facts, reports, services)
     return out, facts.remote
 
 
-def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
+def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports, services):
     """B005, B006 и B017 для имени глобального контекста."""
     t = toks[i]
     ctx_data = platform_context()
@@ -1001,7 +1003,7 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
         info = ctx_data.types.get(t.low)
         if info is not None:
             _context_rule(add, t, where, info[1], "t")
-        elif facts.declaration_modes[i] != "":
+        elif facts.declaration_modes[i] != "" and t.low not in services:
             near = _nearest(t.low, "t")
             if near:
                 add(t, "B006", f"типа «{t.text}» в платформе нет (1С: «Тип не определен ({t.text})»); может быть, "
@@ -1281,5 +1283,5 @@ def _check_signature(add, t, sig, statement, count, branches):
 
 
 def check_file(path: str | Path, kind: ModuleKind | None = None, *, config: ModuleContext | None = None,
-               queries: bool = False, query_style: bool = False) -> list[Diagnostic]:
-    return check(read_source(path), path, kind, config=config, queries=queries, query_style=query_style)
+               queries: bool = False, query_style: bool = False, env=None) -> list[Diagnostic]:
+    return check(read_source(path), path, kind, config=config, queries=queries, query_style=query_style, env=env)

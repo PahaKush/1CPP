@@ -227,6 +227,26 @@ class Types:
 
     # ----- W201–W204 по выведенным типам -----
 
+    def service_constructors(self):
+        for scope in self.scopes():
+            for n in scope.nodes:
+                if isinstance(n, NewObj):
+                    name, count = n.type_name, len(n.args)
+                elif isinstance(n, NewDynamic):
+                    arg = _type_name_arg(n.args[0]) if isinstance(n.args[0], FuncCall) else _type_name_arg(n)
+                    if arg is None:
+                        continue
+                    name = arg.value
+                    count = 0 if len(n.args) == 1 else None
+                    if len(n.args) == 2 and isinstance(n.args[1], ArrayLit):
+                        count = len(n.args[1].elements)
+                else:
+                    continue
+                if service := self.services.get(name.lower()):
+                    self.external_types[id(n)] = service.name
+                    if message := service.constructor_error(count):
+                        self.add("W202", n, message)
+
     def infer_external_results(self):
         """Тип результата экспортной функции из выгрузки. Связанные исходники имеют приоритет."""
         linked = {name.lower() for name in self.linked_contexts or ()}
@@ -464,11 +484,14 @@ class Types:
                 self.format_string_rules(n, type_of)
             if isinstance(n, MethodCall):
                 t = type_of(n.obj)
-                table = platform_method_table(t)
+                service = self.services.get(t.lower()) if t and self.services else None
+                table = service.members.methods if service else platform_method_table(t)
                 if table is not None:
-                    key = rt.METHOD_ALIASES.get(n.method.lower(), n.method.lower())
+                    key = n.method.lower()
+                    if not service:
+                        key = rt.METHOD_ALIASES.get(key, key)
                     if key not in table:
-                        if platform_members()[t].methods_complete:
+                        if service or platform_members()[t].methods_complete:
                             self.add("W201", n, f"Метод объекта не обнаружен ({n.method}): у значения типа {t} такого метода нет")
                         continue
                     low, high, is_func = table[key][-3:]
@@ -480,6 +503,8 @@ class Types:
                         self.add("W202", n, f"Недостаточно фактических параметров ({n.method})")
                     if not is_func and id(n) not in statements:
                         self.add("W203", n, f"Обращение к процедуре объекта как к функции ({n.method})")
+                    if service:
+                        continue
                     if id(n) in statements and id(n) not in guarded and (key in UNUSED_RESULT_METHODS.get(t, ()) or (
                             t in ("Структура", "ФиксированнаяСтруктура") and key == "свойство" and len(n.args) == 1)):
                         self.add("W316", n, f"результат {n.method}(…) не используется: метод только читает {t} — "
@@ -492,7 +517,8 @@ class Types:
                 if t in NON_OBJECTS:
                     self.add("W201", n, f"Значение не является значением объектного типа ({n.prop}): здесь {t}")
                 else:
-                    info = platform_members().get(t or "")
+                    service = self.services.get(t.lower()) if t and self.services else None
+                    info = service.members if service else platform_members().get(t or "")
                     if info is not None and info.missing_property(n.prop):
                         self.add("W201", n, f"Поле объекта не обнаружено ({n.prop}): у значения типа {t} такого "
                                             "свойства нет")
