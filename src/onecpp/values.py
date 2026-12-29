@@ -47,6 +47,7 @@ from .runtime import (
     type_by_name,
     type_name,
     type_of,
+    utf16_length,
     valid_key,
 )
 
@@ -365,6 +366,7 @@ _BASE64_PREFIX = re.compile(r"[a-zA-Z0-9+/=\r\n]*")
 def base64_value(value, *, xml: bool = False):
     if not isinstance(value, str):
         return None
+    check_length(utf16_length(value), "строка XMLЗначение" if xml else "строка Base64Значение")
     if xml:
         text = value.translate(str.maketrans("", "", " \t\r\n"))
     else:

@@ -920,43 +920,53 @@ def not_object(name: str) -> OneCError:
     return OneCError(f"Значение не является значением объектного типа ({name})", cause=None)
 
 
-# Для имени модуля и исходной строки нужен модуль 1С. Причины известны лишь для части ошибок.
-# В паре имён английское идёт последним для выбора в ЗаполнитьЗначенияСвойств.
-ERROR_INFO_FIELDS = {
-    "описание": "description", "description": "description",
-    "номерстроки": "line", "linenumber": "line",
-    "код": "code", "code": "code",
-    "дополнительнаяинформация": "details", "additionalinformation": "details",
-    "причина": "cause", "cause": "cause",
-    "имямодуля": "module_name", "modulename": "module_name",
-    "исходнаястрока": "source_line", "sourceline": "source_line",
-}
+def _readonly_fields(*fields: tuple[str, str, str]) -> dict[str, tuple[str, str]]:
+    # Английское имя идёт последним для выбора в ЗаполнитьЗначенияСвойств.
+    return {name.lower(): (ru, attr) for ru, en, attr in fields for name in (ru, en)}
+
+
+KEY_VALUE_FIELDS = _readonly_fields(("Ключ", "Key", "key"), ("Значение", "Value", "value"))
+ERROR_INFO_FIELDS = _readonly_fields(
+    ("Описание", "Description", "description"),
+    ("НомерСтроки", "LineNumber", "line"),
+    ("Код", "Code", "code"),
+    ("ДополнительнаяИнформация", "AdditionalInformation", "details"),
+    ("Причина", "Cause", "cause"),
+    ("ИмяМодуля", "ModuleName", "module_name"),
+    ("ИсходнаяСтрока", "SourceLine", "source_line"),
+)
+
+
+def _readonly_field(obj: KeyValue | ErrorInfo, name: str) -> tuple[str, str]:
+    fields = KEY_VALUE_FIELDS if isinstance(obj, KeyValue) else ERROR_INFO_FIELDS
+    field = fields.get(name.lower())
+    if field is None:
+        raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
+    return field
 
 
 def get_prop(obj, name: str):
-    key = name.lower()
     if isinstance(obj, PlatformObject):
         return obj.get_prop(name)
     if isinstance(obj, Structure):
+        key = name.lower()
         if key not in obj.data:
             raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
         return obj.data[key][1]
-    if isinstance(obj, KeyValue) and key in ("ключ", "key"):
-        return obj.key
-    if isinstance(obj, KeyValue) and key in ("значение", "value"):
-        return obj.value
-    if isinstance(obj, ErrorInfo) and key in ERROR_INFO_FIELDS:
-        field = ERROR_INFO_FIELDS[key]
+    if isinstance(obj, (KeyValue, ErrorInfo)):
+        _, field = _readonly_field(obj, name)
+        # Для имени модуля и исходной строки нужен модуль 1С. Причины известны лишь для части ошибок.
         value = getattr(obj, field, _UNKNOWN_CAUSE)
         if value is not _UNKNOWN_CAUSE:
             return Decimal(value) if field == "line" else value
         raise EmulatorLimit(f"свойства {name} у ИнформацииОбОшибке эмулятор не знает (в 1С оно есть) — запустите "
                             f"программу в 1С или в OneScript")
     if isinstance(obj, GlobalObject):
+        key = name.lower()
         if key not in obj.fields:
             raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
         return obj.fields[key]
-    if isinstance(obj, (Array, Map, KeyValue, ErrorInfo)):
+    if isinstance(obj, (Array, Map)):
         raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
     raise not_object(name)
 
@@ -970,9 +980,12 @@ def set_prop(obj, name: str, value) -> None:
             raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
         obj.data[name.lower()][1] = value
         return
+    if isinstance(obj, (KeyValue, ErrorInfo)):
+        spelling, _ = _readonly_field(obj, name)
+        raise OneCError(f"Поле объекта недоступно для записи ({spelling})", cause=None)
     if isinstance(obj, GlobalObject) and name.lower() in obj.fields:
         raise OneCError(f"Поле объекта недоступно для записи ({obj.spelling[name.lower()]})")
-    if isinstance(obj, (Array, Map, KeyValue, ErrorInfo, GlobalObject)):
+    if isinstance(obj, (Array, Map, GlobalObject)):
         raise OneCError(f"Поле объекта не обнаружено ({name})", cause=None)
     raise not_object(name)
 
@@ -981,13 +994,21 @@ def check_prop(obj, name: str) -> None:
     """Есть ли поле — ошибка обращения сразу, значение берёт get_prop, когда его снимает операция."""
     if isinstance(obj, PlatformObject):
         obj.check_prop(name)
+    elif isinstance(obj, (KeyValue, ErrorInfo)):
+        _readonly_field(obj, name)
     else:
         get_prop(obj, name)
+
+
+def _property_index(obj, key) -> bool:
+    return isinstance(key, str) and isinstance(obj, (Structure, GlobalObject, KeyValue, ErrorInfo))
 
 
 def check_index(obj, key) -> None:
     if isinstance(obj, PlatformObject):
         obj.check_index(key)
+    elif _property_index(obj, key):
+        check_prop(obj, key)
     else:
         get_index(obj, key)
 
@@ -1002,7 +1023,7 @@ def get_index(obj, key):
     if isinstance(obj, Map):
         entry = obj.data.get(map_key(key))
         return entry[1] if entry else None
-    if isinstance(obj, (Structure, GlobalObject)) and isinstance(key, str):
+    if _property_index(obj, key):
         return get_prop(obj, key)
     raise OneCError("Получение элемента по индексу для значения не определено", cause=None)
 
@@ -1017,7 +1038,7 @@ def set_index(obj, key, value) -> None:
         obj.items[_index(key, len(obj.items))] = value
     elif isinstance(obj, Map):
         obj.data[map_key(key)] = [key, value]
-    elif isinstance(obj, (Structure, GlobalObject)) and isinstance(key, str):
+    elif _property_index(obj, key):
         set_prop(obj, key, value)
     else:
         raise OneCError("Установка элемента по индексу для значения не определена")
@@ -1814,10 +1835,25 @@ def _split(s, separators, include_empty=True):
     """СтрРазделить: разделитель — набор символов, каждый из них делит; пустой набор — строка целиком;
     "" — [""] (без пустых — []); аргументы приводятся к строке (СтрРазделить(123, "2") — ["1", "3"])."""
     s, separators = present(s), present(separators)
-    parts = re.split("[" + re.escape(separators) + "]", s) if separators else [s]
-    if include_empty is None or not to_bool(include_empty):
-        parts = [p for p in parts if p]
-    return Array(parts)
+    keep = include_empty is not None and to_bool(include_empty)
+    # Каждая граница добавляет часть к объёму обхода, даже если пустую часть пропускаем.
+    count = 1
+    check_collection_work(count, "СтрРазделить")
+    if not separators or not s:
+        return Array([s] if s or keep else [])
+    delimiters = set(separators)
+    result = Array()
+    start = 0
+    for i, unit in enumerate(s):
+        if unit in delimiters:
+            count += 1
+            check_collection_work(count, "СтрРазделить")
+            if keep or i > start:
+                result.items.append(s[start:i])
+            start = i + 1
+    if keep or start < len(s):
+        result.items.append(s[start:])
+    return result
 
 
 def _concat(items, separator=""):
@@ -1921,8 +1957,9 @@ def object_props(obj) -> list[str] | None:
     return None
 
 
-KEY_VALUE_PROPS = frozenset({"ключ", "key", "значение", "value"})
+KEY_VALUE_PROPS = frozenset(KEY_VALUE_FIELDS)
 ERROR_INFO_PROPS = frozenset(ERROR_INFO_FIELDS)
+ERROR_INFO_ALIASES = {name: attr for name, (_, attr) in ERROR_INFO_FIELDS.items()}
 
 
 def source_props(obj) -> frozenset[str] | None:
@@ -1965,7 +2002,7 @@ def _fill_props(dst, src, names=None, exclude=None):
     if to is None or from_names is None:
         raise _context_error("ЗаполнитьЗначенияСвойств")
     dst_aliases = dst.FILL_ALIASES if isinstance(dst, PlatformObject) else {}
-    src_aliases = ERROR_INFO_FIELDS if isinstance(src, ErrorInfo) else getattr(src, "FILL_ALIASES", {})
+    src_aliases = ERROR_INFO_ALIASES if isinstance(src, ErrorInfo) else getattr(src, "FILL_ALIASES", {})
     writable = _fill_fields(to, dst_aliases)
     have_to = _fill_fields(dst.source_props(), dst_aliases) if dst_aliases else writable
     have_from = _fill_fields(from_names, src_aliases)
