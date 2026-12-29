@@ -9,7 +9,7 @@
                [--file-root КАТАЛОГ [--allow-write]] [--http-scenario ФАЙЛ] [--timeout С] [арг ...]
     onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА]
                [--file-root КАТАЛОГ [--allow-write]] [--http-scenario ФАЙЛ] [арг ...]
-    onecpp test файл.1cpp|модуль.bsl|каталог [--list] [--format text|json|junit] [-k ИМЯ] [--tag ТЕГ] [--exclude-tag ТЕГ]
+    onecpp test файл.1cpp|модуль.bsl|каталог [--list | --watch] [--format text|json|junit] [-k ИМЯ] [--tag ТЕГ] [--exclude-tag ТЕГ]
                 [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ] [--http-scenario ФАЙЛ]
     onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
                                                                     проверки (common — общий модуль: без Перем и тела)
@@ -529,11 +529,12 @@ def _vm_source(path: Path, source: str):
     return parse(source)
 
 
-def _print_result(result):
+def _print_result(result, *, cached=False):
     status = result.status
     where = _where(result.file, result.line, result.col)
     detail = f" — {result.message}" if result.message and len(result.problems) < 2 else ""
-    _print(f"{status} {where} {result.case.title} ({result.duration * 1000:.2f} мс){detail}")
+    prefix = "Из кэша " if cached else ""
+    _print(f"{prefix}{status} {where} {result.case.title} ({result.duration * 1000:.2f} мс){detail}")
     if len(result.problems) > 1:
         for issue in result.problems:
             _print(f"  {issue.phase} {_where(issue.file, issue.line, issue.col)} — {issue.message}")
@@ -542,7 +543,7 @@ def _print_result(result):
             _print(f"  {message}")
 
 
-def _test_report(path: Path, a):
+def _test_report(path: Path, a, watch=None):
     from .http_transport import HTTPScenario
     from .linker import LinkError, link, module_files, read_modules
     from .local_files import LocalFiles
@@ -557,7 +558,9 @@ def _test_report(path: Path, a):
 
     def parse_source(name, text):
         nonlocal current
-        current = files[name]
+        current = files.get(name, path)
+        if watch:
+            return watch.parse(name, lambda: _vm_source(current, text))
         return _vm_source(current, text)
 
     try:
@@ -565,10 +568,9 @@ def _test_report(path: Path, a):
             files = module_files(path, suffixes=(".1cpp", ".bsl"))
             if not files:
                 raise ValueError("нет модулей *.1cpp и *.bsl")
-            source = link(read_modules(path, files=files), vm_only=True, parse_source=parse_source)
-            current = path
+            sources = read_modules(path, files=files)
         elif path.suffix.lower() in (".1cpp", ".bsl"):
-            source = _vm_source(path, read_source(path))
+            sources = {"": read_source(path)}
         else:
             raise ValueError("укажите файл .1cpp, .bsl или каталог общих модулей")
         required = {tag.casefold() for tag in a.tag}
@@ -579,30 +581,50 @@ def _test_report(path: Path, a):
             return (pattern in case.title.casefold() and (not required or not tags.isdisjoint(required))
                     and tags.isdisjoint(excluded))
 
-        plan = plan_tests(source, select=selected,
-                          files={k: str(v) for k, v in files.items()} or {"": str(path)})
-        http = None
+        if watch:
+            watch.update(files or {"": path}, sources)
+            if watch.source_error is not None:
+                return watch.source_error
+            plan = watch.plan
+        if plan is None:
+            source = (link(sources, vm_only=True, parse_source=parse_source) if files
+                      else parse_source("", sources[""]))
+            current = path
+            plan = plan_tests(source, select=selected,
+                              files={k: str(v) for k, v in files.items()} or {"": str(path)})
+        http = local = None
         if a.http_scenario is not None:
             current = Path(a.http_scenario)
             http = HTTPScenario.load(current)
-        files_factory = MemoryFiles
         if plan.selected and not a.list_tests and a.file_root is not None:
             current = Path(a.file_root)
-            files_factory = LocalFiles(a.file_root).fork
+            local = LocalFiles(a.file_root)
     except (CompileError, EmulatorLimit, OSError, ValueError) as e:
         module = e.module if isinstance(e, LinkError) else ""
         file = files.get(module, current)
-        if isinstance(e, OSError) and e.filename:
+        message = getattr(e, "message", str(e))
+        if getattr(e, "filename", None):
             file = Path(e.filename)
+            if isinstance(e, OSError):
+                message = e.strerror or message
         status = "UNSUPPORTED" if isinstance(e, EmulatorLimit) else "ERROR"
-        issue = Problem("analysis", status, getattr(e, "message", str(e)), str(file),
+        issue = Problem("analysis", status, message, str(file),
                         module or (file.stem if file in files.values() else ""),
                         getattr(e, "line", getattr(e, "lineno", 0)), getattr(e, "col", getattr(e, "colno", 0)))
-        return Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,))
-    report = report_tests(plan, listing=a.list_tests, strict=a.strict, fail_fast=a.fail_fast,
-                          files_factory=files_factory, clock_factory=a.clock_factory, http=http,
-                          on_result=_print_result if a.format == "text" else None,
-                          max_steps=a.max_steps or DEFAULT_MAX_STEPS)
+        report = Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,))
+        if watch:
+            watch.failed(report, source_error=plan is None and isinstance(e, (CompileError, EmulatorLimit)))
+        return report
+    options = dict(strict=a.strict, fail_fast=a.fail_fast, files_factory=local.fork if local else MemoryFiles,
+                   clock_factory=a.clock_factory, http=http, on_result=_print_result if a.format == "text" else None,
+                   max_steps=a.max_steps or DEFAULT_MAX_STEPS)
+    if watch:
+        report = watch.run(plan, environment=(local._original if local else None, http._steps if http else None),
+                           on_cached_stop=partial(_print_result, cached=True), **options)
+        if report is None:
+            return None
+    else:
+        report = report_tests(plan, listing=a.list_tests, **options)
     if report.stop == "empty":
         message = "не найдено тестов" + (f" по фильтру «{a.keyword}»" if pattern else "")
         for key, tags in (("--tag", a.tag), ("--exclude-tag", a.exclude_tag)):
@@ -611,8 +633,7 @@ def _test_report(path: Path, a):
     return report
 
 
-def _test(path: Path, a) -> int:
-    report = _test_report(path, a)
+def _show_report(report, a, reused=0) -> int:
     if a.format != "text":
         from .reports import json_report, junit_report
 
@@ -633,10 +654,35 @@ def _test(path: Path, a) -> int:
         _print(f"Всего {len(report.results)}. " + ", ".join(f"{k} {v}" for k, v in report.statuses.items()))
     c = report.counts
     _print(f"Найдено {c['found']}, исключено {c['filtered']}, выбрано {c['selected']}, "
-           f"запущено {c['started']}, пропущено {c['skipped']}, не запущено {c['not_run']}")
+           f"запущено {c['started']}, пропущено {c['skipped']}, не запущено {c['not_run']}"
+           + (f". Из кэша {reused}" if reused else ""))
     if report.stop == "fail_fast":
         _print(f"Остановка по --fail-fast ({report.results[-1].status})")
     return report.exit_code
+
+
+def _test(path: Path, a) -> int:
+    if not a.watch:
+        return _show_report(_test_report(path, a), a)
+    if a.list_tests or a.format != "text":
+        _error("--watch требует текстового вывода без --list")
+        return 2
+    from time import sleep
+
+    from .watch import Watch
+
+    watch = Watch()
+    _print("Наблюдение за изменениями. Для остановки нажмите Ctrl+C.")
+    previous_error = ()
+    while True:
+        report = _test_report(path, a, watch)
+        if report is not None:
+            if not report.problems or report.problems != previous_error:
+                _show_report(report, a, watch.reused)
+                sys.stdout.flush()
+                sys.stderr.flush()
+            previous_error = report.problems
+        sleep(0.5)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -680,6 +726,7 @@ def main(argv: list[str] | None = None) -> int:
     p_test = sub.add_parser("test", help="выполнить тесты в отдельных ВМ", allow_abbrev=False)
     p_test.add_argument("file", help="файл .1cpp, .bsl или каталог общих модулей")
     p_test.add_argument("--list", dest="list_tests", action="store_true", help="показать выборку без запуска ВМ")
+    p_test.add_argument("--watch", action="store_true", help="при изменениях повторять затронутые тесты до Ctrl+C")
     p_test.add_argument("--format", choices=("text", "json", "junit"), default="text", help="формат отчёта")
     p_test.add_argument("--tag", action="append", default=[], type=_tag, help="включить любой из заданных тегов")
     p_test.add_argument("--exclude-tag", action="append", default=[], type=_tag, help="исключить тег")

@@ -402,14 +402,20 @@ class Report:
 
 
 def report_tests(plan: TestPlan, *, listing=False, strict=False, fail_fast=False, on_result=None, **options) -> Report:
+    return collect_results(plan, run_tests(plan, **options), listing=listing, strict=strict,
+                           fail_fast=fail_fast, on_result=on_result)
+
+
+def collect_results(plan: TestPlan, results: Iterator[Result], *, listing=False, strict=False,
+                    fail_fast=False, on_result=None) -> Report:
     if not plan.selected:
         return Report(plan, (), 2, "empty", listing)
     if listing:
         return Report(plan, (), 0, listing=True)
-    results = []
+    completed = []
     code = 0
-    for r in run_tests(plan, **options):
-        results.append(r)
+    for r in results:
+        completed.append(r)
         if on_result:
             on_result(r)
         if any(p.status in ("UNSUPPORTED", "TIMEOUT") for p in r.problems):
@@ -417,5 +423,5 @@ def report_tests(plan: TestPlan, *, listing=False, strict=False, fail_fast=False
         elif r.status in ("FAIL", "ERROR") or strict and r.status == "SKIP":
             code = code or 1
         if fail_fast and code:
-            return Report(plan, tuple(results), code, "fail_fast")
-    return Report(plan, tuple(results), code)
+            return Report(plan, tuple(completed), code, "fail_fast")
+    return Report(plan, tuple(completed), code)
