@@ -476,6 +476,8 @@ class Parser:
                 extension, extension_line, extension_col = (name, target.value), tok.line, tok.col
                 continue
             if name.lower() in COMPILE_DIRECTIVES:
+                if self.cur().type == "LPAREN":
+                    raise self.error(f"Директива компиляции {tok.value} в 1C++ пишется без скобок и аргументов")
                 if directive is not None:
                     duplicate = duplicate or tok
                     continue
@@ -1100,7 +1102,7 @@ def suppressions(comments: list, code: str, annotations: set[int] | frozenset = 
     annotations — строки только с аннотациями (annotation_lines): их тоже пропускают. preproc — строки с токенами
     #Если/#Область: 1cpp-ignore на них ничего не отключает, анализатор сообщает W001.
 
-    Возвращает (строка -> коды; строка 0 — весь файл) и [(строка, колонка, коды, не коды, директива)]."""
+    В заметках для W001 сохраняем причину отсутствия адресата (preproc или eof)."""
     lines = code.split("\n")
     result: dict[int, set[str]] = {}
     notes: list = []
@@ -1108,9 +1110,10 @@ def suppressions(comments: list, code: str, annotations: set[int] | frozenset = 
         m = IGNORE_RE.match(text)
         if not m:
             continue
+        blocked = "preproc" if line in preproc else None
         # Слитный дефис входит в имя директивы. У «ignore- W305» он не начинает пояснение.
         if m.group(1) not in ("1cpp-ignore", "1cpp-ignore-file"):
-            notes.append((line, col, set(), [m.group(1)], line in preproc))
+            notes.append((line, col, set(), [m.group(1)], blocked))
             continue
         rest = m.group(2).strip()
         dash = re.search(r"[—–]|(?:^|\s)--?(?:\s|$)", rest)
@@ -1119,9 +1122,8 @@ def suppressions(comments: list, code: str, annotations: set[int] | frozenset = 
         bad = [w for w in words if w not in codes]
         if not words:
             codes = {"*"}
-        directive = line in preproc
-        notes.append((line, col, codes, bad, directive))
-        if not codes or directive:
+        if not codes or blocked:
+            notes.append((line, col, codes, bad, blocked))
             continue
         if m.group(1) == "1cpp-ignore-file":
             target = 0
@@ -1137,6 +1139,9 @@ def suppressions(comments: list, code: str, annotations: set[int] | frozenset = 
                 target += 1
         if target <= len(lines):
             result.setdefault(target, set()).update(codes)
+        else:
+            blocked = "eof"
+        notes.append((line, col, codes, bad, blocked))
     return result, notes
 
 

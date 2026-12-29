@@ -11,13 +11,16 @@ import re
 from dataclasses import dataclass
 
 from .lexer import normalize_source
+from .preproc import BSL_WORD_BLANKS as WORD_BLANKS
 
 METHOD_WORDS = {"процедура", "функция", "procedure", "function"}
 ASYNC_WORDS = {"асинх", "async"}  # перед Процедура / Функция; в остальных местах — обычное имя
 END_METHOD = {"конецпроцедуры", "конецфункции", "endprocedure", "endfunction"}
 
-WORD_BLANKS = {"\xa0": "неразрывный пробел", "\v": "вертикальная табуляция", "\f": "перевод страницы"}
-LINE_BLANKS = " \t\r\ufeff" + "".join(WORD_BLANKS)
+_BLANK_NAMES = {"\xa0": "неразрывный пробел", "\v": "вертикальная табуляция", "\f": "перевод страницы"}
+_BLANKS = " \t" + WORD_BLANKS
+LINE_BLANKS = _BLANKS + "\r"
+DIRECTIVE_WORD = re.compile(rf"#[{_BLANKS}]*(\w*)")
 WORD = re.compile(r"[^\W\d]\w*")
 NUMBER = re.compile(r"[0-9]+(?:\.[0-9]*)?")  # 1000. — тоже число, цифры только ASCII
 DATE = re.compile(r"'[^'\n]*'?")
@@ -37,7 +40,8 @@ _LABEL = re.compile(r"~\w*")
 
 def word_blank_error(text: str, end: int) -> str | None:
     """Сразу после слова или числа 1С считает специальный пробел частью токена."""
-    if end < len(text) and (name := WORD_BLANKS.get(text[end])):
+    if end < len(text) and text[end] in WORD_BLANKS:
+        name = _BLANK_NAMES.get(text[end], "пробельный символ")
         return f"{name} (U+{ord(text[end]):04X}) сразу после слова или числа. Нужен обычный пробел"
     return None
 
@@ -57,7 +61,7 @@ _STRING_CONTENT = re.compile(r'(?:[^"\n]+|"")*')
 _INDENT = re.compile(f"[{LINE_BLANKS}]*")
 EXTENSION_MARKS = frozenset({"удаление", "delete", "конецудаления", "enddelete",
                              "вставка", "insert", "конецвставки", "endinsert"})
-_EXT_MARK = re.compile(r"#[ \t\xa0]*(" + "|".join(sorted(EXTENSION_MARKS)) + r")\b", re.I)
+_EXT_MARK = re.compile(rf"#[{_BLANKS}]*(" + "|".join(sorted(EXTENSION_MARKS)) + r")\b", re.I)
 _PATCH_LINE = re.compile(f"^[{LINE_BLANKS}]*(" + _EXT_MARK.pattern + ")", re.I | re.M)
 _CONTROL = re.compile(r"&(?:ИзменениеИКонтроль|ChangeAndValidate)\b", re.I)
 
@@ -223,7 +227,6 @@ def tokenize_normalized(text: str, *, comments: list | None = None) -> tuple[lis
     line_starts = [0] + [m.end() for m in re.finditer(r"\n", text)]
     pos, n = 0, len(text)
     while pos < n:
-        # BOM — не пробел для str.strip(), а модуль из выгрузки им начинается: BOM и «#Если» — тоже директива
         if text[pos] == "#" and text[text.rfind("\n", 0, pos) + 1:pos].strip(LINE_BLANKS) == "":
             end = text.find("\n", pos)
             end = n if end < 0 else end

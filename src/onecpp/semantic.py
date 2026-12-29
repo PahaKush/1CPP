@@ -15,7 +15,7 @@ from functools import cached_property
 
 from .ast_utils import byref_cells as byref_cells
 from .ast_utils import chain_head as chain_head
-from .ast_utils import check_placement, child_fields, directive_key, walk
+from .ast_utils import check_placement, child_fields, directive_key, identifier_position, walk
 from .ast_utils import same as same
 from .ast_utils import transform as transform
 from .context import (
@@ -186,8 +186,7 @@ def check_client_headers(module: Module, context: ModuleContext) -> None:
     for m, k, _ in conflicts(context.is_command):
         if possible is not None and (id(m), k) not in possible:
             continue
-        at = m.name_position if m.name_position[0] else (m.line, m.col)
-        raise CompileError(f"Метод {m.name} уже объявлен на сервере ({CHECK_MODES[k][1]})", *at)
+        raise CompileError(f"Метод {m.name} уже объявлен на сервере ({CHECK_MODES[k][1]})", *identifier_position(m))
 
 
 def check_declarations(module: Module, context: ModuleContext | None = None) -> None:
@@ -313,7 +312,7 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
 
 
 def check_await_names(m: FuncDecl) -> None:
-    named = [(p.name, (p.line, p.col)) for p in m.params]
+    named = [(p.name, identifier_position(p)) for p in m.params]
     for n in walk(m.body):
         if isinstance(n, VarDecl):
             named.extend((name, n.name_positions[i] if i < len(n.name_positions) else (n.line, n.col))
@@ -321,7 +320,7 @@ def check_await_names(m: FuncDecl) -> None:
         elif isinstance(n, VarRef):
             named.append((n.name, (n.line, n.col)))
         elif isinstance(n, ForEachStmt):
-            named.append((n.var, (n.line, n.col)))
+            named.append((n.var, identifier_position(n)))
     for name, at in named:
         if name.lower() in AWAIT_WORDS:
             raise CompileError(f"{name} в async fn — оператор, не имя: 1С такой метод не компилирует («Ожидается "

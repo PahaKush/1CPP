@@ -25,6 +25,7 @@ from .nodes import (
     NewDynamic,
     NewObj,
     Node,
+    Param,
     PreprocIf,
     PropAccess,
     RangeForStmt,
@@ -42,6 +43,12 @@ from .nodes import (
 # вызовы: могут поменять переменные модуля и поля; Новый(…) — конструктор, Ждать — точка приостановки
 CALLS = (FuncCall, MethodCall, NewObj, NewDynamic, AwaitExpr)
 LOOPS = (WhileStmt, CForStmt, RangeForStmt, ForEachStmt)
+
+
+def identifier_position(node: FuncDecl | Param | ForEachStmt) -> tuple[int, int]:
+    """Позиция имени, для синтетического узла без неё — начало объявления."""
+    pos = node.var_position if isinstance(node, ForEachStmt) else node.name_position
+    return pos if pos[0] else (node.line, node.col)
 
 
 def switch_needs_snapshot(node: SwitchStmt) -> bool:

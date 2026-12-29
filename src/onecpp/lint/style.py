@@ -5,24 +5,13 @@
 
 from __future__ import annotations
 
+from ..ast_utils import identifier_position
 from ..context import directives_split
-from ..nodes import BinOp, PreprocIf, RegionMark, Ternary, UnaryOp, VarDecl
-from ..preproc import active_body, guard_active
-from ..semantic import Prepared, is_suppressed, method_modes, module_vars_of
+from ..nodes import BinOp, Ternary, UnaryOp, VarDecl
+from ..preproc import guard_active
+from ..semantic import Prepared, active_statements, is_suppressed, method_modes, module_vars_of
 from .common import children
 from .diagnostics import Diagnostic
-
-
-def _first_statement(body, symbols):
-    for stmt in body:
-        if isinstance(stmt, RegionMark):
-            continue
-        if isinstance(stmt, PreprocIf):
-            branch = active_body(stmt.branches, stmt.else_body, symbols)
-            stmt = _first_statement(branch, symbols)
-        if stmt is not None and stmt.line:
-            return stmt
-    return None
 
 
 def _order(module, context):
@@ -31,7 +20,7 @@ def _order(module, context):
         return
     seen = set()
     for _, symbols in method_modes(module, None, context, False):
-        first = _first_statement(module.body, symbols)
+        first = next((s for s in active_statements(module.body, symbols) if s.line), None)
         boundary = (first.line, first.col) if first else None
         for method in module.methods:
             if not method.line or not guard_active(method.preproc, symbols):
@@ -51,10 +40,6 @@ def _order(module, context):
                 yield Diagnostic("W501", "объявите Перем модуля до методов и тела модуля", *pos)
 
 
-def _param_position(param):
-    return param.name_position if param.name_position[0] else (param.line, param.col)
-
-
 def _parameters(method):
     optional = None
     for param in method.params:
@@ -62,12 +47,12 @@ def _parameters(method):
             optional = optional or param
         elif optional is not None:
             yield Diagnostic("W502", f"обязательный параметр {param.name} после параметра "
-                             f"{optional.name} со значением по умолчанию", *_param_position(param))
+                             f"{optional.name} со значением по умолчанию", *identifier_position(param))
 
 
 def _locals(method):
     for param in method.params:
-        yield param.name, _param_position(param), "параметр"
+        yield param.name, identifier_position(param), "параметр"
     for decl in method.body:
         if isinstance(decl, VarDecl):
             for i, (name, _) in enumerate(decl.names):

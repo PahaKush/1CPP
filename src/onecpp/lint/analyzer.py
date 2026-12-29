@@ -210,9 +210,9 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
         self.async_rules()
 
     def ignore_notes(self) -> None:
-        for line, col, codes, bad, directive in self.module.ignore_notes:
+        for line, col, codes, bad, blocked in self.module.ignore_notes:
             at = Node(line=line, col=col)
-            if directive:
+            if blocked == "preproc":
                 self.add("W001", at, "1cpp-ignore на строке #Если/#Область ничего не отключает — ставьте его на строку кода")
                 continue
             words = "«" + "», «".join(bad) + "»"
@@ -225,5 +225,8 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
             fixed = sorted(code for code in codes if code.startswith("E") and code in RULES)
             if fixed:
                 self.add("W001", at, f"ошибки компиляции {', '.join(fixed)} отключить нельзя — 1С их тоже не пропустит")
-            for code in sorted(codes - {"*"} - set(RULES) - set(PLATFORM_CODES)):
+            unknown = codes - {"*"} - set(RULES) - set(PLATFORM_CODES)
+            for code in sorted(unknown):
                 self.add("W001", at, f"неизвестный код правила {code} в 1cpp-ignore")
+            if blocked == "eof" and not (bad or fixed or unknown):
+                self.add("W001", at, "после 1cpp-ignore нет строки кода для подавления предупреждений")

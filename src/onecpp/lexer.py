@@ -373,7 +373,7 @@ def tokenize(
                     # «// 1cpp-ignore» на ней — W001, раз подавлять на этой строке нечего
                     comments.append((line, col + cut, value[cut:].rstrip()))
                 try:
-                    value = parse_directive(value.rstrip(), line, col)
+                    value = parse_directive(value, line, col)
                 except RecursionError:
                     raise too_deep(line, col) from None
             tokens.append(Token(kind, value, line, col, base_pos + pos))

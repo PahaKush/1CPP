@@ -9,23 +9,22 @@ import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
-from .bsl_lexer import ASYNC_WORDS, END_METHOD, EXTENSION_MARKS, METHOD_WORDS, Tok
+from .bsl_lexer import ASYNC_WORDS, DIRECTIVE_WORD, END_METHOD, EXTENSION_MARKS, METHOD_WORDS, Tok
 from .context import ALL_VIEWS, BSL_CONTEXTS, SHARED_VIEW_SYMBOLS, VIEW_SYMBOLS, ModuleKind
 from .errors import CompileError
 from .preproc import BSL_DIRECTIVES, evaluate, parse_bsl_directive
 
 PreprocLine = tuple[int, str, int, int]  # индекс следующего токена, текст, строка и колонка
-_WORD = re.compile(r"#\s*([^\W\d]\w*)")
 
 
 def _directive_word(text: str) -> str:
-    match = _WORD.match(text)
+    match = DIRECTIVE_WORD.match(text)
     return match.group(1).lower() if match else ""
 
 
 def branch_word_col(text: str, col: int) -> int:
     """У лишней ветки 1С отмечает слово после # и отступа."""
-    return col + _WORD.match(text).start(1)
+    return col + DIRECTIVE_WORD.match(text).start(1)
 
 
 def condition_views(text: str) -> str | None:

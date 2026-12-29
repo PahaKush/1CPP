@@ -68,7 +68,7 @@ from .errors import CompileError, too_deep
 from .lexer import KEYWORDS as WORDS_1CPP
 from .lexer import RESERVED_PREFIX, RESERVED_SOURCE_NAMES, RESERVED_TYPE_NAMES
 from .platform_data import EXTENSION_ANNOTATIONS, function_annotation_error
-from .preproc import BRANCH_KINDS, DIRECTIVES, parse_bsl_directive
+from .preproc import BRANCH_KINDS, BSL_DIRECTIVE_SPACES, DIRECTIVES, parse_bsl_directive
 
 __all__ = [
     "Assign", "Await", "BIN_1CPP", "BLOCK_END", "Bin", "Break", "BslError", "CMP_OPS", "Call", "CallStmt", "Comment",
@@ -390,7 +390,7 @@ class Printer:
                 self.out.extend(s.text.split("\n"))
                 return
             directive, sep, comment = s.text.partition("//")
-            self.out.append(directive.replace("\xa0", " ") + sep + comment)
+            self.out.append(directive.translate(BSL_DIRECTIVE_SPACES) + sep + comment)
             return
         if isinstance(s, If):
             self.if_stmt(s, level)
@@ -541,7 +541,7 @@ class Result:
 
 def _pre_kind(node: Node | None) -> str | None:
     if isinstance(node, Pre):
-        return DIRECTIVES.get(re.match(r"#\s*(\w*)", node.text).group(1).lower())
+        return DIRECTIVES.get(bsl_lexer.DIRECTIVE_WORD.match(node.text)[1].lower())
     return None
 
 
@@ -757,7 +757,7 @@ def validate_directives(module: Module) -> None:
         for node in block:
             if not isinstance(node, Pre):
                 continue
-            word = re.match(r"#\s*(\w*)", node.text).group(1)
+            word = bsl_lexer.DIRECTIVE_WORD.match(node.text)[1]
             if word.lower() not in DIRECTIVES:
                 raise error(node.text, node.line, f"Директива #{word} не поддерживается при переводе в 1C++")
             col = module.lines[node.line - 1].find(node.text) + 1

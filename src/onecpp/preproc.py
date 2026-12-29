@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 
 from .errors import CompileError
+from .runtime_base import WHITESPACE_1C
 
 _SYMBOLS = [
     ("Клиент", "Client"), ("НаКлиенте", "AtClient"), ("Сервер", "Server"), ("НаСервере", "AtServer"),
@@ -51,7 +52,12 @@ BRANCH_KINDS = frozenset({"elif", "else", "endif"})  # продолжение и
 _AND, _OR, _NOT = {"и", "and", "&&"}, {"или", "or", "||"}, {"не", "not", "!"}
 _THEN = {"тогда", "then"}
 _TOKEN = re.compile(r"[ \t]*(?:([^\W\d]\w*)|(&&|\|\||!|\(|\)))")
-_BSL_TOKEN = re.compile(r"[ \t\xa0]*(?:([^\W\d]\w*)|([()]))")
+_BSL_TOKEN = re.compile(r"[ \t]*(?:([^\W\d]\w*)|([()]))")
+# Внутри строки BSL эти разделители допустимы только отдельно от предыдущего слова.
+BSL_WORD_BLANKS = "".join(c for c in WHITESPACE_1C if c not in " \t\r\n")
+_INVALID_BLANK = re.compile(rf"[{BSL_WORD_BLANKS}\r\n]")
+_AFTER_WORD = re.compile(rf"(?<=\w)[{BSL_WORD_BLANKS}]")
+BSL_DIRECTIVE_SPACES = str.maketrans(dict.fromkeys(BSL_WORD_BLANKS, " "))
 _DIRECTIVE_NAME = re.compile(r"[ \t]*([^\W\d]\w*)")
 _MAX_CONDITION_DEPTH = 128
 
@@ -149,6 +155,15 @@ def _parse_directive(text: str, line: int, col: int, unknown_false: bool, *, bsl
     cut = body.find("//")
     if cut >= 0:
         body = body[:cut]
+    if bsl:
+        # 1С принимает эти разделители в отступе и после скобок, но не вплотную к слову.
+        if bad := _AFTER_WORD.search(body):
+            label = "Неразрывный пробел" if bad[0] == "\xa0" else f"Символ U+{ord(bad[0]):04X}"
+            raise CompileError(f"{label} сразу после слова в директиве", line, col + 1 + bad.start())
+        body = body.translate(BSL_DIRECTIVE_SPACES)
+    elif bad := _INVALID_BLANK.search(body):
+        raise CompileError(f"Недопустимый пробельный символ U+{ord(bad[0]):04X} в директиве 1C++",
+                           line, col + 1 + bad.start())
     m = _DIRECTIVE_NAME.match(body)
     if not m:
         raise CompileError("После # ожидается директива: #Если, #ИначеЕсли, #Иначе или #КонецЕсли",
@@ -164,26 +179,22 @@ def _parse_directive(text: str, line: int, col: int, unknown_false: bool, *, bsl
         )
     rest_col = col + 1 + m.end()
     rest = body[m.end():]
-    if bsl and rest.startswith("\xa0"):
-        raise CompileError(f"Неразрывный пробел сразу за #{word}", line, rest_col)
+    blanks = " \t"
     if kind == "region":
-        # U+00A0 вплотную к имени недопустим, после пробела или табуляции — часть отступа.
-        pattern = r"[ \t\xa0]+([^\W\d]\w*)(?:[ \t][ \t\xa0]*)?" if bsl else r"[ \t]+([^\W\d]\w*)[ \t]*"
-        name = re.fullmatch(pattern, rest)
+        name = re.fullmatch(r"[ \t]+([^\W\d]\w*)[ \t]*", rest)
         if not name:
             raise CompileError(f"После #{word} нужно имя области — одно слово: #{word} ПрограммныйИнтерфейс",
                                line, rest_col)
         return Directive(kind, None, f"#{word}", name.group(1))
     if kind in ("else", "endif", "endregion"):
-        if rest.strip():
+        if tail := rest.lstrip(blanks):
             raise CompileError(f"После #{word} ничего не пишут, кроме комментария",
-                               line, rest_col + len(rest) - len(rest.lstrip()))
+                               line, rest_col + len(rest) - len(tail))
         return Directive(kind, None, f"#{word}")
     toks: list[tuple[str, int]] = []
     pos = 0
     token = _BSL_TOKEN if bsl else _TOKEN
-    blanks = " \t\xa0" if bsl else " \t"
-    end = len(rest.rstrip(blanks)) if bsl else len(rest.rstrip())
+    end = len(rest.rstrip(blanks))
     while pos < end:
         t = token.match(rest, pos)
         if not t or t.end() == pos:
@@ -192,8 +203,6 @@ def _parse_directive(text: str, line: int, col: int, unknown_false: bool, *, bsl
         value = t.group(1) or t.group(2)
         toks.append((value, rest_col + t.start(1 if t.group(1) else 2)))
         pos = t.end()
-        if bsl and t.group(1) and rest.startswith("\xa0", pos):
-            raise CompileError(f"Неразрывный пробел сразу за словом «{value}» в #{word}", line, rest_col + pos)
     if toks and toks[-1][0].lower() in _THEN:
         toks.pop()
     elif bsl:

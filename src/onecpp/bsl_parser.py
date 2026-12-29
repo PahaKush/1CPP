@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from .bsl_lexer import (
     DATE,
+    DIRECTIVE_WORD,
     LINE_BLANKS,
     NUMBER,
     WORD,
@@ -660,7 +661,7 @@ class Parser:
                 self.eat()
                 continue
             if t.kind == "pre":
-                word = re.match(r"#\s*(\w*)", t.text).group(1).lower()
+                word = DIRECTIVE_WORD.match(t.text)[1].lower()
                 branches += 1 if word in ("если", "if") else -1 if word in ("конецесли", "endif") and branches else 0
                 stmts.append(Pre(t.text, line=t.line, end=t.end, col=t.col))
                 self.eat()

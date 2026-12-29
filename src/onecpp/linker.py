@@ -393,11 +393,8 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
             # строки модуля k — k * LINE_STRIDE + n: длиннее — и origin() отнёс бы хвост к следующему модулю
             raise LinkError(name, f"модуль длиннее {LINE_STRIDE - 1} строк — компоновщик так не умеет", last)
         for line, codes in parsed[name].suppress.items():
-            if line > last:  # отдельный комментарий без следующей строки кода
-                continue
             for target_line in (range(1, last + 1) if line == 0 else [line]):
                 suppress.setdefault(offset + target_line, set()).update(codes)
-        # (строка, колонка, коды, не коды, директива)
         notes += [(offset + note[0], *note[1:]) for note in parsed[name].ignore_notes]
     linked = Module([], methods, [], suppress=suppress, ignore_notes=notes, linked_modules=tuple(names))
     return Linked(linked, names, parsed, warnings)

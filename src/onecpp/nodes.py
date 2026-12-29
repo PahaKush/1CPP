@@ -359,7 +359,7 @@ class Module(Node):
     # Отключённые правила анализатора: строка -> коды («*» — все); строка 0 — весь файл.
     # Заполняет parse() по комментариям «// 1cpp-ignore W301» (onecpp.lint).
     suppress: dict[int, set[str]] = field(default_factory=dict, kw_only=True, compare=False, repr=False)
-    # Для W001 сохраняем (строка, колонка, коды, ошибочные слова, на строке директивы препроцессора).
+    # Для W001 сохраняем (строка, колонка, коды, ошибочные слова, причина отсутствия адресата).
     ignore_notes: list = field(default_factory=list, kw_only=True, compare=False, repr=False)
 
 
