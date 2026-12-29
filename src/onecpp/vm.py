@@ -16,8 +16,9 @@ from .clock import Clock
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .platform_data import global_write_error
 from .runtime import to_vm as to_vm
-from .runtime_base import VMError
+from .runtime_base import CallError, VMError
 from .scheduler import Notification, PendingTask, Scheduler
+from .storage import MemoryFiles, active_vm
 
 MAX_DEPTH = 1000
 DEFAULT_MAX_STEPS = 2_000_000
@@ -105,6 +106,7 @@ class Frame:
     error_base: int = 0
     ret: object = None
     line: int = 0  # последняя LineNum в этом кадре — строка исходника 1C++
+    col: int = 0
     expression: ExpressionCode | None = None
     promise: rt.Promise | None = None
 
@@ -132,11 +134,13 @@ class Continuation:
 
 class VM:
     def __init__(self, program: Program, max_steps: int | None = DEFAULT_MAX_STEPS, *, env: rt.RuntimeEnv | None = None,
-                 clock: Clock | None = None, on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
+                 clock: Clock | None = None, files: MemoryFiles | None = None,
+                 on_async_error: Callable[[rt.ErrorInfo], None] | None = None):
         """max_steps ограничивает число операций. None снимает ограничение."""
         self.p = program
         self.env = env if env is not None else rt.RuntimeEnv()
         self.clock = clock if clock is not None else Clock()
+        self.files = files if files is not None else MemoryFiles()
         self.stack: list = []
         self.tmp: list[Cell] = []
         self.frames: list[Frame] = []
@@ -262,7 +266,7 @@ class VM:
         cells = caller.cells.copy()
         cells.extend(Cell() for _ in range(len(expression.names) - len(cells)))
         self.frames.append(Frame(caller.method, cells, return_pc, not execute, len(self.stack), len(self.tmp),
-                                 len(self.handlers), len(self.errors), line=caller.line, expression=expression))
+                                 len(self.handlers), len(self.errors), line=caller.line, col=caller.col, expression=expression))
         return 0
 
     @contextmanager
@@ -271,6 +275,7 @@ class VM:
             raise RuntimeError("ВМ уже выполняет код")
         self._running = True
         token = rt._environment.set(self.env)
+        vm_token = active_vm.set(self)
         try:
             yield
             self.check_clean()
@@ -283,8 +288,11 @@ class VM:
             self.argc = 0
             if not (event and isinstance(error, rt.OneCError)):
                 self._queue.reset()
+            if not isinstance(error, CallError):
+                self.files.close_all()
             raise
         finally:
+            active_vm.reset(vm_token)
             rt._environment.reset(token)
             self._running = False
 
@@ -414,6 +422,7 @@ class VM:
         if self._running:
             raise RuntimeError("ВМ уже выполняет код")
         self._queue.reset()
+        self.files.close_all()
 
     def _run_turn(self) -> rt.ErrorInfo | None:
         first_error = None
@@ -432,7 +441,7 @@ class VM:
                 self.stack.append(awaited.result() if isinstance(awaited, rt.Promise) else awaited)
             except rt.OneCError as error:
                 if not error.line:
-                    error.line = task.frame.line
+                    error.line, error.col = task.frame.line, task.frame.col
                 pc = self.handle(error)
             if pc >= 0:
                 self._execute(pc)
@@ -475,6 +484,7 @@ class VM:
                 raise StepLimit(
                     f"превышен лимит шагов ({self.max_steps}) — похоже на бесконечный цикл",
                     self.frames[-1].line if self.frames else 0,
+                    col=self.frames[-1].col if self.frames else 0,
                 )
             ins = (self.frames[-1].expression or self.p).code[pc]
             pc += 1
@@ -482,11 +492,11 @@ class VM:
                 pc = self.step(ins.op, ins.arg, pc)
             except rt.OneCError as err:
                 if not err.line and self.frames:
-                    err.line = self.frames[-1].line  # строка, где ошибка возникла, — до раскрутки кадров
+                    err.line, err.col = self.frames[-1].line, self.frames[-1].col
                 pc = self.handle(err)
             except rt.EmulatorLimit as err:
                 if not err.line and self.frames:
-                    err.line = self.frames[-1].line
+                    err.line, err.col = self.frames[-1].line, self.frames[-1].col
                 raise  # Попытка его не перехватывает
             except ArithmeticError as err:
                 # Переполнение возможно и при обычной арифметике с Decimal, переданным через Python API.
@@ -653,6 +663,7 @@ class VM:
             return self.suspend(frame, pc, self.popv())
         elif op == "LineNum":
             frame.line = arg
+            frame.col = self.p.code[pc - 1].col
         elif op == "BlckEnd":
             pass
         elif op == "End":

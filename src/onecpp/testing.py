@@ -19,6 +19,8 @@ from .linker import Linked, LinkError, link_error
 from .nodes import FuncDecl, Module
 from .parser import parse
 from .preproc import VM_SYMBOLS, guard_active
+from .runtime_base import CallError
+from .storage import MemoryFiles
 from .values import FixedArray, FixedMap, FixedStructure
 from .vm import DEFAULT_MAX_STEPS, VM, StepLimit
 
@@ -121,7 +123,7 @@ def same_value(left, right) -> bool:
     return True
 
 
-class _Verdict(Exception):
+class _Verdict(CallError):
     def __init__(self, status, message, line=0):
         self.status, self.message, self.line = status, message, line
 
@@ -225,11 +227,11 @@ def _failure(error):
     return "UNSUPPORTED" if isinstance(error, rt.EmulatorLimit) else "ERROR"
 
 
-def _run(program, case, method, before, after, env_factory, clock_factory, max_steps, linked):
+def _run(program, case, method, before, after, make_vm, linked):
     start = perf_counter()
     if case.skip is not None:
         return Result(case, "SKIP", case.module, case.line, case.col, 0.0, case.skip, ())
-    vm = VM(program, env=env_factory(), clock=clock_factory(), max_steps=max_steps)
+    vm = make_vm()
     status, message, actual, line = "PASS", "", None, 0
     try:
         vm.run_main()
@@ -250,6 +252,14 @@ def _run(program, case, method, before, after, env_factory, clock_factory, max_s
             status = _failure(error)
             message = (message + ". " if message else "") + "Ошибка очистки: " + rt.from_utf16(error.message)
             line = error.line
+    try:
+        vm.files.check_closed()
+    except rt.OneCError as error:
+        message = (message + ". " if message else "") + error.message
+        if status in ("PASS", "SKIP"):
+            status = "ERROR"
+    finally:
+        vm.files.abort()
     module, col = case.module, 0
     if line and linked:
         module, line = linked.origin(line)
@@ -262,6 +272,7 @@ def _run(program, case, method, before, after, env_factory, clock_factory, max_s
 def run_tests(source: str | Module | Linked, *, select: Callable[[Case], bool] | None = None,
               env_factory: Callable[[], rt.RuntimeEnv] = rt.RuntimeEnv,
               clock_factory: Callable[[], Clock] = Clock,
+              files_factory: Callable[[], MemoryFiles] = MemoryFiles,
               max_steps: int | None = DEFAULT_MAX_STEPS) -> Iterator[Result]:
     """Один байт-код на набор, отдельные окружение и ВМ для каждого запуска."""
     linked = source if isinstance(source, Linked) else None
@@ -276,6 +287,9 @@ def run_tests(source: str | Module | Linked, *, select: Callable[[Case], bool] |
     for method in program.methods:
         owner, original = method.origin or ("", method.name)
         entries[owner, original.lower()] = method
+    def make_vm():
+        return VM(program, env=env_factory(), clock=clock_factory(), files=files_factory(), max_steps=max_steps)
+
     for name, tree in (linked.sources if linked else {"": module}).items():
         before = entries.get((name, "передкаждымтестом"))
         after = entries.get((name, "послекаждоготеста"))
@@ -283,7 +297,7 @@ def run_tests(source: str | Module | Linked, *, select: Callable[[Case], bool] |
             for case in discover(tree, name):
                 if select is None or select(case):
                     method = entries[name, case.name.lower()] if case.skip is None else None
-                    yield _run(program, case, method, before, after, env_factory, clock_factory, max_steps, linked)
+                    yield _run(program, case, method, before, after, make_vm, linked)
         except CompileError as e:
             if linked:
                 raise LinkError(name, e.message, e.line, e.col) from None

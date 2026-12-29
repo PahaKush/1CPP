@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
 from typing import TYPE_CHECKING, Literal
@@ -35,9 +36,16 @@ class Notification:
     error: rt.ErrorInfo
 
 
+@dataclass
+class Operation:
+    promise: rt.Promise
+    name: str
+    execute: Callable
+
+
 class Scheduler:
     def __init__(self):
-        self._ready: deque[Continuation | Notification] = deque()
+        self._ready: deque[Continuation | Notification | Operation] = deque()
         self._numbers = count(1)
         self._waiting: dict[rt.Promise, list[tuple[int, Continuation]]] = {}
         self._waiting_count = 0
@@ -61,7 +69,22 @@ class Scheduler:
     def turn(self):
         """Добавленные во время исполнения записи остаются до следующего оборота."""
         for _ in range(len(self._ready)):
-            yield self._ready.popleft()
+            task = self._ready.popleft()
+            if isinstance(task, Operation):
+                try:
+                    value = task.execute()
+                except rt.OneCError as error:
+                    self.complete(task.promise, None, error.info())
+                else:
+                    self.complete(task.promise, value, None)
+            else:
+                yield task
+
+    def defer(self, name, execute):
+        self._check_queue_limit()
+        promise = self.promise()
+        self._ready.append(Operation(promise, name, execute))
+        return promise
 
     def _check_queue_limit(self):
         if len(self._ready) + self._waiting_count >= MAX_PENDING:
@@ -135,7 +158,9 @@ class Scheduler:
         """Снимок готовых записей в порядке очереди и ожидающих в порядке подписки."""
         tasks = []
         for item in self._ready:
-            if isinstance(item, Notification):
+            if isinstance(item, Operation):
+                tasks.append(PendingTask(item.promise._number, item.name, 0, "ready"))
+            elif isinstance(item, Notification):
                 tasks.append(PendingTask(item.number, item.method, item.error.line, "notification"))
             else:
                 frame = item.frame

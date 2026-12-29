@@ -56,7 +56,7 @@ from .common import (
 from .diagnostics import RULES
 
 # W204 на литералах: не вычислять — свои правила (Число, СтрНайти с Неопределено…), побочное действие, контекст выполнения
-NOT_CONSTANT = frozenset({"сообщить", "число", *rt.CLOCK_FUNCTIONS, "информацияобошибке",
+NOT_CONSTANT = frozenset({"сообщить", "число", *rt.CLOCK_FUNCTIONS, *rt.FILE_NAMES, *rt.BINARY_NAMES, "информацияобошибке",
                           "описаниеошибки", "продолжитьвызов", "вычислить", "стрначинаетсяс", "стрзаканчиваетсяна",
                           "стршаблон"})  # СтрШаблон — прямой разбор шаблона: template_rules
 NOT_LITERAL = object()

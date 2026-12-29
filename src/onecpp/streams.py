@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 PahaKush
 
-"""Общий интерфейс чтения и записи данных в строке."""
+"""Общий интерфейс чтения и записи данных в строке, файле и потоке ВМ."""
 
 from functools import cache
 
 from . import runtime as rt
 from .platform_data import platform_members
+from .storage import current_files
 
 
 @cache
@@ -17,23 +18,33 @@ def stream_types():
     return {cls.TYPE: cls for cls in (JSONReader, JSONWriter, XMLReader, XMLWriter)}
 
 
-class TextStream(rt.PlatformObject):
+class PlatformMethods(rt.PlatformObject):
+    WRITABLE = ()
+    READ_ONLY = ()
+
+    @property
+    def FILL_ALIASES(self):
+        return platform_members()[self.TYPE].properties
+
+    def props(self):
+        return list(self.WRITABLE)
+
+    def source_props(self):
+        return [*self.WRITABLE, *self.READ_ONLY]
+
     def call(self, name, args, as_func):
         method = platform_members()[self.TYPE].methods.get(name.lower())
         if method is None:
             return super().call(name, args, as_func)
         key, low, high, function = method
-        if not low <= len(args) <= high:
-            raise rt.OneCError("Недостаточно фактических параметров" if len(args) < low else "Слишком много фактических параметров")
-        if as_func and not function:
-            raise rt.OneCError(f"Обращение к процедуре объекта как к функции ({name})")
+        rt.check_method_args(name, args, as_func, low, high, function)
         return self.invoke(key, args)
 
     def invoke(self, key, args):
         raise rt.EmulatorLimit(f"{self.TYPE}.{key} с такими параметрами эмулятор не поддерживает")
 
     def get_prop(self, name):
-        key = platform_members()[self.TYPE].properties.get(name.lower())
+        key = self.FILL_ALIASES.get(name.lower())
         if key is None:
             return super().get_prop(name)
         return self.property_value(key)
@@ -41,11 +52,156 @@ class TextStream(rt.PlatformObject):
     def property_value(self, key):
         raise rt.EmulatorLimit(f"свойство {self.TYPE}.{key} эмулятор не поддерживает")
 
+    # Строка всегда называет свойство. У буфера есть ещё числовой индекс байта.
+    get_element = rt.PlatformObject.get_index
+    set_element = rt.PlatformObject.set_index
+
+    def get_index(self, key):
+        if isinstance(key, str):
+            return self.get_prop(key)
+        return self.get_element(key)
+
+    def set_index(self, key, value):
+        if isinstance(key, str):
+            return self.set_prop(key, value)
+        return self.set_element(key, value)
+
     def set_prop(self, name, value):
-        key = platform_members()[self.TYPE].properties.get(name.lower())
+        key = self.FILL_ALIASES.get(name.lower())
         if key is None:
             return super().set_prop(name, value)
+        if key in self.READ_ONLY:
+            raise rt.OneCError(f"Поле объекта недоступно для записи ({key})", cause=None)
+        if key in self.WRITABLE:
+            return self.write_property(key, value)
         raise rt.EmulatorLimit(f"запись {self.TYPE}.{key} эмулятор не поддерживает")
+
+    def write_property(self, key, value):
+        raise rt.OneCError(f"Ошибка при установке значения атрибута контекста ({key})",
+                           cause=rt.ErrorInfo("Несоответствие типов"))
+
+    def fill_prop(self, name, value):
+        if self.FILL_ALIASES.get(name.lower()) in self.READ_ONLY:
+            raise rt.fill_field_error(self, name, 3, "недоступно для записи")
+        try:
+            self.set_prop(name, value)
+        except rt.OneCError:
+            reason = f"Ошибка установки значения свойства '{name}'"
+            raise rt._context_error("ЗаполнитьЗначенияСвойств", reason=reason) from None
+
+
+class TextStream(PlatformMethods):
+    KEEPS_SKIPPED = True
+    lease = None
+    target = None
+    encoding = None
+
+    def _discard_closed(self):
+        if self.lease is not None and self.lease.closed:
+            self.release()
+            self.discard()
+
+    def discard(self):
+        self.process("Закрыть", [])
+
+    def get_prop(self, name):
+        self._discard_closed()
+        return super().get_prop(name)
+
+    def invoke(self, key, args):
+        self._discard_closed()
+        if key == "ОткрытьФайл":
+            # В этих позициях пустой слот допустим, явное Неопределено — ошибка типа.
+            if self.TYPE in ("ЗаписьJSON", "ЧтениеJSON") and len(args) > 1 and args[1] is None:
+                raise rt._context_error(key, reason=rt.parameter_reason(2))
+            if isinstance(self, TextWriter) and len(args) > 2 and args[2] is None:
+                raise rt._context_error(key, reason=rt.parameter_reason(3))
+        if any(arg is rt.SKIPPED for arg in args):
+            args = [None if arg is rt.SKIPPED else arg for arg in args]
+        if key in ("ОткрытьПоток", "ОткрытьФайл"):
+            return self.open(key, args)
+        if self.lease is not None:
+            if key == "Закрыть":
+                try:
+                    result = self.process(key, args)
+                    self.lease.close()
+                    if self.lease.writing:
+                        self.save(result)
+                        return ""
+                    return result
+                finally:
+                    self.release()
+            if key == "УстановитьСтроку":
+                self.release()
+        return self.process(key, args)
+
+    def release(self):
+        self.lease.close()
+        self.lease = self.target = self.encoding = None
+
+    def open_options(self, key, args):
+        from .file_io import codec
+
+        value = args[1] if len(args) > 1 else None
+        if key == "ОткрытьФайл" and self.TYPE in ("ЗаписьXML", "ЧтениеJSON"):
+            if value is not None and not isinstance(value, str):
+                raise rt._context_error(key, reason=rt.parameter_reason(2))
+        encoding = codec(value, method=key) if value is not None else None
+        bom = self.TYPE == "ЗаписьXML"
+        if len(args) > 2 and args[2] is not None:
+            if not isinstance(args[2], bool):
+                raise rt._context_error(key, reason=rt.parameter_reason(3))
+            bom = args[2]
+        if len(args) > 3 and args[3] is not None:
+            raise rt._context_error(key, reason=rt.parameter_reason(4))
+        return encoding, bom
+
+    def open(self, key, args):
+        from .binary_streams import MemoryStream
+        from .file_io import string
+
+        writing = isinstance(self, TextWriter)
+        encoding, bom = self.open_options(key, args)
+        fs = current_files()
+        if self.lease is not None:
+            self.invoke("Закрыть", [])
+        if key == "ОткрытьПоток":
+            target = args[0]
+            if not isinstance(target, MemoryStream):
+                raise rt._context_error(key, reason=rt.parameter_reason(1))
+            target.check(writing=writing)
+            path = None
+        else:
+            path = target = string(args[0])
+        lease = fs.acquire(path, writing=writing)
+        try:
+            if writing:
+                self.start()
+            else:
+                data = fs.read(path) if path is not None else target.read()
+                self.load_source(data, encoding)
+        except BaseException:
+            lease.close()
+            raise
+        self.lease, self.target, self.encoding = lease, target, encoding or "utf-8"
+        self.bom = bom
+
+    def load_source(self, data, encoding):
+        from .file_io import decode
+
+        self.process("УстановитьСтроку", [decode(data, encoding)])
+
+    def save(self, text):
+        from .file_io import encode
+
+        data = encode(text, self.encoding, bom=self.bom)
+        if isinstance(self.target, str):
+            self.lease.store.write(self.target, data)
+        else:
+            self.target.write(data)
+
+    def process(self, key, args):
+        return super().invoke(key, args)
 
     @staticmethod
     def source(key, value):
@@ -73,7 +229,7 @@ class TextWriter(TextStream):
         self.parts = None
         self.stack.clear()
 
-    def invoke(self, key, args):
+    def process(self, key, args):
         if key == "УстановитьСтроку":
             self.start(*args)
         elif key == "Закрыть":
@@ -88,7 +244,7 @@ class TextWriter(TextStream):
                 raise rt._context_error(key, reason=self.unopened)
             return self.write(key, args)
         else:
-            return super().invoke(key, args)
+            return super().process(key, args)
 
     def append(self, text):
         length = self.length + rt.utf16_length(text)
@@ -101,4 +257,4 @@ class TextWriter(TextStream):
         pass
 
     def write(self, key, args):
-        return super().invoke(key, args)
+        return super().process(key, args)

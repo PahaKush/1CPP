@@ -105,6 +105,7 @@ _MARKERS = {"[": "НачалоМассива", "]": "КонецМассива", 
 
 class JSONReader(TextStream):
     TYPE = "ЧтениеJSON"
+    READ_ONLY = ("ТекущаяСтрока", "ТекущаяПозиция", "ТекущееЗначение", "ТипТекущегоЗначения")
 
     def __init__(self):
         self.reader = None
@@ -125,7 +126,7 @@ class JSONReader(TextStream):
             return self.value
         return super().property_value(key)
 
-    def invoke(self, key, args):
+    def process(self, key, args):
         if key == "УстановитьСтроку":
             self.reader = _Reader(self.source(key, args[0]))
             self.kind, self.value = "Ничего", None
@@ -144,7 +145,7 @@ class JSONReader(TextStream):
                         pass
             return self._read(key)
         else:
-            return super().invoke(key, args)
+            return super().process(key, args)
 
     def _read(self, key):
         reader = self.reader

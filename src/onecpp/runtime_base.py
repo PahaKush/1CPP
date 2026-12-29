@@ -20,17 +20,22 @@ class VMError(Exception):
     """Нарушение модели байт-кода (ошибка компилятора)."""
 
 
-class OneCError(Exception):
+class CallError(Exception):
+    """Штатный выход из вызова с ошибкой. Открытые ресурсы доступны коду очистки."""
+
+
+class OneCError(CallError):
     """Ошибка времени выполнения 1С — её перехватывает Попытка."""
 
-    def __init__(self, message: str, line: int = 0, *, code="", details="", cause=_UNKNOWN_CAUSE):
+    def __init__(self, message: str, line: int = 0, *, col: int = 0, code="", details="", cause=_UNKNOWN_CAUSE):
+        self.col = col
         self.message = message
         self.line = line  # строка исходника 1C++ (LineNum), 0 — неизвестна
         self.code, self.details, self.cause = code, details, cause
         super().__init__(message)
 
     def info(self) -> ErrorInfo:
-        return ErrorInfo(self.message, self.line, self.code, self.details, self.cause)
+        return ErrorInfo(self.message, self.line, self.code, self.details, self.cause, self.col)
 
 
 class EmulatorLimit(Exception):
@@ -38,7 +43,8 @@ class EmulatorLimit(Exception):
     Попытка его не перехватывает: как OneCError «Процедура или функция с именем Формат не определена» увела
     бы программу в Исключение, хотя в 1С Формат есть."""
 
-    def __init__(self, message: str, line: int = 0):
+    def __init__(self, message: str, line: int = 0, *, col: int = 0):
+        self.col = col
         self.message = message
         self.line = line
         super().__init__(message)
@@ -51,6 +57,7 @@ class ErrorInfo:
     code: str = ""
     details: str = ""
     cause: object = None
+    col: int = 0
 
     def error(self) -> OneCError:
-        return OneCError(self.description, self.line, code=self.code, details=self.details, cause=self.cause)
+        return OneCError(self.description, self.line, col=self.col, code=self.code, details=self.details, cause=self.cause)

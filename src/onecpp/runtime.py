@@ -283,6 +283,10 @@ class PlatformObject:
     def source_props(self) -> list[str]:
         return self.props()
 
+    def fill_prop(self, name: str, value) -> None:
+        """Запись через ЗаполнитьЗначенияСвойств. Для части объектов 1С уточняет причину ошибки."""
+        self.set_prop(name, value)
+
     def fill_overrides(self) -> dict[str, object]:
         """Одноимённые колонки поверх собственных свойств при заполнении без явного списка."""
         return {}
@@ -297,6 +301,16 @@ class EnumValue:
 
 
 _ENUMS = {
+    ("ПорядокБайтов", "ByteOrder"): (
+        ("LittleEndian", "LittleEndian", "Little-endian"), ("BigEndian", "BigEndian", "Big-endian"),
+    ),
+    ("ПозицияВПотоке", "PositionInStream"): (
+        ("Начало", "Begin", "Начало"), ("Текущая", "Current", "Текущая"), ("Конец", "End", "Конец"),
+    ),
+    ("КодировкаТекста", "TextEncoding"): (
+        ("UTF8", "UTF8", "UTF8"), ("UTF16", "UTF16", "UTF16"), ("ANSI", "ANSI", "ANSI"),
+        ("OEM", "OEM", "OEM"), ("Системная", "System", "Системная"),
+    ),
     ("ТипУзлаXML", "XMLNodeType"): (
         ("Ничего", "None", "Ничего"), ("НачалоЭлемента", "StartElement", "Начало элемента"),
         ("КонецЭлемента", "EndElement", "Конец элемента"), ("Текст", "Text", "Текст"),
@@ -392,6 +406,12 @@ _TYPE_TABLE = {
     "Дата": ("Дата", "Date"), "Неопределено": ("Не определено", "Undefined"), "Null": ("Null", None),
     "Тип": ("Тип", "Type"), "Массив": ("Массив", "Array"), "Структура": ("Структура", "Structure"),
     "ЧтениеJSON": ("Чтение JSON", "JSONReader"),
+    "ЧтениеТекста": ("Чтение текста", "TextReader"),
+    "ЗаписьТекста": ("Запись текста", "TextWriter"),
+    "Файл": ("Файл", "File"),
+    "ПотокВПамяти": ("Файловый поток", "MemoryStream"),
+    "Поток": ("Поток", "Stream"),
+    "БуферДвоичныхДанных": ("Буфер двоичных данных", "BinaryDataBuffer"),
     "ЗаписьJSON": ("Запись JSON", "JSONWriter"),
     "ЧтениеXML": ("Чтение XML", "XMLReader"),
     "ЗаписьXML": ("Запись XML", "XMLWriter"),
@@ -1260,6 +1280,14 @@ def new_object(type_name_: str, args: list, *, dynamic: bool = False):
     # как Тип(): имя, похожее на тип (ТаблицаЗначений, СправочникОбъект.Товары), в 1С может быть — предел эмулятора, а
     # не «Тип не определен», которую перехватила бы Попытка
     known = type_by_name(type_name_)
+    if known.name in ("ПотокВПамяти", "БуферДвоичныхДанных", "Поток"):
+        from .binary_streams import construct
+
+        return construct(known.name, args)
+    if known.name in ("Файл", "ЧтениеТекста", "ЗаписьТекста", "ДвоичныеДанные"):
+        from .file_io import construct
+
+        return construct(known.name, args)
     if stream := stream_types().get(known.name):
         if args:
             raise OneCError(f"Конструктор не обнаружен ({type_name_})")
@@ -1407,7 +1435,15 @@ _MEASURED = """
     стрначинаетсяс стрзаканчиваетсяна стрчисловхождений base64строка base64значение значениевстрокувнутр
     значениеизстрокивнутр прочитатьзначениеjson записатьзначениеjson
 """.split()
-BUILTIN_ARITY_1C = {name: platform_signatures()[name][1:3] for name in (*_MEASURED, *CLOCK_FUNCTIONS)}
+ASYNC_FILE_NAMES = frozenset("создатькаталог удалитьфайлы копироватьфайл переместитьфайл найтифайлы каталогвременныхфайлов".split())
+FILE_NAMES = ASYNC_FILE_NAMES | {name + "асинх" for name in ASYNC_FILE_NAMES} | {"получитьимявременногофайла"}
+BINARY_NAMES = frozenset("""
+    получитьдвоичныеданныеизстроки получитьбуфердвоичныхданныхизстроки получитьстрокуиздвоичныхданных
+    получитьстрокуизбуферадвоичныхданных получитьдвоичныеданныеизбуферадвоичныхданных
+    получитьбуфердвоичныхданныхиздвоичныхданных
+""".split())
+BUILTIN_ARITY_1C = {name: platform_signatures()[name][1:3]
+                    for name in (*_MEASURED, *CLOCK_FUNCTIONS, *FILE_NAMES, *BINARY_NAMES)}
 
 
 def builtin_arity(name: str) -> tuple[int, int] | None:
@@ -1415,7 +1451,10 @@ def builtin_arity(name: str) -> tuple[int, int] | None:
     return BUILTIN_ARITY_1C.get(BUILTIN_ALIASES.get(key, key))
 
 
-BUILTINS_SKIP_OK = {"стрнайти", "стршаблон", "стрразделить", "стрсоединить", "стрначинаетсяс", "стрзаканчиваетсяна"}
+BUILTINS_SKIP_OK = {"стрнайти", "стршаблон", "стрразделить", "стрсоединить", "стрначинаетсяс", "стрзаканчиваетсяна",
+                    "получитьдвоичныеданныеизстроки", "получитьбуфердвоичныхданныхизстроки",
+                    "получитьстрокуиздвоичныхданных", "получитьстрокуизбуферадвоичныхданных",
+                    "найтифайлы", "найтифайлыасинх"}
 BUILTINS_NO_SKIP_EXTRA = {"формат", "дата", "добавитьмесяц", "найти", "стрполучитьстроку"}
 BUILTINS_NO_SKIP_FIRST = DATE_BUILTINS.keys() | {"пустаястрока", "трег", "стрчислострок"}
 # Для этих функций Ф(,) отклоняется по числу позиций до проверки пропуска (1С 8.3.27).
@@ -1918,6 +1957,12 @@ def _fill_fields(names: Iterable[str], aliases: dict[str, str]) -> dict[str, str
     return fields
 
 
+def fill_field_error(obj, name: str, argument: int, problem: str) -> OneCError:
+    reason = (f"Недопустимое значение параметра (параметр номер '{argument}') "
+              f"(Поле '{name}' объекта '{present(type_of(obj))}' {problem})")
+    return _context_error("ЗаполнитьЗначенияСвойств", reason=reason)
+
+
 def _fill_props(dst, src, names=None, exclude=None):
     """ЗаполнитьЗначенияСвойств(Приемник, Источник[, СписокСвойств, ИсключаяСвойства]). Без списка —
     каждое свойство приемника, которое есть в источнике, кроме исключённых (исключаемое должно быть и в приемнике, и в
@@ -1940,31 +1985,44 @@ def _fill_props(dst, src, names=None, exclude=None):
         except OneCError:
             # При чтении удалённой строки 1С сообщает об ошибке самого вызова.
             raise _context_error("ЗаполнитьЗначенияСвойств") from None
-        set_prop(dst, name, value)
+        if isinstance(dst, PlatformObject):
+            dst.fill_prop(name, value)
+        else:
+            set_prop(dst, name, value)
 
-    def listed(text) -> list[str]:
-        return [x.strip() for x in present(text).split(",") if x.strip()]
+    def listed(text, argument):
+        # 1С проверяет следующее имя после записи предыдущего поля.
+        for field in present(text).split(","):
+            name = field.strip()
+            if not name:
+                continue
+            key = name.lower()
+            if key not in have_from:
+                raise fill_field_error(src, name, argument, "не обнаружено")
+            if key not in have_to:
+                raise fill_field_error(dst, name, argument, "не обнаружено")
+            yield name
 
     if names is not None:
-        for name in listed(names):
-            key = name.lower()
-            if read_only or key not in have_to or key not in have_from:
-                raise _context_error("ЗаполнитьЗначенияСвойств")
+        for name in listed(names, 3):
+            if read_only:
+                raise fill_field_error(dst, name, 3, "недоступно для записи")
             copy_property(name)
         return
 
-    skip = [x.lower() for x in listed(exclude)] if exclude is not None else []
-    if any(x not in have_to or x not in have_from for x in skip):
-        raise _context_error("ЗаполнитьЗначенияСвойств")
+    skip = {x.lower() for x in listed(exclude, 4)} if exclude is not None else set()
     if read_only:
         return  # у ФиксированнойСтруктуры нет записываемых свойств; исключения уже проверены
     drop_to = {have_to[x] for x in skip}
     drop_from = {have_from[x] for x in skip}
     # У приемника с алиасами выигрывает последний ключ источника. У источника с алиасами — английское имя.
     preferred: Iterable[str] = dst_aliases or src_aliases
+    spelling = {name.lower(): name for name in to}
     if dst_aliases and not src_aliases:
         ordered = src.source_props() if isinstance(src, PlatformObject) else object_props(src)
-        preferred = ordered or preferred
+        if ordered:
+            preferred = ordered
+            spelling.update((name.lower(), name) for name in ordered)
     priority = {name.lower(): i for i, name in enumerate(preferred)}
     selected: dict[str, str] = {}
     for name, target in writable.items():
@@ -1975,7 +2033,6 @@ def _fill_props(dst, src, names=None, exclude=None):
         previous = selected.get(field)
         if previous is None or priority.get(name, -1) > priority.get(previous, -1):
             selected[field] = name
-    spelling = {name.lower(): name for name in to}
     overrides = src.fill_overrides() if isinstance(src, PlatformObject) and src_aliases else {}
     for key in selected.values():
         if key in overrides:
@@ -2020,7 +2077,10 @@ def make_builtins(vm) -> dict:
     def clock_call(read):
         return lambda: read(vm.clock)
 
-    table = _builtins(vm) | DATE_BUILTINS
+    from .binary_streams import BINARY_FUNCTIONS
+    from .file_io import file_builtins
+
+    table = _builtins(vm) | DATE_BUILTINS | file_builtins() | BINARY_FUNCTIONS
     table.update({name: clock_call(read) for name, read in CLOCK_FUNCTIONS.items()})
     table.update({en: table[ru] for en, ru in BUILTIN_ALIASES.items()})
     return table

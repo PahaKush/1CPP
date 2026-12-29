@@ -89,6 +89,7 @@ class Instr:
     op: str
     arg: object = 0
     comment: str = ""
+    col: int = 0
 
 
 @dataclass
@@ -514,16 +515,16 @@ class BytecodeCompiler:
         for s in stmts:
             self.compile_stmt(s)
 
-    def line_num(self, line: int) -> None:
+    def line_num(self, node: Node) -> None:
         """LineNum перед оператором — строка исходника 1C++ для сообщений об ошибках."""
-        if line:
-            self.emit("LineNum", line, f"строка {line}")
+        if node.line:
+            self.code.append(Instr("LineNum", node.line, f"строка {node.line}", node.col))
 
     def compile_stmt(self, node: Node, last_in_method: bool = False) -> None:
         if node.line:
             self.current_line = node.line  # для too_deep
         if not isinstance(node, LOOPS) and not isinstance(node, VarDecl):
-            self.line_num(node.line)  # у циклов — в начале каждой итерации, см. ниже
+            self.line_num(node)  # у циклов — в начале каждой итерации, см. ниже
         if isinstance(node, AssignStmt):
             target, expr = node.target, node.expr
             if (
@@ -591,7 +592,7 @@ class BytecodeCompiler:
             self.compile_if(node)
         elif isinstance(node, WhileStmt):
             ctx = LoopCtx("while", self.here())
-            self.line_num(node.line)
+            self.line_num(node)
             self.compile_expr(node.cond)
             j_exit = self.emit("JmpFalse", 0, "Условие Пока ложно -> выход")
             self.loop(ctx, node.body)
@@ -658,7 +659,7 @@ class BytecodeCompiler:
         if node.init is not None:
             self.compile_stmt(node.init)
         ctx = LoopCtx("cfor", self.here())
-        self.line_num(node.line)
+        self.line_num(node)
         j_exit = None
         if node.cond is not None:
             self.compile_expr(node.cond)
@@ -676,7 +677,7 @@ class BytecodeCompiler:
         var = node.init.target
         tmp = self.tmp_depth
         self.tmp_depth += 1
-        self.line_num(node.line)
+        self.line_num(node)
         self.emit("PutTmp", tmp, "Создать временную ячейку границы")
         self.emit("LdTmp", tmp, "Ячейка границы")
         self.compile_expr(node.stop)
@@ -688,7 +689,7 @@ class BytecodeCompiler:
         j_exit = self.emit("JmpFalse", 0, "Условие цикла Для ложно -> выход")
         self.loop(ctx, node.body)
         self.compile_stmt(AssignStmt(var, BinOp(UnaryOp("+", var), "+", NumberLit("1")), line=node.line))
-        self.line_num(node.line)
+        self.line_num(node)
         self.emit("Jmp", ctx.top, "На проверку условия цикла Для")
         self.patch(j_exit)
         self.close_loop(ctx)
@@ -701,7 +702,7 @@ class BytecodeCompiler:
         for i, (cond, body) in enumerate(node.branches):
             if i:
                 # строка условия ИначеЕсли: иначе ошибка в нём — со строкой Если
-                self.line_num(cond.line)
+                self.line_num(cond)
             self.compile_expr(cond)
             j_false = self.emit("JmpFalse", 0, "Если ложь -> следующая ветка")
             self.compile_body(body)
@@ -720,7 +721,7 @@ class BytecodeCompiler:
         for i, (vals, body) in enumerate(node.cases):
             body_jumps = []
             for v in vals:
-                self.line_num(v.line)  # строка значения Кейс
+                self.line_num(v)  # строка значения Кейс
                 self.compile_expr(subject)
                 self.compile_expr(v)
                 self.emit("Cmp", 0, "Сравнение Выбор")
@@ -744,14 +745,14 @@ class BytecodeCompiler:
         h_idx = self.scope.get(hid)
         tmp = self.tmp_depth
         self.tmp_depth += 1
-        self.line_num(node.line)
+        self.line_num(node)
         self.emit("PutTmp", tmp, f"Создать временную переменную Tmp[{tmp}]")
         self.emit("LdTmp", tmp, f"Загрузить Tmp[{tmp}]")
         self.compile_expr(node.iterable)
         self.emit("Iter", 0, "Получить итератор коллекции")
         self.emit("Assign", 0, "Сохранить итератор во временную переменную")
         ctx = LoopCtx("foreach", self.here(), has_tmp=True)
-        self.line_num(node.line)
+        self.line_num(node)
         self.emit("LdVar", h_idx, f"Служебная переменная {hid}")
         self.emit("LdTmp", tmp, f"Итератор из Tmp[{tmp}]")
         self.emit("Assign", 0, f"{hid} = итератор")
@@ -894,7 +895,7 @@ class _FragmentCompiler(BytecodeCompiler):
         self.addresses: dict[str, int] = {}
         self.jumps: list[tuple[int, str]] = []
 
-    def line_num(self, line: int) -> None:
+    def line_num(self, node: Node) -> None:
         """Во фрагменте сохраняем строку вызова из исходного модуля."""
 
     def compile_body(self, stmts: list[Node]) -> None:

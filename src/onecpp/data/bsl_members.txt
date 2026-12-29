@@ -32,6 +32,30 @@ p	HTTPСоединение	HTTPConnection	Порт	Port
 p	HTTPСоединение	HTTPConnection	Прокси	Proxy
 p	HTTPСоединение	HTTPConnection	Сервер	Host
 p	HTTPСоединение	HTTPConnection	Таймаут	Timeout
+m	БуферДвоичныхДанных	BinaryDataBuffer	Записать	Write	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	ЗаписатьПобитовоеИ	WriteBitwiseAnd	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	ЗаписатьПобитовоеИли	WriteBitwiseOr	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	ЗаписатьПобитовоеИНе	WriteBitwiseAndNot	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	ЗаписатьПобитовоеИсключительноеИли	WriteBitwiseXor	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	ЗаписатьЦелое16	WriteInt16	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	ЗаписатьЦелое32	WriteInt32	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	ЗаписатьЦелое64	WriteInt64	2	3	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	Инвертировать	Invert	0	2	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	Перевернуть	Reverse	0	0	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	Получить	Get	1	1	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	ПолучитьСрез	GetSlice	1	2	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	Прочитать	Read	2	2	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	ПрочитатьЦелое16	ReadInt16	1	2	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	ПрочитатьЦелое32	ReadInt32	1	2	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	ПрочитатьЦелое64	ReadInt64	1	2	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	Разделить	Split	0	1	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	Скопировать	Copy	0	0	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	Соединить	Concat	1	1	f
+m	БуферДвоичныхДанных	BinaryDataBuffer	Установить	Set	2	2	p
+m	БуферДвоичныхДанных	BinaryDataBuffer	УстановитьТолькоЧтение	SetReadOnly	0	0	p
+p	БуферДвоичныхДанных	BinaryDataBuffer	ПорядокБайтов	ByteOrder
+p	БуферДвоичныхДанных	BinaryDataBuffer	Размер	Size
+p	БуферДвоичныхДанных	BinaryDataBuffer	ТолькоЧтение	ReadOnly
 m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Владелец	Owner	0	0	f
 m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Выбрать	Select	0	3	f
 m	ВыборкаИзРезультатаЗапроса	QueryResultSelection	Группировка	Group	0	0	f
@@ -128,6 +152,65 @@ p	ОписаниеТипов	TypeDescription	КвалификаторыДаты	
 p	ОписаниеТипов	TypeDescription	КвалификаторыДвоичныхДанных	BinaryDataQualifiers
 p	ОписаниеТипов	TypeDescription	КвалификаторыСтроки	StringQualifiers
 p	ОписаниеТипов	TypeDescription	КвалификаторыЧисла	NumberQualifiers
+m	Поток	Stream	Закрыть	Close	0	0	p
+m	Поток	Stream	ЗакрытьАсинх	CloseAsync	0	0	f
+m	Поток	Stream	Записать	Write	3	3	p
+m	Поток	Stream	ЗаписатьАсинх	WriteAsync	3	3	f
+m	Поток	Stream	КопироватьВ	CopyTo	1	2	f
+m	Поток	Stream	КопироватьВАсинх	CopyToAsync	1	2	f
+m	Поток	Stream	НачатьЗакрытие	BeginClose	1	1	p
+m	Поток	Stream	НачатьЗапись	BeginWrite	4	4	p
+m	Поток	Stream	НачатьКопированиеВ	BeginCopyTo	2	3	p
+m	Поток	Stream	НачатьПереход	BeginSeek	2	3	p
+m	Поток	Stream	НачатьПолучениеРазмера	BeginGetSize	0	1	p
+m	Поток	Stream	НачатьСбросБуферов	BeginFlush	1	1	p
+m	Поток	Stream	НачатьУстановкуРазмера	BeginSetSize	2	2	p
+m	Поток	Stream	НачатьЧтение	BeginRead	4	4	p
+m	Поток	Stream	Перейти	Seek	1	2	f
+m	Поток	Stream	ПерейтиАсинх	SeekAsync	1	2	f
+m	Поток	Stream	ПолучитьПотокТолькоДляЧтения	GetReadonlyStream	0	0	f
+m	Поток	Stream	Прочитать	Read	3	3	f
+m	Поток	Stream	ПрочитатьАсинх	ReadAsync	3	3	f
+m	Поток	Stream	Размер	Size	0	0	f
+m	Поток	Stream	РазмерАсинх	SizeAsync	0	0	f
+m	Поток	Stream	СброситьБуферы	Flush	0	0	p
+m	Поток	Stream	СброситьБуферыАсинх	FlushAsync	0	0	f
+m	Поток	Stream	ТекущаяПозиция	CurrentPosition	0	0	f
+m	Поток	Stream	УстановитьРазмер	SetSize	1	1	p
+m	Поток	Stream	УстановитьРазмерАсинх	SetSizeAsync	1	1	f
+p	Поток	Stream	ДоступнаЗапись	CanWrite
+p	Поток	Stream	ДоступноИзменениеПозиции	CanSeek
+p	Поток	Stream	ДоступноЧтение	CanRead
+m	ПотокВПамяти	MemoryStream	Закрыть	Close	0	0	p
+m	ПотокВПамяти	MemoryStream	ЗакрытьАсинх	CloseAsync	0	0	f
+m	ПотокВПамяти	MemoryStream	ЗакрытьИПолучитьДвоичныеДанные	CloseAndGetBinaryData	0	0	f
+m	ПотокВПамяти	MemoryStream	Записать	Write	3	3	p
+m	ПотокВПамяти	MemoryStream	ЗаписатьАсинх	WriteAsync	3	3	f
+m	ПотокВПамяти	MemoryStream	КопироватьВ	CopyTo	1	2	f
+m	ПотокВПамяти	MemoryStream	КопироватьВАсинх	CopyToAsync	1	2	f
+m	ПотокВПамяти	MemoryStream	НачатьЗакрытие	BeginClose	1	1	p
+m	ПотокВПамяти	MemoryStream	НачатьЗапись	BeginWrite	4	4	p
+m	ПотокВПамяти	MemoryStream	НачатьКопированиеВ	BeginCopyTo	2	3	p
+m	ПотокВПамяти	MemoryStream	НачатьПереход	BeginSeek	2	3	p
+m	ПотокВПамяти	MemoryStream	НачатьПолучениеРазмера	BeginGetSize	0	1	p
+m	ПотокВПамяти	MemoryStream	НачатьСбросБуферов	BeginFlush	1	1	p
+m	ПотокВПамяти	MemoryStream	НачатьУстановкуРазмера	BeginSetSize	2	2	p
+m	ПотокВПамяти	MemoryStream	НачатьЧтение	BeginRead	4	4	p
+m	ПотокВПамяти	MemoryStream	Перейти	Seek	1	2	f
+m	ПотокВПамяти	MemoryStream	ПерейтиАсинх	SeekAsync	1	2	f
+m	ПотокВПамяти	MemoryStream	ПолучитьПотокТолькоДляЧтения	GetReadonlyStream	0	0	f
+m	ПотокВПамяти	MemoryStream	Прочитать	Read	3	3	f
+m	ПотокВПамяти	MemoryStream	ПрочитатьАсинх	ReadAsync	3	3	f
+m	ПотокВПамяти	MemoryStream	Размер	Size	0	0	f
+m	ПотокВПамяти	MemoryStream	РазмерАсинх	SizeAsync	0	0	f
+m	ПотокВПамяти	MemoryStream	СброситьБуферы	Flush	0	0	p
+m	ПотокВПамяти	MemoryStream	СброситьБуферыАсинх	FlushAsync	0	0	f
+m	ПотокВПамяти	MemoryStream	ТекущаяПозиция	CurrentPosition	0	0	f
+m	ПотокВПамяти	MemoryStream	УстановитьРазмер	SetSize	1	1	p
+m	ПотокВПамяти	MemoryStream	УстановитьРазмерАсинх	SetSizeAsync	1	1	f
+p	ПотокВПамяти	MemoryStream	ДоступнаЗапись	CanWrite
+p	ПотокВПамяти	MemoryStream	ДоступноИзменениеПозиции	CanSeek
+p	ПотокВПамяти	MemoryStream	ДоступноЧтение	CanRead
 m	РезультатЗапроса	QueryResult	Выбрать	Select	0	3	f
 m	РезультатЗапроса	QueryResult	Выгрузить	Unload	0	1	f
 m	РезультатЗапроса	QueryResult	Пустой	IsEmpty	0	0	f

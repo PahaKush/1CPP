@@ -5,9 +5,10 @@
 
     onecpp bsl программа.1cpp [-o модуль.bsl] [--tabs] [--check] [--comments] [--context …]   транспиляция в код 1С
     onecpp bytecode программа.1cpp [-o листинг.txt]                 листинг байт-кода
-    onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--now ДАТА] [--timeout С] [арг ...]
-    onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА] [арг ...]
-    onecpp test файл.1cpp|модуль.bsl|каталог [-k ИМЯ] [--strict] [--fail-fast] [--max-steps N] [--now ДАТА]
+    onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--now ДАТА]
+               [--file-root КАТАЛОГ [--allow-write]] [--timeout С] [арг ...]
+    onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ [--allow-write]] [арг ...]
+    onecpp test файл.1cpp|модуль.bsl|каталог [-k ИМЯ] [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ]
     onecpp check программа.1cpp [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] [--module common]   только разбор и
                                                                     проверки (common — общий модуль: без Перем и тела)
     onecpp check каталог [--strict] [--info] [--style] [--extern ФАЙЛ] [--context …] то же для конфигурации: <Имя>.1cpp —
@@ -246,12 +247,33 @@ def _check_dir(path: Path, strict: bool, info: bool, extern: frozenset[str] = fr
     return 2 if errors else 1 if strict and warnings else 0
 
 
+def _execute_vm(program, a, entry):
+    from .local_files import LocalFiles
+    from .vm import VM
+
+    files = LocalFiles(a.file_root, writable=a.allow_write) if a.file_root is not None else None
+    vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory(), files=files)
+    try:
+        vm.run_main()
+        if entry:
+            result = serialize(vm.deref(vm.call(entry, *[_arg(x) for x in a.args])))
+        vm.files.finish()
+    except BaseException:
+        vm.files.abort()
+        raise
+    finally:
+        for message in vm.messages:
+            _print(message)
+    if entry:
+        _print(f"=> {result}")
+    return 0
+
+
 def _run_dir(path: Path, a) -> int:
     """onecpp run каталог --entry Модуль.Метод: общие модули каталога (<Имя>.1cpp) склеиваются, как у check каталога
     (onecpp.linker), и выполняются в эмуляторе — тела модулей, затем метод; ошибки — в строках своего модуля."""
     from .bytecode import compile_program
     from .linker import LinkError, link, link_error, module_files, read_modules
-    from .vm import VM
 
     if a.engine != "vm":
         _error(f"{path}: каталог выполняется только в эмуляторе (--engine vm)")
@@ -280,14 +302,7 @@ def _run_dir(path: Path, a) -> int:
         except CompileError as e:
             raise link_error(linked, e) from None
         _warn([linked.display(w) for w in program.warnings], path)
-        vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory())
-        try:
-            vm.run_main()
-            result = vm.deref(vm.call(entry, *[_arg(x) for x in a.args]))
-        finally:
-            for m in vm.messages:
-                _print(m)
-        _print(f"=> {serialize(result)}")
+        return _execute_vm(program, a, entry)
     except LinkError as e:
         where = files.get(e.module, path)
         _error(f"{_where(where, e.line, e.col)}: {e.message}")
@@ -311,7 +326,6 @@ def _run_dir(path: Path, a) -> int:
     except (OSError, ValueError) as e:
         _error(f"{path}: {e}")
         return 2
-    return 0
 
 
 def _module_tree(root: Path, suffix: str, *, on_error=None) -> list[Path]:
@@ -441,21 +455,10 @@ def _run_file(module, a) -> int:
         return 0
 
     from .bytecode import compile_program
-    from .vm import VM
 
     program = compile_program(module)
     _warn(program.warnings, path)
-    vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory())
-    try:
-        vm.run_main()
-        result = vm.deref(vm.call(a.entry, *[_arg(x) for x in a.args])) if a.entry else None
-    finally:
-        # Сообщения до ошибки выполнения видны и в ВМ, и в OneScript.
-        for m in vm.messages:
-            _print(m)
-    if a.entry:
-        _print(f"=> {serialize(result)}")
-    return 0
+    return _execute_vm(program, a, a.entry)
 
 
 def _vm_source(path: Path, source: str):
@@ -470,6 +473,8 @@ def _test(path: Path, a) -> int:
     from collections import Counter
 
     from .linker import LinkError, link, module_files, read_modules
+    from .local_files import LocalFiles
+    from .storage import MemoryFiles
     from .testing import run_tests
     from .vm import DEFAULT_MAX_STEPS
 
@@ -497,7 +502,8 @@ def _test(path: Path, a) -> int:
         else:
             _error(f"{path}: укажите файл .1cpp, .bsl или каталог общих модулей")
             return 2
-        results = run_tests(source, select=lambda c: pattern in c.title.casefold(),
+        files_factory = LocalFiles(a.file_root).fork if a.file_root is not None else MemoryFiles
+        results = run_tests(source, select=lambda c: pattern in c.title.casefold(), files_factory=files_factory,
                             clock_factory=a.clock_factory, max_steps=a.max_steps or DEFAULT_MAX_STEPS)
         for result in results:
             status = result.status
@@ -546,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bc = sub.add_parser("bytecode", help="листинг байт-кода")
     p_bc.add_argument("file")
     p_bc.add_argument("-o", "--output")
-    p_run = sub.add_parser("run", help="выполнить в эмуляторе")
+    p_run = sub.add_parser("run", help="выполнить в эмуляторе", allow_abbrev=False)
     p_run.add_argument("file", help="программа .1cpp, модуль .bsl (ВМ) или каталог общих модулей <Имя>.1cpp (тогда "
                                     "--entry Модуль.Метод)")
     p_run.add_argument("--engine", choices=["vm", "oscript"], default="vm",
@@ -555,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-steps", type=_positive_int, default=None,
                        help="эмулятор: остановиться после N операций (по умолчанию предела нет)")
     p_run.add_argument("--language", metavar="КОД", help="эмулятор: язык НСтр (по умолчанию ru)")
+    p_run.add_argument("--allow-write", action="store_true",
+                       help="сохранить изменения и удаления в --file-root после успешного запуска")
     p_run.add_argument("--config", metavar="ВЫГРУЗКА",
                        help="проверять отсутствие производных типов по полной выгрузке конфигурации (эмулятор)")
     p_run.add_argument("--absent-type", action="append", default=[], metavar="ИМЯ",
@@ -564,13 +572,14 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--timeout", type=_positive_int, default=120,
                        help="OneScript: остановить через столько секунд (по умолчанию 120)")
     p_run.add_argument("args", nargs="*")
-    p_test = sub.add_parser("test", help="выполнить тесты в отдельных ВМ")
+    p_test = sub.add_parser("test", help="выполнить тесты в отдельных ВМ", allow_abbrev=False)
     p_test.add_argument("file", help="файл .1cpp, .bsl или каталог общих модулей")
     p_test.add_argument("-k", dest="keyword", default="", metavar="ИМЯ", help="часть имени теста без учёта регистра")
     p_test.add_argument("--strict", action="store_true", help="считать пропущенный тест ошибкой")
     p_test.add_argument("--fail-fast", action="store_true", help="остановиться на первой ошибке")
     p_test.add_argument("--max-steps", type=_positive_int, help="лимит инструкций на один случай")
     for parser in (p_run, p_test):
+        parser.add_argument("--file-root", metavar="КАТАЛОГ", help="загрузить в ВМ снимок локального каталога")
         parser.add_argument("--now", dest="clock_factory", type=_clock_factory, default=Clock, metavar="ДАТА",
                             help="начало виртуального времени ВМ, например 2024-02-29T23:59:59.999+03:00 (без зоны UTC)")
     p_chk = sub.add_parser("check", help="статический анализ: ошибки компиляции и предупреждения (onecpp.lint)")
@@ -612,6 +621,12 @@ def main(argv: list[str] | None = None) -> int:
         if rest:
             a = p_run.parse_intermixed_args(argv[1:])
         a.command = "run"
+        if a.allow_write and not a.file_root:
+            _error("Для --allow-write нужен --file-root")
+            return 2
+        if a.engine != "vm" and a.file_root is not None:
+            _error("Параметр --file-root действует только в эмуляторе")
+            return 2
         if a.engine != "vm" and a.clock_factory is not Clock:
             _error("Параметр --now действует только в эмуляторе")
             return 2

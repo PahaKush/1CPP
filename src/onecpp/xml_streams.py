@@ -3,6 +3,7 @@
 
 """Потоковые объекты XML для строк в памяти."""
 
+import codecs
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -17,6 +18,7 @@ _START = "НачалоЭлемента"
 _END = "КонецЭлемента"
 _PI = "ИнструкцияОбработки"
 _CHUNK = 4096
+_ENCODING = re.compile(br"""<\?xml(?=\s)[^?>]*?\sencoding\s*=\s*['"]([a-zA-Z0-9._-]+)['"]""")
 
 
 def _check_depth(depth):
@@ -84,7 +86,24 @@ def _diagnostic(line, column, reason):
     return rt.to_utf16(f"Ошибка разбора XML:  - [{line},{column}]\nФатальная ошибка: \n{reason}\n")
 
 
+def _utf8_source(data):
+    # Без BOM и объявления 1С не угадывает UTF-16 по нулевым байтам, в отличие от Expat.
+    if data[1:2] == b"\0":
+        reason = "Char 0x0 out of allowed range" if data.startswith(b"<") else "Document is empty"
+        raise ValueError(_diagnostic(1, 2, reason))
+    try:
+        source = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        sample = " ".join(f"0x{b:02X}" for b in data[error.start:error.start + 4])
+        reason = f"Input is not proper UTF-8, indicate encoding !\nBytes: {sample}"
+        raise ValueError(_diagnostic(*_position(data, error.start), reason)) from None
+    rt.check_length(rt.utf16_length(source), "ЧтениеXML")
+    return source
+
+
 def _events(source):
+    if isinstance(source, bytes):
+        source = _utf8_source(source)
     parser = expat.ParserCreate()
     stack = []
     pending = []
@@ -162,12 +181,41 @@ def _events(source):
 
 class XMLReader(TextStream):
     TYPE = "ЧтениеXML"
+    READ_ONLY = ("Имя", "ЛокальноеИмя", "Значение", "ИмеетИмя", "ИмеетЗначение", "ТипУзла")
 
     @staticmethod
     def _check_settings(key, args):
         for index, value in enumerate(args[1:3], 2):
             if value is not None:
                 raise rt._context_error(key, reason=rt.parameter_reason(index))
+
+    def open_options(self, key, args):
+        from .file_io import codec
+
+        self._check_settings(key, args)
+        value = args[3] if len(args) > 3 else None
+        if value is not None and not isinstance(value, str):
+            # У потока 8.3.27 указывает параметр 2 при передаче перечисления кодировки.
+            enum = isinstance(value, rt.EnumValue) and value.enum == "КодировкаТекста"
+            index = 2 if key == "ОткрытьПоток" and enum else 4
+            raise rt._context_error(key, reason=rt.parameter_reason(index))
+        return (codec(value) if value else None), False
+
+    def load_source(self, data, encoding):
+        from .file_io import codec
+
+        if not encoding and data.startswith((codecs.BOM_UTF16_LE, b"<\x00?\x00")):
+            encoding = "utf-16-le"
+        data = data.removeprefix(codecs.BOM_UTF8)
+        # У однобайтной разметки 1С учитывает объявление и после BOM UTF-8.
+        if not encoding and (match := _ENCODING.match(data)):
+            encoding = codec(match[1].decode("ascii"))
+            if encoding == "utf-16-le":
+                encoding = "utf-8"
+        if encoding and encoding != "utf-8":
+            super().load_source(data, encoding)
+        else:
+            self._reset(_events(data))
 
     def __init__(self):
         self._reset(None)
@@ -191,7 +239,7 @@ class XMLReader(TextStream):
             return node.kind in ("Текст", _PI)
         return super().property_value(key)
 
-    def invoke(self, key, args):
+    def process(self, key, args):
         if key == "УстановитьСтроку":
             self._check_settings(key, args)
             self._reset(_events(rt.from_utf16(self.source(key, args[0]))))
@@ -213,7 +261,7 @@ class XMLReader(TextStream):
                 name = self.names[index]
             return name if key == "ИмяАтрибута" else (self.node.attrs or {}).get(name)
         else:
-            return super().invoke(key, args)
+            return super().process(key, args)
 
     def _skip(self, key):
         if self.node.kind == "Ничего":
@@ -268,6 +316,13 @@ class XMLWriter(TextWriter):
     TYPE = "ЗаписьXML"
     unopened = "Не установлен приемник XML"
 
+    def open(self, key, args):
+        super().open(key, args)
+        label = args[1] if len(args) > 1 else None
+        self.label = label if isinstance(label, str) else {
+            "utf-8": "UTF-8", "utf-16-le": "UTF-16LE", "cp1251": "cp-1251", "cp866": "cp-866",
+        }[self.encoding]
+
     def start(self, label=None):
         if label is not None and not isinstance(label, str):
             raise rt._context_error("УстановитьСтроку", reason=rt.parameter_reason(1))
@@ -314,7 +369,7 @@ class XMLWriter(TextWriter):
         top = self.stack[-1] if self.stack else None
         pending = top is not None and top.attrs is not None
         prefix = ">" if pending else ""
-        newline = "\n"
+        newline = "\r\n" if self.encoding else "\n"
         indent = newline + "\t" * len(self.stack) if self.parts else ""
         if key == "ЗаписатьНачалоЭлемента" and (top or not self.root_started):
             _check_depth(len(self.stack) + 1)

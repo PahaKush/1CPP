@@ -323,8 +323,19 @@ class BinaryData(PlatformObject):
         self.data = data
 
     def call(self, name: str, args: list, as_func: bool):
-        if name.lower() in {"записать", "write", "открытьпотокдлячтения", "openstreamforread"}:
-            raise EmulatorLimit(f"ДвоичныеДанные.{name} требует файлов или потоков — запустите программу в 1С")
+        if name.lower() in {"записать", "write", "записатьасинх", "writeasync"}:
+            from .file_io import deferred, write_binary
+            from .runtime import check_method_args
+
+            asynchronous = name.lower() in {"записатьасинх", "writeasync"}
+            check_method_args(name, args, as_func, 0, 1, asynchronous)
+            return (deferred(write_binary) if asynchronous else write_binary)(self.data, *args)
+        if name.lower() in {"открытьпотокдлячтения", "openstreamforread"}:
+            from .binary_streams import MemoryStream
+            from .runtime import check_method_args
+
+            check_method_args(name, args, as_func, 0, 0, True)
+            return MemoryStream(self.data)
         _method(name, self.METHODS, args, as_func)
         return Decimal(len(self.data))
 
