@@ -73,7 +73,7 @@ from .numbers import (  # noqa: F401 — числовые функции ост�
     round_number,
     to_number,
 )
-from .runtime_base import _UNKNOWN_CAUSE, NBSP, WHITESPACE_1C, EmulatorLimit, ErrorInfo, OneCError
+from .runtime_base import _UNKNOWN_CAUSE, NBSP, WHITESPACE_1C, EmulatorLimit, ErrorInfo, OneCError, from_utf16
 from .signatures import platform_signatures
 
 
@@ -625,7 +625,6 @@ def present(v) -> str:
 
 
 _ASTRAL = re.compile("[\U00010000-\U0010ffff]")
-_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def to_utf16(s: str) -> str:
@@ -634,13 +633,6 @@ def to_utf16(s: str) -> str:
         return chr(0xD800 + (code >> 10)) + chr(0xDC00 + (code & 0x3FF))
 
     return _ASTRAL.sub(pair, s) if _ASTRAL.search(s) else s
-
-
-def from_utf16(s: str) -> str:
-    """Пары суррогатов -> символ; одиночный суррогат остаётся как есть."""
-    if not _SURROGATE.search(s):
-        return s
-    return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
 
 
 def _python_scalar(v):

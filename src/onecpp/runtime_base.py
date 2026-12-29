@@ -5,9 +5,18 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 NBSP = chr(0xA0)  # неразрывный пробел: разделитель групп разрядов в 1С
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def from_utf16(s: str) -> str:
+    """Пары суррогатов -> символ; одиночный суррогат остаётся как есть."""
+    if not _SURROGATE.search(s):
+        return s
+    return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
 
 
 WHITESPACE_1C = "".join(chr(c) for c in range(0x10000) if chr(c).isspace()) + "᠎"

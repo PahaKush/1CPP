@@ -452,43 +452,46 @@ class ValueListItem(PlatformObject):
         return "<Пустое значение>" if self.value is None else present(self.value)
 
 
-_SORT_RANK = ((type(None), 0), (type(NULL), 1), (bool, 2), (Decimal, 3), (str, 4), (_dt.datetime, 5),
-              (UUIDValue, 6), (Array, 7), (Structure, 8), (TypeValue, 9))
-_UNORDERED_RANKS = frozenset({6, 7, 8, 9})
-_SORT_TYPE_RANK = {TYPES[name]: i for i, name in enumerate((
-    "Булево", "Дата", "ДеревоЗначений", "Массив", "Неопределено", "Соответствие", "СписокЗначений",
-    "Строка", "Структура", "ТаблицаЗначений", "Тип", "УникальныйИдентификатор", "Число",
-))}
+_SORT_PRIMITIVES = {cls: i for i, cls in enumerate((type(None), type(NULL), bool, Decimal, str, _dt.datetime))}
+_SORT_TYPES = frozenset(TYPES.values()) - {TYPES["Обещание"]}
+_SORT_OBJECTS = _SORT_TYPES - {TYPES["Запрос"], TYPES["ОтчетОбъект"]}
 
 
-def _sort_key(v):
-    rank = next((r for t, r in _SORT_RANK if type(v) is t), None)
-    if rank is None:
-        raise EmulatorLimit(f"сортировка по значению: порядок значений типа {type_name(v)} эмулятору неизвестен — "
+def _sort_text(value) -> str:
+    if type_of(value) not in _SORT_OBJECTS:
+        raise EmulatorLimit(f"сортировка по значению: порядок значений типа {type_name(value)} эмулятору неизвестен — "
                             "запустите программу в 1С")
-    if rank == 2:
-        return rank, int(v)
-    if rank in (3, 5):
-        return rank, v
-    if rank == 4:
-        return rank, collation_key(v, for_sort=True)[:2]
-    return rank, _SORT_TYPE_RANK.get(v, 0) if isinstance(v, TypeValue) else 0
+    if isinstance(value, (ValueList, ValueListItem)):
+        items = value.items if isinstance(value, ValueList) else (value,)
+        if any(not item.presentation and isinstance(item.value, (ValueList, ValueListItem)) for item in items):
+            raise EmulatorLimit("сортировка: вложенный список значений без явного представления")
+    if isinstance(value, BinaryData):
+        check_collection_work(len(value.data) * 3, "Сортировка двоичных данных")
+    return present(value)
 
 
 def _sort_keys(values) -> list[tuple]:
-    """Повторы одного Тип допустимы даже вне измеренного набора."""
-    seen = {}
+    """Один набор ключей на колонку. Порядок разных Тип известен только для измеренного набора."""
+    first_type = None
     keys = []
+    texts = {}
     for value in values:
-        key = _sort_key(value)
-        rank = key[0]
-        if rank in _UNORDERED_RANKS:
-            if rank in seen and not (isinstance(value, TypeValue) and (
-                    value is seen[rank] or value in _SORT_TYPE_RANK and seen[rank] in _SORT_TYPE_RANK)):
-                raise EmulatorLimit("сортировка: порядок двух значений одного типа (УникальныйИдентификатор, "
-                                    "Массив, Структура, Тип) эмулятору неизвестен — запустите программу в 1С")
-            seen[rank] = value
-        keys.append(key)
+        rank = _SORT_PRIMITIVES.get(type(value))
+        if rank is not None and not isinstance(value, str):
+            keys.append((rank, value))
+            continue
+        if isinstance(value, TypeValue):
+            if first_type is None:
+                first_type = value
+            elif value is not first_type and (value not in _SORT_TYPES or first_type not in _SORT_TYPES):
+                raise EmulatorLimit("сортировка: порядок двух значений типа Тип эмулятору неизвестен — запустите в 1С")
+            rank = len(_SORT_PRIMITIVES) + 1
+        elif rank is None:
+            rank = len(_SORT_PRIMITIVES)
+        text = value if isinstance(value, str) else _sort_text(value)
+        if text not in texts:
+            texts[text] = collation_key(text, for_sort=True)[:2]
+        keys.append((rank, texts[text]))
     return keys
 
 

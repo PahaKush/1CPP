@@ -9,11 +9,14 @@ import re
 import unicodedata
 from functools import cache
 
-from .runtime_base import EmulatorLimit
+from .runtime_base import EmulatorLimit, from_utf16
 
 COLLATION_ORDER = (
     "\t\n\x0b\x0c\r "
-    "_-–—,;:!¡?¿.·'‘’‚‹›\"“”„«»()[]{}@*/\\&#%‰†‡•`^§¶©®°+±÷×<=>¬|¦~¤¢$£¥€"
+    "_-–—,;:!¡?¿.·'‘’‚‹›\"“”„«»()[]{}@*/\\&#%‰†‡•`^§¶©®°+±÷×<=>¬|¦~"
+    "𝄞🌍🍎🎉🎵🐍👍💡💩💻📁📄📦🔥🔧😁😂😃😄😅😆😇😈😉😊😋😌😍😎😏😐😒😓😔😖😘😚😜😝😞"
+    "😠😡😢😣😤😥😨😩😪😫😭😰😱😲😳😵😶😷😸😹😺😻😼😽😾😿🙀🙅🙆🙇🙈🙉🙊🙋🙌🙍🙎🙏🚀"
+    "¤¢$£¥€"
     "0123456789"
     "abcdefghijklmnopqrstuvwxyz"
     "αβγδεζηθικλμνξοπρστυφχψω"
@@ -21,6 +24,8 @@ COLLATION_ORDER = (
 )
 _PRIMARY = {ch: i + 1 for i, ch in enumerate(COLLATION_ORDER)}
 _UNKNOWN_PRIMARY = 0x100000  # неизвестный символ — после всех букв таблицы, по коду
+_AFTER_BMP = "𠀀😀😑😕😗😙😛😟😦😧😬😮😯😴🙁🙂🙃🙄🧪"
+_PRIMARY.update({ch: _UNKNOWN_PRIMARY + 0x10000 + i for i, ch in enumerate(_AFTER_BMP)})
 _MARKS = {0x301: 1, 0x300: 2, 0x306: 3, 0x302: 4, 0x30C: 5, 0x30A: 6, 0x308: 7, 0x303: 8, 0x307: 9,
           0x328: 10, 0x304: 11, 0x323: 12}
 _UPTURN = 13  # ґ = г со знаком: «г < ѓ < ґ», «ґа» < «гб»
@@ -63,10 +68,11 @@ _NON_BMP_OR_SURROGATE = re.compile("[\ud800-\udfff\U00010000-\U0010ffff]")
 
 def collation_key(text: str, *, for_sort: bool = False) -> tuple:
     """Ключ сравнения: сначала все буквы, потом все знаки, потом регистры — как уровни ICU."""
-    if _NON_BMP_OR_SURROGATE.search(text):
+    text = from_utf16(text)
+    if any(m[0] not in _PRIMARY for m in _NON_BMP_OR_SURROGATE.finditer(text)):
         operation = "сортировка" if for_sort else "сравнение на больше-меньше"
-        raise EmulatorLimit(f"{operation} строк с символами вне BMP (эмодзи) — порядок 1С эмулятору "
-                            "неизвестен: запустите программу в 1С")
+        raise EmulatorLimit(f"{operation} строк с символами вне BMP или неполной парой UTF-16 — "
+                            "порядок неизвестен, запустите программу в 1С")
     elements = [e for ch in text for e in _char_elements(ch)]
     return (
         tuple(p for p, _, _ in elements if p),
