@@ -20,7 +20,7 @@ from ..nodes import (
     Node,
     VarRef,
 )
-from ..platform_data import global_argument_effects, method_argument_outputs
+from ..platform_data import global_argument_effects, method_write_args
 from ..symbols import declared_names
 from .common import (
     Scope,
@@ -271,13 +271,6 @@ class Effects:
         writes = self.effects[m.name.lower()]["writes_pos"]
         return [a for i, _, a in self.byref_args(call) if i in writes]
 
-    def method_write_args(self, call: MethodCall, types: dict[str, str]) -> tuple[Node, ...]:
-        kind = self.expr_type(call.obj, types)
-        positions = method_argument_outputs(kind, call.method)
-        if positions is None:
-            return tuple(call.args)
-        return tuple(arg for i, arg in enumerate(call.args) if i in positions)
-
     def overwritten(self, call: Node, types: dict[str, str]) -> list[VarRef]:
         """Переменные, которые вызов может переписать. Свой метод — переданные в параметры, которые он меняет
         (out_args). Функция не из встроенных и не своя (ЗапуститьПриложение(…, КодВозврата), метод общего модуля без
@@ -292,7 +285,7 @@ class Effects:
                 return []
             args = global_argument_effects(key).written(call.args)
         elif isinstance(call, MethodCall):
-            args = self.method_write_args(call, types)
+            args = method_write_args(self.expr_type(call.obj, types), call.method, call.args)
         else:
             return []
         return [c for a in args for c in byref_cells(a) if isinstance(c, VarRef)]

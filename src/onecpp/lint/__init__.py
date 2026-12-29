@@ -140,7 +140,7 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
         if (d.code == "B005" and d.kind in ("p", "e") and config
                 and (d.name.lower() in THIS_OBJECT
                      or kind.directives and (d.name.lower() in FORM_CONTEXT_VALUES or d.name.lower() in ABSENT_VALUES)
-                     or config.complete and config.kind == "Common" and d.name.lower() in common_value_modes())):
+                     or config.complete and kind.measured_values and d.name.lower() in common_value_modes())):
             continue  # E100 или W100 сообщает о том же чтении по исходному дереву.
         line = t.source_line(d.line)
         if d.code not in PLATFORM_CODES or not line or not 1 <= d.line <= len(bsl_lines) \

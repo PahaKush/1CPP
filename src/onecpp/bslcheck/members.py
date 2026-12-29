@@ -14,19 +14,20 @@ from typing import TYPE_CHECKING
 from .. import bsl_parser
 from ..ast_utils import compile_side
 from ..bsl_lexer import Tok
-from ..bsl_results import member_type, query_chain, returned_types
+from ..bsl_results import member_type, method_index, query_chain, returned_types
 from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKind, method_views
 from ..lexer import EVALUATE_WORDS
-from ..metadata_flow import metadata_results, written_arguments
+from ..metadata_flow import CallBindings, metadata_results
 from ..metadata_types import METADATA_ROOTS
 from ..platform_data import QUERY_TYPES, platform_members, platform_type_names, preserves_args
+from ..symbols import Symbols
 from .diagnostics import Diagnostic
 
 if TYPE_CHECKING:
     from ..bsl_views import PreprocLine
 
 
-def _branch_fact(cond, previous, outer):
+def _branch_fact(cond, previous, symbols):
     if isinstance(cond, bsl_parser.Bin) and cond.op in ("=", "<>"):
         for value, name in ((cond.left, cond.right), (cond.right, cond.left)):
             if (isinstance(value, bsl_parser.Call) and value.name.lower() in ("типзнч", "typeof")
@@ -38,9 +39,9 @@ def _branch_fact(cond, previous, outer):
     if (isinstance(cond, bsl_parser.Method) and cond.name.lower() in ("свойство", "property")
             and isinstance(cond.obj, bsl_parser.Name) and len(cond.args) == 2
             and isinstance(cond.args[0], bsl_parser.Lit) and cond.args[0].kind == "str"
-            and isinstance(cond.args[1], bsl_parser.Name) and cond.args[1].name.lower() not in outer
+            and isinstance(cond.args[1], bsl_parser.Name) and not symbols.may_alias(cond.args[1].name)
             and isinstance(previous, bsl_parser.Assign) and isinstance(previous.target, bsl_parser.Name)
-            and previous.target.name.lower() == cond.obj.name.lower() and cond.obj.name.lower() not in outer
+            and previous.target.name.lower() == cond.obj.name.lower() and not symbols.may_alias(cond.obj.name)
             and isinstance(previous.value, bsl_parser.New)
             and (previous.value.type_name or "").lower() in ("структура", "structure")):
         args = previous.value.args or []
@@ -60,19 +61,18 @@ def _shared_types(paths):
     return {key: t for key, t in live[0].items() if all(path.get(key) == t for path in live[1:])}
 
 
-def _guarded_receivers(body, nodes, outer, own, queries, dependents, assigned_type):
+def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, dependents, assigned_type):
     """Тип получателя в точке обращения. Переход на метку может обойти проверку."""
     b = bsl_parser
-    # В резервном потоке Pre разделяет несовместимые пути. Их нельзя обходить как один блок.
-    if not queries and not any(isinstance(n, (b.If, b.ForTo)) for n in nodes):
-        return {}
-    if any(isinstance(n, (b.Goto, b.Label, b.Pre)) for n in nodes):
+    if not tracked and not any(isinstance(n, (b.If, b.ForTo)) for n in nodes):
         return {}
     facts = {}
 
     def forget(state, key):
         # Смена источника снимает уточнение по всей цепочке запроса на этом пути.
         pending = [key]
+        if symbols.params and symbols.may_alias(key):
+            pending.extend(name for name in state if symbols.possible_alias(name, key))
         while pending:
             name = pending.pop()
             if state.pop(name, None) is not None:
@@ -94,18 +94,22 @@ def _guarded_receivers(body, nodes, outer, own, queries, dependents, assigned_ty
             if not writes_only and isinstance(n, (b.Method, b.Prop)) and isinstance(n.obj, b.Name):
                 uses.append(n)
             if isinstance(n, (b.Call, b.Method, b.New, b.Await)):
-                if isinstance(n, b.Call) and n.name.lower() not in own and preserves_args(n.name):
+                if isinstance(n, b.Call) and n.name.lower() not in bindings.own and preserves_args(n.name):
                     continue
                 calls.append(n)
-                for arg in written_arguments(n, own):
-                    for x in _bsl_byref_names(arg):
-                        forget(state, x.name.lower())
+        for call in calls:
+            # Вложенный вызов или предыдущая итерация могут заменить сам получатель.
+            kind = None
+            if not writes_only and len(calls) == 1 and isinstance(call, b.Method) and call.args:
+                kind = assigned_type(call.obj, state)
+            for name in bindings.written_names(call, kind):
+                forget(state, name)
         for use in uses:
             key = use.obj.name.lower()
-            if key in state and (key not in outer or all(call is use for call in calls)):
+            if key in state and (not symbols.may_alias(key) or all(call is use for call in calls)):
                 facts[id(use.obj)] = state[key]
         if calls:
-            written.update(outer.intersection(state))
+            written.update(key for key in state if symbols.may_alias(key))
         for key in written:
             forget(state, key)
 
@@ -116,7 +120,7 @@ def _guarded_receivers(body, nodes, outer, own, queries, dependents, assigned_ty
                 for j, (cond, branch, _, _) in enumerate(stmt.branches):
                     inspect(cond, state)
                     yes = state.copy()
-                    key, t = _branch_fact(cond, block[i - 1] if i and not j else None, outer)
+                    key, t = _branch_fact(cond, block[i - 1] if i and not j else None, symbols)
                     if t:
                         if isinstance(cond, b.Bin) and cond.op == "<>":
                             state[key] = t
@@ -141,10 +145,10 @@ def _guarded_receivers(body, nodes, outer, own, queries, dependents, assigned_ty
                     inspect(stmt.start, state)
                     # К вычислению верхней границы счётчику уже присвоено начало.
                     key = stmt.var.lower()
-                    if (key not in outer or key in state) and _literal_type(stmt.start) == "Число":
+                    known = not symbols.may_alias(key) or key in state
+                    forget(state, key)
+                    if known and _literal_type(stmt.start) == "Число":
                         state[key] = "Число"
-                    else:
-                        forget(state, key)
                     inspect(stmt.stop, state)
                     forget(state, key)
                 # Повторный вход и выход возможны после любой итерации.
@@ -154,7 +158,7 @@ def _guarded_receivers(body, nodes, outer, own, queries, dependents, assigned_ty
                 if isinstance(stmt, b.Assign) and isinstance(stmt.target, b.Name):
                     key = stmt.target.name.lower()
                     inspect(stmt.value, state)
-                    t = assigned_type(stmt.value, state) if key in queries else None
+                    t = assigned_type(stmt.value, state) if key in tracked else None
                     forget(state, key)
                     if t:
                         state[key] = t
@@ -177,17 +181,6 @@ def member_constructor_re():
     return re.compile(rf"(?i)(?:новый|new)\s+(?:{names})(?!\w)")
 
 
-def _bsl_byref_names(arg):
-    """Только переменная сама аргументом или ветками ?: — не любое имя внутри вычисления."""
-    stack = [arg]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, bsl_parser.Name):
-            yield node
-        elif isinstance(node, bsl_parser.Tern):
-            stack.extend((node.other, node.then))
-
-
 _LITERAL_TYPES = {"str": "Строка", "num": "Число", "true": "Булево", "false": "Булево", "date": "Дата"}
 
 
@@ -202,8 +195,8 @@ def _literal_type(value):
 
 def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None, pre: tuple[PreprocLine, ...] = ()
                   ) -> list[Diagnostic]:
-    """B018 по AST BSL. Для цепочки запроса нужен тип в точке чтения, для прочих локальных
-    значений обычно требуется согласие всех записей. У реквизита тип может задать сама схема."""
+    """B018 по AST BSL. Для локальных значений нужен тип в точке чтения.
+    У реквизита тип может задать сама схема."""
     type_names = platform_type_names()
     # Не разбираем каждый модуль с литералами. Достаточно совпадения имени
     # слева от «=» и перед точкой, область и правую часть проверим на дереве.
@@ -227,7 +220,8 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
     out: list[Diagnostic] = []
     module_vars: dict[str, set[str]] = {}
     default = DEFAULT_METHOD_DIRECTIVES.get(kind.default_method) if kind.directives else None
-    returns = {} if pre else returned_types(items, kind, modes, default)
+    own = method_index(items, kind, modes, default)
+    returns = {} if pre else returned_types(items, kind, own)
     for item in items:
         if isinstance(item, bsl_parser.Var):
             side = compile_side(item.directives, default)
@@ -242,88 +236,80 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, config=None,
         out.append(Diagnostic(line, col, "B018", message))
 
     bodies = [(item, item.body) for item in items if isinstance(item, bsl_parser.MethodDecl)]
-    own = {method.name.lower() for method, _ in bodies}
+    bindings = CallBindings(own)
     bodies.append((None, [item for item in items if not isinstance(item, (bsl_parser.MethodDecl, bsl_parser.Var))]))
     for method, body in bodies:
         side, active = None, modes
-        params = set()
         if method is not None:
             i = bisect_left(candidates, method.line)
             if not returns and (i == len(candidates) or candidates[i] > method.end):
                 continue
-            params = {p.name.lower() for p in method.params}
             if kind.directives or kind.contexts is not None or kind.modes is not None:
                 side = compile_side(method.directives, default)
                 active = method_views(side, modes, kind.directives, command=kind.command)
                 if not active:
                     continue
-        local = {name.lower() for item in body if isinstance(item, bsl_parser.Var) for name, _ in item.names}
-        if config is not None:
-            params.update(config.app_vars_for(set(active)) - local)
+        params = {p.name.lower(): p for p in method.params} if method else {}
+        local = frozenset(name.lower() for item in body if isinstance(item, bsl_parser.Var) for name, _ in item.names)
+        outer = config.app_vars_for(set(active)) if config is not None else frozenset()
+        visible = frozenset()
         if not kind.directives or side not in NO_CONTEXT_DIRECTIVES:
-            visible = {name for name, scopes in module_vars.items()
-                       if scopes and (side == "наклиентенасервере" or not scopes.isdisjoint(active))}
-            params.update((visible | kind.attrs) - local)
+            visible = frozenset(name for name, scopes in module_vars.items()
+                                if side == "наклиентенасервере" or not scopes.isdisjoint(active))
+            outer = outer | kind.attrs
+        symbols = Symbols(params, local, visible, outer)
         types: dict[str, str | None] = {}
         nodes = list(bsl_parser.nodes(body))
-        by_value = {p.name.lower() for p in method.params if p.by_val} if method else set()
+        for n in nodes:
+            if pre or not isinstance(n, bsl_parser.Call) or not n.args or not (target := own.get(n.name.lower())):
+                continue
+            callee, target_side, views = target
+            if kind.directives and not kind.command and target_side == "наклиентенасервере":
+                continue
+            if side in NO_CONTEXT_DIRECTIVES and target_side not in NO_CONTEXT_DIRECTIVES:
+                continue
+            if active and all(k in views for k in active):
+                bindings.bind(n, (callee,))
         external = {}
         if qualified:
             # В справочнике экспорта известны только виды полной проверки конфигурации.
             checked = "".join(k for k in active if k in config.modes)
-            shadow = {p.name.lower() for p in method.params} if method else set()
-            shadow.update(module_vars)
-            shadow.update(local)
-            external.update(metadata_results(body, nodes, config, shadow, checked, own, local=local | by_value))
-            hidden = params | shadow
-            hidden.update(n.target.name.lower() for n in nodes
-                          if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name))
-            hidden.update(n.var.lower() for n in nodes if isinstance(n, (bsl_parser.ForEach, bsl_parser.ForTo)))
-            hidden.update(x.name.lower() for call in nodes if isinstance(call, (bsl_parser.Call, bsl_parser.Method))
-                          for arg in written_arguments(call, own) for x in _bsl_byref_names(arg))
-            for n in nodes:
-                if isinstance(n, bsl_parser.Method) and isinstance(n.obj, bsl_parser.Name):
-                    mod = n.obj.name.lower()
-                    if mod not in hidden and mod in config.config_names:
-                        result = config.common_result(mod, n.name.lower(), len(n.args), checked)
-                        if result:
-                            external[id(n)] = result
+            external = metadata_results(body, nodes, config, symbols, checked, bindings)
 
         def assigned_type(expr, state, active=active, external=external):
             return _literal_type(expr) or member_type(expr, state, returns, active, external)
 
         statements = {id(n.expr) for n in nodes if isinstance(n, bsl_parser.CallStmt)}
-        queries = set()
+        # Метки и неразделённые ветки препроцессора могут обойти присваивание.
+        # Только для такого потока оставляем проверку согласия записей всей области.
+        fallback = any(isinstance(n, (bsl_parser.Goto, bsl_parser.Label, bsl_parser.Pre)) for n in nodes)
+        tracked = set()
         dependents = {}
         for n in nodes:
             if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name):
                 key = n.target.name.lower()
-                if key not in params:
-                    # Наличие присваивания на каждом пути проверит обход веток.
+                if not symbols.may_alias(key):
                     source, chain = query_chain(n.value, external)
-                    if chain:
-                        queries.add(key)
-                        if isinstance(source, bsl_parser.Name):
+                    if not fallback:
+                        tracked.add(key)
+                        if chain and isinstance(source, bsl_parser.Name):
                             dependents.setdefault(source.name.lower(), set()).add(key)
                         continue
                     t = assigned_type(n.value, {})
-                    if t in QUERY_TYPES:
-                        queries.add(key)
+                    if chain or key in symbols.params or t in QUERY_TYPES:
+                        t = None
                     types[key] = t if types.get(key, t) == t else None
-            elif isinstance(n, (bsl_parser.ForEach, bsl_parser.ForTo)):
+            elif fallback and isinstance(n, (bsl_parser.ForEach, bsl_parser.ForTo)):
                 types[n.var.lower()] = None
             elif isinstance(n, bsl_parser.Execute) or isinstance(n, bsl_parser.Call) and n.name.lower() in EVALUATE_WORDS:
                 types.clear()
                 break
-            elif isinstance(n, (bsl_parser.Call, bsl_parser.Method)):
-                for arg in written_arguments(n, own):
-                    for x in _bsl_byref_names(arg):
-                        types[x.name.lower()] = None
+            elif fallback and isinstance(n, (bsl_parser.Call, bsl_parser.Method)):
+                for name in bindings.written_names(n):
+                    types[name] = None
         else:
-            # Не восстанавливаем из будущих записей ни результат, ни сам запрос.
-            for key in queries:
-                types.pop(key, None)
-            external.update(_guarded_receivers(body, nodes, params - by_value, own, queries, dependents, assigned_type))
+            if not fallback:
+                external.update(_guarded_receivers(body, nodes, symbols, bindings, tracked, dependents, assigned_type))
         for n in nodes:
             if not isinstance(n, (bsl_parser.Method, bsl_parser.Prop)):
                 continue

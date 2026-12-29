@@ -70,26 +70,34 @@ def _result_type(body, outer):
     return found.pop() if len(found) == 1 else None
 
 
-def returned_types(items, kind: ModuleKind, modes: str, default: str | None, *, exports=False):
-    """Результат собственной функции в данной проекции. Асинх возвращает обещание."""
-    seen = set()
-    globals_ = {n.lower() for decl in items if isinstance(decl, bsl_parser.Var) for n, _ in decl.names}
-    returns = {}
+def method_index(items, kind: ModuleKind, modes: str, default=None):
+    """Однозначные объявления одной проекции для проверки параметров и результатов."""
+    methods = {}
     for m in items:
         if not isinstance(m, bsl_parser.MethodDecl):
             continue
         key = m.name.lower()
-        if key in seen:
-            returns.pop(key, None)
+        if key in methods:
+            methods[key] = None
             continue
-        seen.add(key)
+        side = compile_side(m.directives, default)
+        methods[key] = m, side, method_views(side, modes, kind.directives, command=kind.command)
+    return methods
+
+
+def returned_types(items, kind: ModuleKind, methods, *, exports=False):
+    """Результат собственной функции в данной проекции. Асинх возвращает обещание."""
+    globals_ = {n.lower() for decl in items if isinstance(decl, bsl_parser.Var) for n, _ in decl.names}
+    returns = {}
+    for key, target in methods.items():
+        if target is None:
+            continue
+        m, _, active = target
         if not m.is_func or m.is_async or (exports and not m.export):
             continue
         name = _result_type(m.body, globals_ | kind.attrs | {p.name.lower() for p in m.params})
         if not name:
             continue
-        side = compile_side(m.directives, default)
-        active = method_views(side, modes, kind.directives, command=kind.command)
         required = max((i for i, p in enumerate(m.params, 1) if p.default is None), default=0)
         returns[key] = name, active, required, len(m.params)
     return returns

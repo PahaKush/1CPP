@@ -55,7 +55,7 @@ from ..nodes import (
 )
 from ..paths import literal_number, loop_variable
 from ..platform_data import GLOBAL_CONTEXT_1C, platform_members, platform_type_names
-from ..symbols import declared_names, scope_symbols
+from ..symbols import scope_symbols
 
 PRIMITIVES = {"Число", "Строка", "Булево", "Дата"}
 EMPTY_TYPES = {"Неопределено", "NULL"}
@@ -307,14 +307,14 @@ class Scope:
         # обход каждым заново занимал больше половины времени анализатора
         if self.nodes is None:
             self.nodes = tuple(walk(self.body))
-        self.params = {p.name.lower(): p for p in (self.method.params if self.method else [])}
-        self.declared = declared_names(self.body)
         self.visible_module = self.module_vars - self.shadow if self.method else set(self.module_vars)
         # реквизит и Перем … Экспорт приложения без своей Перем — общая ячейка, как Перем модуля (onecpp.symbols)
         self.visible_outer = self.outer - self.shadow if self.method else set(self.outer)
         # перекрытое параметром или своей Перем (shadow — и у пробного прохода без параметра, param_flow) — не общее
         self.symbols = scope_symbols(self.body, self.method.params if self.method else (), self.visible_module,
                                      self.visible_outer)
+        self.params = self.symbols.params
+        self.declared = self.symbols.declared
 
     @cached_property
     def assignment_targets(self) -> set[int]:

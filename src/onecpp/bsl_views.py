@@ -23,6 +23,11 @@ def _directive_word(text: str) -> str:
     return match.group(1).lower() if match else ""
 
 
+def branch_word_col(text: str, col: int) -> int:
+    """У лишней ветки 1С отмечает слово после # и отступа."""
+    return col + _WORD.match(text).start(1)
+
+
 def condition_views(text: str) -> str | None:
     """Маска всех видов для строки #Если или #ИначеЕсли. None сохраняет текст при сверке неизвестных условий."""
     return _condition_views(text, VIEW_SYMBOLS)
@@ -275,7 +280,7 @@ def _token_intervals(n: int, pre: list[PreprocLine], modes: str, symbols=VIEW_SY
                 unknown_opening = False
             elif directive is not None:
                 message = f"{directive.word} после #Иначе" if stack else f"{directive.word} без #Если"
-                errors.append(CompileError(message, line, col + _WORD.match(text).start(1)))
+                errors.append(CompileError(message, line, branch_word_col(text, col)))
             # Ошибочная развилка не меняет видимость последующего кода.
             continue
         branch_lines.append(entry)

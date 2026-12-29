@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from ..ast_utils import CALLS, walk
 from ..context import ModuleContext, directives_split
+from ..metadata_flow import CallBindings
 from ..nodes import FuncDecl, Module, Node, StringLit, VarRef
 from ..platform_data import GLOBAL_CONTEXT_1C
 from ..semantic import (
@@ -54,10 +55,13 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
         self.variants = method_variants(module)  # больше одного — ветки #Если: эффекты по всем
         # Пересечения объявлений уже проверены при подготовке каждого исходного модуля в его видах.
         self.bound = {}
+        self.bindings = CallBindings(self.variants)
         self.platform_calls = {}
         for call in resolve_calls(self.source_module, context, for_checks=False):
             if call.own:
                 self.bound[id(call.node)] = call.own
+                if audit and call.own_in_all_views:
+                    self.bindings.bind(call.node, call.own)
             if audit and (name := call.platform_name):
                 self.platform_calls[id(call.node)] = name.lower()
         # параметры по позициям всех вариантов: на позиции — параметр первого варианта, у которого она есть

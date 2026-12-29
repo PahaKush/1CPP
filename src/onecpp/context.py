@@ -117,6 +117,11 @@ class ModuleKind:
     def methods_only(self) -> bool:
         return self.common or self.command or self.manager_methods_only
 
+    @property
+    def measured_values(self) -> bool:
+        """Для общих модулей, форм и команд доступность чтения сверена с /CheckModules."""
+        return self.common or self.directives
+
     def forbids_async(self, mode: str, side: str | None) -> bool:
         """Проверка заголовка Асинх в одном активном виде (W319 и B007)."""
         if not self.directives:

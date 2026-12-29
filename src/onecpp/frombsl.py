@@ -63,7 +63,7 @@ from .bsl_parser import (
     nodes,
     tokenize,
 )
-from .bsl_views import project_views
+from .bsl_views import branch_word_col, project_views
 from .errors import CompileError, too_deep
 from .lexer import KEYWORDS as WORDS_1CPP
 from .lexer import RESERVED_PREFIX, RESERVED_SOURCE_NAMES, RESERVED_TYPE_NAMES
@@ -648,6 +648,7 @@ def _local_variants(module: Module) -> Module:
                         (["if", "endif"], ["if", "else", "endif"])
                         or i and items[i - 1].end >= start
                         or i + 1 < len(items) and items[i + 1].line <= method.end):
+                    validate_directives(module)  # Сначала указать непарную директиву, если оборвано само условие.
                     raise BslError("Перем под #Если требует одного условия в начале тела метода", stmt.line, 1)
                 opening, end = bounds[0], bounds[-1]
                 head = lines[start - 1:opening.line - 1]
@@ -759,12 +760,14 @@ def validate_directives(module: Module) -> None:
                 continue
             expected = "region" if kind == "endregion" else "if"
             if not stack or stack[-1][0] != expected:
-                raise error(node.text, node.line, f"Нет парной директивы для #{word} в этом блоке")
+                if kind in BRANCH_KINDS:
+                    col = branch_word_col(node.text, col)
+                raise BslError(f"Нет парной директивы для #{word} в этом блоке", node.line, col)
             _, opening, had_else = stack[-1]
             if kind in ("endif", "endregion"):
                 stack.pop()
             elif had_else:
-                raise error(node.text, node.line, f"#{word} после #Иначе")
+                raise BslError(f"#{word} после #Иначе", node.line, branch_word_col(node.text, col))
             elif kind == "else":
                 stack[-1] = (expected, opening, True)
         if stack:

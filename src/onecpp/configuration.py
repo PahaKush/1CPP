@@ -59,7 +59,6 @@ from .platform_data import (
     THIS_OBJECT,
     WEB_UNAVAILABLE_MEASURED,
     available_in,
-    common_value_modes,
     module_events,
     own_properties,
     platform_context,
@@ -131,18 +130,13 @@ def platform_functions() -> dict[str, frozenset[str]]:
 @lru_cache(maxsize=2)
 def platform_value_names(common: bool = False) -> dict[str, frozenset[str]]:
     """Свойства и системные перечисления платформы по видам компиляции — для E100 с --config.
-    У общего модуля приоритет у /CheckModules. Для прочих имён X наследует серверную доступность,
+    У общих модулей, форм и команд приоритет у /CheckModules. Для прочих имён X наследует серверную доступность,
     K не ограничивается справкой, W требует клиентской доступности.
     """
     out: dict[str, set[str]] = {k: set() for k in ALL_MODES}
-    measured = common_value_modes() if common else {}
     for name, (_, _, available) in platform_context().values.items():
-        if name in measured:
-            for k in measured[name]:
-                out[k].add(name)
-            continue
         for k in ALL_MODES:
-            if platform_value_available(name, available, k):
+            if platform_value_available(name, available, k, measured=common):
                 out[k].add(name)
     return {k: frozenset(v) for k, v in out.items()}
 
@@ -531,7 +525,7 @@ def common_signatures(cfg: Configuration, name: str) -> dict[str, list[MethodSig
 def _export_results(path: Path, compiled: str):
     """Без повторного разбора для каждого вызова. Храним только результаты, без деревьев BSL."""
     from . import bsl_parser
-    from .bsl_results import returned_types
+    from .bsl_results import method_index, returned_types
 
     toks, pre = tokenize(_read(path))
     out = {}
@@ -540,7 +534,8 @@ def _export_results(path: Path, compiled: str):
             items = bsl_parser.parse_projected(view.toks)
         except bsl_parser.BslError:
             continue
-        results = returned_types(items, ModuleKind(compiled, common=True), view.modes, None, exports=True)
+        kind = ModuleKind(compiled, common=True)
+        results = returned_types(items, kind, method_index(items, kind, view.modes), exports=True)
         for key, (t, active, low, high) in results.items():
             for mode in active:
                 out[mode, key] = t, low, high
@@ -1370,7 +1365,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
         catalog_manager = _catalog_manager(kind, folder)
         title = f"{kind} {rel.as_posix()}"
     # Предполагаемые свойства допускаем при чтении, но не запрещаем из-за них Перем.
-    base = cfg.names_by_mode(common=kind == "Common")
+    base = cfg.names_by_mode(common=kind == "Common" or directed)
     this_object = this_object_modes(kind, kind_modes, is_global=is_global, catalog_manager=catalog_manager)
     names = _context_names(base, own | assumed, kind_modes, this_object)
     # B018 проверяет также дополнительные проекции. Для записи имён в 1C++

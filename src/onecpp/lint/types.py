@@ -11,9 +11,9 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from .. import runtime as rt
-from ..ast_utils import LOOPS, byref_cells, child_fields, walk
+from ..ast_utils import LOOPS, child_fields, walk
 from ..context import CLIENT_VIEWS, ModuleContext
-from ..metadata_flow import metadata_results, written_arguments
+from ..metadata_flow import metadata_results
 from ..metadata_types import (
     DERIVED_TYPES,
     EXTERNAL_NO_CONSTRUCTOR,
@@ -234,25 +234,15 @@ class Types:
             ctx = self.context_of(scope.method)
             if not ctx or not ctx.common_result:
                 continue
-            shadow = scope.module_vars | scope.shadow
-            hidden = shadow | scope.outer | self.direct_writes(scope.body) | linked
-            # Эффекты методов вычисляются позже, пока исключаем возможные записи по ссылке.
-            hidden.update(cell.name.lower() for call in scope.nodes if isinstance(call, (FuncCall, MethodCall))
-                          for arg in written_arguments(call, self.variants) for cell in byref_cells(arg)
-                          if isinstance(cell, VarRef))
             modes = method_modes(self.module, scope.method, ctx, ctx.directives_split, for_checks=False)
-            local = scope.declared | {name for name, p in scope.params.items() if p.by_val}
-            self.external_types.update(metadata_results(scope.body, scope.nodes, ctx, shadow,
-                                                        "".join(k for k, _ in modes), self.variants, local=local))
-            for n in scope.nodes:
-                if isinstance(n, MethodCall) and isinstance(n.obj, VarRef):
-                    mod = n.obj.name.lower()
-                    if mod in hidden or mod not in ctx.config_names:
-                        continue
-                    active = "".join(k for k, symbols in modes if site_active(self.call_guard(n), symbols))
-                    result = ctx.common_result(mod, n.method.lower(), len(n.args), active)
-                    if result:
-                        self.external_types[id(n)] = result
+
+            def call_modes(call, modes=modes):
+                site = self.call_guard(call)
+                return "".join(k for k, symbols in modes if site_active(site, symbols))
+
+            self.external_types.update(metadata_results(scope.body, scope.nodes, ctx, scope.symbols,
+                                                        "".join(k for k, _ in modes), self.bindings,
+                                                        linked=linked, call_modes=call_modes))
 
     def infer_results(self):
         """От простых возвратов к вызывающим функциям. Цикл без доказанного типа остаётся неизвестным."""
@@ -382,7 +372,7 @@ class Types:
                 lost.extend(a.name.lower() for a in self.overwritten(call, types))
 
     def expr_type(self, e: Node, known: dict, deps: set[str] | None = None,
-                  reads: dict[int, str] | None = None) -> str | None:
+                  reads: dict[int, str | None] | None = None) -> str | None:
         """Тип значения выражения, если он один: литерал и Новый (literal_type), функция платформы, метод значения
         известного типа. В deps попадают только имена, от типов которых зависит результат."""
         if id(e) in self.external_types:
@@ -395,9 +385,11 @@ class Types:
             if deps is not None:
                 deps.add(key)
             kind = known.get(key)
-            if reads is not None and (kind in QUERY_TYPES or reads.get(id(e)) in QUERY_TYPES):
-                # Для цепочки запроса важен тип в момент чтения, в том числе его потеря.
-                return reads.get(id(e))
+            if reads is not None:
+                # Нет гарантии присваивания или потерян тип звена цепочки запроса.
+                current = reads.get(id(e), kind)
+                if current is None or kind in QUERY_TYPES or current in QUERY_TYPES:
+                    return reads.get(id(e))
             return kind
         if isinstance(e, BinOp) and e.op in ("+", "-") and self.expr_type(e.left, known, deps, reads) == "Дата":
             right = self.expr_type(e.right, known, deps, reads)
@@ -572,7 +564,7 @@ class Types:
         if ctx is None or ctx.metadata is None:
             return
         modes = self.metadata_modes(scope, ctx)
-        hidden = self.vars_of(scope.method) | self.outer_of(scope.method) | scope.shadow | self.written_names(scope.body)
+        hidden = scope.symbols.bound_names | self.written_names(scope.body)
         for n in scope.nodes:
             arg = _type_name_arg(n)
             if arg is not None and ctx.type_error is not None and not self.user_method(n):
@@ -626,8 +618,7 @@ class Types:
             return
         statements = {id(s.expr) for s in scope.nodes if isinstance(s, ExprStmt)}
         modes = method_modes(self.module, scope.method, ctx, self.form, for_checks=False)
-        hidden = (self.vars_of(scope.method) | self.outer_of(scope.method) | scope.shadow
-                  | self.written_names(scope.body) | linked_modules)
+        hidden = scope.symbols.bound_names | self.written_names(scope.body) | linked_modules
         for n in scope.nodes:
             if not (isinstance(n, MethodCall) and isinstance(n.obj, VarRef)):
                 continue

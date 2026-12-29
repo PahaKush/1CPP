@@ -209,10 +209,18 @@ def same(a, b) -> bool:
     return a is b
 
 
-def byref_cells(arg: Node) -> list[Node]:
-    if isinstance(arg, Ternary):
-        return byref_cells(arg.then) + byref_cells(arg.other)
-    return [arg]
+def byref_cells(arg: Node, ternary=Ternary) -> list[Node]:
+    if not isinstance(arg, ternary):
+        return [arg]
+    cells = []
+    pending = [arg]
+    while pending:
+        cell = pending.pop()
+        if isinstance(cell, ternary):
+            pending.extend((cell.other, cell.then))
+        else:
+            cells.append(cell)
+    return cells
 
 
 def chain_head(node: Node) -> Node:

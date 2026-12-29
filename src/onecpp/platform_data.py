@@ -176,7 +176,6 @@ def readable_globals() -> frozenset[str]:
 
 @lru_cache(maxsize=1)
 def common_value_modes() -> dict[str, str]:
-    """Статическое чтение в общем модуле. Пустая строка означает запрет во всех пяти проверенных видах."""
     out = {}
     for line in (DATA / "common_values.txt").read_text(encoding="utf-8").splitlines():
         if line and not line.startswith("#"):
@@ -220,7 +219,9 @@ def own_properties() -> dict[str, frozenset[str]]:
     return {k: frozenset(v) for k, v in out.items()}
 
 
-def platform_value_available(key: str, available: str, mode: str) -> bool:
+def platform_value_available(key: str, available: str, mode: str, *, measured: bool = False) -> bool:
+    if measured and mode in "TWSXK" and (modes := common_value_modes().get(key)) is not None:
+        return mode in modes
     return (key not in ABSENT_VALUES and not (mode == "W" and key in WEB_UNAVAILABLE_MEASURED)
             and available_in(available, mode))
 
@@ -236,8 +237,8 @@ def module_var_conflict(name: str, modes: str | None, attrs: frozenset[str], for
     if not modes:
         return None
     info = platform_context().values.get(key)
-    if (info and any(platform_value_available(key, info[-1], mode) or extra_declaration_conflict(info[0], mode)
-                     for mode in modes)
+    if (info and any(platform_value_available(key, info[-1], mode, measured=form)
+                     or extra_declaration_conflict(info[0], mode) for mode in modes)
             or not info and key in GLOBAL_CONTEXT_1C):
         return "свойство глобального контекста 1С"
     # O объединяет разные виды объектов. Например, у внешней обработки нет Ссылка.
@@ -572,3 +573,9 @@ def method_argument_outputs(kind: str | None, name: str) -> frozenset[int] | Non
     if key in _emulated_methods().get(kind, ()) or key in _QUERY_METHODS.get(kind, ()):
         return frozenset()
     return None
+
+
+def method_write_args(kind: str | None, name: str, args) -> tuple:
+    """Аргументы метода, в которые возможна запись по ссылке."""
+    positions = method_argument_outputs(kind, name)
+    return tuple(args) if positions is None else tuple(a for i, a in enumerate(args) if i in positions)

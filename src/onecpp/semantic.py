@@ -803,6 +803,7 @@ class ResolvedCall:
     own: tuple[FuncDecl, ...]
     missing: tuple[str, ...]
     platform_fallback: bool = False
+    own_in_all_views: bool = False
 
     @property
     def platform_name(self) -> str | None:
@@ -845,7 +846,7 @@ def resolve_calls(module: Module, context: ModuleContext | None, *, for_checks: 
         if own and uncovered and (info := platform_context().methods.get(key)):
             fallback = any(k in CHECK_MODES and available_in(info[1], k) and (not context.complete or k not in missing)
                            for k in uncovered)
-        yield ResolvedCall(n, bool(active), tuple(own), missing, fallback)
+        yield ResolvedCall(n, bool(active), tuple(own), missing, fallback, bool(own) and not uncovered)
 
 
 def undefined_calls(module: Module, context: ModuleContext, extern=frozenset()) -> list[UndefinedCall]:

@@ -261,7 +261,7 @@ _REPORT_PHASES = {
 _TOKEN_REPORT_ORDER = "B010 B013 B016 B014 B009 B001 B002 B003 B004 B005 B006 B017".split()
 
 
-def _aggregate(out: list[Diagnostic], common: bool) -> list[Diagnostic]:
+def _aggregate(out: list[Diagnostic], module: ModuleKind) -> list[Diagnostic]:
     """Объединить результаты потоков, сохранив очерёдность групп правил и исходные позиции."""
     unique = {}
     context: dict[tuple[int, int, str, str], set[str]] = {}
@@ -272,7 +272,7 @@ def _aggregate(out: list[Diagnostic], common: bool) -> list[Diagnostic]:
             unique[d.line, d.col, d.code, d.message] = d
     for (line, col, name, kind), views in context.items():
         missing = "".join(c for c in ALL_MODES if c in views)
-        message = _context_message(name, kind, missing, common=common)
+        message = _context_message(name, kind, missing, module=module)
         unique[line, col, "B005", message] = Diagnostic(line, col, "B005", message, name, kind, missing)
 
     def order(d: Diagnostic) -> tuple[int, int, int, int]:
@@ -360,7 +360,7 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
         if server_sides is not None:
             reports.sides = [h for h in reports.sides if h[1] != "S"] + server_sides
         out.extend(reports.diagnostics(out, kind.command))
-        return _aggregate(out, kind.common)
+        return _aggregate(out, kind)
 
     out, _ = _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports)
     if pre_at:
@@ -371,7 +371,7 @@ def check(text: str, path: str | Path | None = None, kind: ModuleKind | None = N
     else:
         out.extend(view_diagnostics(toks, module_views, out))
     out.extend(reports.diagnostics(out, kind.command))
-    return _aggregate(unknown + out, kind.common)
+    return _aggregate(unknown + out, kind)
 
 
 def _remote_headers(toks, pre, kind, modes, slices):
@@ -680,6 +680,12 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                           and all(sides[k] == "наклиентенасервере" for k in active))
                 where = body_views if known_module and pm is not None and not hidden else None
                 token = toks[name]
+                local_views = body_views
+                if where and "K" in where:
+                    if kind.common and token.low in platform_signatures() and token.low not in EXPRESSION_ONLY_CALLS:
+                        local_views = body_views.replace("K", "")
+                    else:
+                        where = where.replace("K", "")
                 reports.declare(token, t.low in ("function", "функция"), where, header_views)
                 if kind.directives and header_views:
                     for k in header_views:
@@ -699,7 +705,7 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                     facts.methods[token.low] = None
                 else:
                     sig = header.signature(toks, t.low in ("function", "функция"))
-                    facts.declare_method(token.low, sig, kind, body_views, sides)
+                    facts.declare_method(token.low, sig, kind, local_views, sides)
                 for j in range(i + 1, header.end):
                     statement_boundary(j)
                     facts.eff[j] = (None if method_ctx is None or views[j] != certain[j]
@@ -1001,9 +1007,12 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
                 add(t, "B006", f"типа «{t.text}» в платформе нет (1С: «Тип не определен ({t.text})»); может быть, "
                                f"«{near}»?")
         return
-    if t.low in extern:
+    call = i + 1 < len(toks) and toks[i + 1].text == "("
+    shared = facts.without_module_vars.get(facts.method_of[i], ())
+    # Реквизит из XML входит и в extern. Без контекста остаётся только имя платформы.
+    if t.low in extern and (call or not shared or t.low not in kind.attrs):
         return
-    if i + 1 < len(toks) and toks[i + 1].text == "(":
+    if call:
         sig = CATALOG_MANAGER_SIGNATURES.get(t.low) if kind.catalog_manager or kind.contexts is None else None
         current = facts.declaration_modes[i]
         own = t.low in facts.methods
@@ -1044,18 +1053,19 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
     form_property = kind.directives and t.low in FORM_CONTEXT_VALUES
     if form_property and not kind.command and (
             t.low in THIS_OBJECT or t.low in kind.attrs or not kind.object_properties_known):
-        shared = facts.without_module_vars.get(facts.method_of[i], ())
         if not shared:
             return
         measured = set(ALL_MODES).difference(shared)
     elif t.low in kind.attrs:
-        return
+        if not shared or (modes := common_value_modes().get(t.low)) is None:
+            return
+        measured = set(ALL_MODES).difference(shared).union(modes)
     elif t.low in THIS_OBJECT:
         measured = kind.this_object_modes
     elif form_property or kind.directives and t.low in ABSENT_VALUES:
         measured = ""
     else:
-        measured = common_value_modes().get(t.low) if kind.common else None
+        measured = common_value_modes().get(t.low) if kind.measured_values else None
     if measured is not None:
         where = "".join(k for k in facts.declaration_modes[i] or "" if k in ALL_MODES)
     # своя переменная — в контекстах, где объявление выше уже скомпилировано; в остальных — глобальный контекст
@@ -1073,7 +1083,7 @@ def _platform_rule(add, toks, i, kind, extern, facts: _TokenFacts, reports):
         missing = "".join(k for k in where if k not in measured)
         if missing:
             what = "p" if form_property or t.low in THIS_OBJECT else info[1]
-            add(t, "B005", _context_message(t.text, what, missing, common=True), what, missing)
+            add(t, "B005", _context_message(t.text, what, missing, module=kind), what, missing)
     elif info is not None and t.low not in ABSENT_VALUES:
         _context_rule(add, t, where, info[2], info[1])
 
@@ -1086,17 +1096,18 @@ def _context_rule(add, t, where, available, kind):
         add(t, "B005", _context_message(t.text, kind, missing), kind, missing)
 
 
-def _context_message(name: str, kind: str, missing: str, *, common: bool = False) -> str:
+def _context_message(name: str, kind: str, missing: str, *, module: ModuleKind | None = None) -> str:
     if kind == "p" and name.lower() in FORM_CONTEXT_VALUES:
         return (f"свойства «{name}» нет в контексте «{_ctx_text(missing, syntax=True)}» — "
                 f"1С: «Переменная не определена ({name})»")
     data = platform_context()
-    if (common or name.lower() in ABSENT_VALUES) and kind in ("p", "e") and (
+    if (module and module.measured_values or name.lower() in ABSENT_VALUES) and kind in ("p", "e") and (
             measured := common_value_modes().get(name.lower())) is not None:
         what = "перечисления" if kind == "e" else "свойства"
         return (f"{what} «{name}» нет в контексте «{_ctx_text(missing, syntax=True)}» — "
                 f"1С: «Переменная не определена ({name})»"
-                + (f". Доступно в общем модуле: {_ctx_text(measured, syntax=True)}" if measured else ""))
+                + (f". Доступно в общем модуле: {_ctx_text(measured, syntax=True)}"
+                   if measured and module and module.common else ""))
     if kind == "t":
         what, available, onec_text = "типа", data.types[name.lower()][1], f"Тип не определен ({name})"
     elif kind == "m":
@@ -1119,9 +1130,8 @@ def _method_name_rule(t: Tok, func: bool, where: str | None, header_views: str |
     if info is None or not where or t.low not in signatures:
         return None
     where = "".join("U" if k in U_SIDES else k for k in where)
-    # толстый клиент обычного приложения не проверяется (как у _context_rule)
-    clash = "".join(c for c in where if c != "K" and (
-        listed_in(info[1], c) or not info[1] and c in CONTEXTS or extra_declaration_conflict(info[0], c)))
+    clash = "".join(c for c in where if c == "K" or listed_in(info[1], c)
+                    or not info[1] and c in CONTEXTS or extra_declaration_conflict(info[0], c))
     if not clash:
         return None
     return (f"«{t.text}» — метод глобального контекста в «{_ctx_text(clash, syntax=True)}», своим методом там так назвать нельзя — "

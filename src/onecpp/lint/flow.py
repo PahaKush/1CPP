@@ -49,6 +49,7 @@ from ..platform_data import (
     QUERY_TYPES,
     global_argument_effects,
     method_argument_outputs,
+    method_write_args,
     platform_type_names,
 )
 from ..preproc import evaluate, exhaustive
@@ -211,9 +212,11 @@ class Flow:
         self.types = types if types is not None else {}
         self.track_types = not isinstance(analyzer, Probe) and (
             analyzer.audit or analyzer.performance or not QUERY_TYPES.isdisjoint(self.types.values())
-            or any(one_var_call(n, FILLED) or isinstance(n, MethodCall) and n.method.lower() in QUERY_CHAIN_METHODS
+            or any(one_var_call(n, FILLED)
+                   or isinstance(n, NewObj) and platform_type_names().get(n.type_name.lower()) in QUERY_TYPES
+                   or isinstance(n, MethodCall) and n.method.lower() in QUERY_CHAIN_METHODS
                    for n in scope.nodes))
-        self.read_types: dict[int, str] = {}
+        self.read_types: dict[int, str | None] = {}
         self.excluded_reads: set[int] = set()
         self.audit = Audit(analyzer, self.types) if not isinstance(analyzer, Probe) and analyzer.audit else None
         self.track_zeros = not isinstance(analyzer, Probe) and any(
@@ -247,6 +250,18 @@ class Flow:
         # переменным
         self.fact_info[key] = (variables, bool(cells), frozenset(c for c in cells if c is not None), None in cells)
         return key, pol
+
+    def finish_receiver(self, call: MethodCall, state) -> None:
+        # Один из аргументов мог заменить получателя до входа в метод.
+        obj = call.obj
+        if isinstance(obj, VarRef) and id(obj) in self.read_types and not known_kinds(state, obj.name.lower()):
+            self.read_types[id(obj)] = None
+
+    def receiver_kind(self, call: MethodCall) -> str | None:
+        # До обхода тела цикла доступен только общий тип.
+        if id(call.obj) in self.read_types:
+            return self.read_types[id(call.obj)]
+        return self.a.expr_type(call.obj, self.types)
 
     def writes(self, s) -> tuple[frozenset, bool, frozenset, frozenset]:
         """(имена, которые оператор может переписать; Выполнить — всё; переменные, чьи объекты он может изменить:
@@ -313,7 +328,7 @@ class Flow:
                     bases |= fields(written) | passed(changed) | fields(changed, nested=True)
             elif isinstance(n, MethodCall):
                 # Сама ячейка меняется только по ссылке. Изменение переданного объекта учитывается отдельно.
-                assigned = self.a.method_write_args(n, self.types)
+                assigned = method_write_args(self.receiver_kind(n), n.method, n.args)
                 names |= passed(assigned)
                 bases |= {x.name.lower() for x in walk(n.obj) if isinstance(x, VarRef)} | passed(n.args)
                 bases |= fields(n.args, nested=True) | fields(assigned)
@@ -348,7 +363,11 @@ class Flow:
                 return True
             if x[0] in (ZERO, USED, EMPTY, KIND, EXTERNAL, CONSTANT, EXCLUDED):
                 names, everything, _, _ = self.writes(s)
-                return not everything and x[1] not in names
+                if everything or x[1] in names:
+                    return False
+                if x[0] in (KIND, EXCLUDED) and self.scope.params:
+                    return not any(self.scope.symbols.possible_alias(x[1], key) for key in names)
+                return True
             return x[0] != FACT or not self.spoils(x[1], s)
 
         def kept(x):
@@ -407,8 +426,12 @@ class Flow:
             self.zero_reads.add(id(n))
         if (
             key in self.candidates and key not in state and (OUTPUT_HINT, key) not in state and key not in self.skip
-            and key not in self.reported and self.scope.is_local(key)
+            and self.scope.is_local(key)
         ):
+            # Даже после первого W302 последующие чтения могут предшествовать присваиванию.
+            self.read_types[id(n)] = None
+            if key in self.reported:
+                return
             self.reported.add(key)
             self.a.add(
                 "W302", n,
@@ -475,7 +498,8 @@ class Flow:
 
             state = read_out(e.args[1], state)
             # присвоена точно — только одна переменная-ячейка; Усл ? Х : С2.Поле Х не гарантирует
-            kind = self.a.expr_type(e.obj, self.types)
+            self.finish_receiver(e, state)
+            kind = self.receiver_kind(e)
             if len(names) == 1 and all(isinstance(c, VarRef) for c in cells):
                 if method_argument_outputs(kind, e.method) == {1}:
                     state |= names
@@ -501,9 +525,8 @@ class Flow:
                     outputs.add((OUTPUT_HINT, key))
             for c in children(e):
                 state = self.read_arg(c, state, pure)
-            if self.track_types and isinstance(e, MethodCall) and isinstance(e.obj, VarRef):
-                if not known_kinds(state, e.obj.name.lower()):
-                    self.read_types.pop(id(e.obj), None)
+            if isinstance(e, MethodCall):
+                self.finish_receiver(e, state)
             return self.invalidate(state | outputs if outputs else state, e)
         for c in children(e):
             state = self.read(c, state)

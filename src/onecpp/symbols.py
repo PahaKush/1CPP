@@ -11,7 +11,7 @@ ModuleContext.outer_names, — и имена --extern. Запись имени �
 справка) сюда не входят: присваивание им — своя локальная (например HTTPМетод), а запись в свойство глобального контекста
 решает вызывающий (lint — W201).
 
-Таблицу читают анализатор (Scope) и транслятор. Зависимости —
+Таблицу читают анализаторы 1C++ и BSL и транслятор. Зависимости —
 nodes и ast_utils: semantic импортирует отсюда, а не наоборот.
 """
 
@@ -49,6 +49,16 @@ class Symbols:
     module_vars: frozenset  # Перем модуля, которые область видит
     outer: frozenset        # записываемые имена снаружи модуля
 
+    @property
+    def shadow(self) -> frozenset[str]:
+        """Объявления, скрывающие одноимённый реквизит или коллекцию менеджеров."""
+        return self.declared.union(self.params, self.module_vars)
+
+    @property
+    def bound_names(self) -> frozenset[str]:
+        """Имена ячеек до первой записи. Обращение по такому имени не ведёт к общему модулю."""
+        return self.shadow | self.outer
+
     def shared(self, name: str) -> bool:
         """Общая ячейка: Перем модуля или имя снаружи, не перекрытые параметром или своей Перем."""
         key = name.lower()
@@ -67,6 +77,11 @@ class Symbols:
         if p is not None:
             return not p.by_val
         return self.shared(name)
+
+    def possible_alias(self, first: str, second: str) -> bool:
+        """Разные имена могут указывать на одну ячейку через параметр по ссылке."""
+        a, b = first.lower(), second.lower()
+        return (a in self.params or b in self.params) and self.may_alias(a) and self.may_alias(b)
 
 
 def scope_symbols(body: list, params: list[Param] | tuple = (), module_vars=frozenset(), outer=frozenset()) -> Symbols:

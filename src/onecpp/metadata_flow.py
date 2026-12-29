@@ -6,12 +6,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from . import bsl_parser as b
 from . import nodes as c
+from .ast_utils import byref_cells
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .metadata_types import METADATA_ROOTS
-from .platform_data import THIS_OBJECT, global_argument_effects
+from .platform_data import THIS_OBJECT, global_argument_effects, method_write_args
+
+if TYPE_CHECKING:
+    from .symbols import Symbols
 
 _NAMES = (b.Name, c.VarRef)
 _METHODS = (b.Method, c.MethodCall)
@@ -19,34 +24,56 @@ _PROPS = (b.Prop, c.PropAccess)
 _ASSIGN = (b.Assign, c.AssignStmt)
 
 
-def written_arguments(call, own):
-    """Возможная замена аргумента при выводе типа. Свои методы скрывают одноимённые глобальные."""
-    args = getattr(call, "args", ()) or ()
-    if isinstance(call, (b.Call, c.FuncCall)) and call.name.lower() not in own:
-        return global_argument_effects(call.name).written(args)
-    return args
+class CallBindings:
+    """Знач защищает ячейку аргумента от замены только при согласии всех вариантов вызова."""
+
+    def __init__(self, own):
+        self.own = own
+        self.by_value: dict[int, frozenset[int]] = {}
+
+    def bind(self, call, methods):
+        methods = tuple(methods)
+        if not call.args or not methods:
+            return
+        positions = frozenset(i for i in range(len(call.args))
+                              if all(i < len(m.params) and m.params[i].by_val for m in methods))
+        if positions:
+            self.by_value[id(call)] = positions
+
+    def written_names(self, call, receiver_type=None):
+        """Передаётся ячейка ветки условного выражения. Поле аргумента не заменяет владельца."""
+        args = getattr(call, "args", ()) or ()
+        if not args:
+            return
+        if isinstance(call, (b.Call, c.FuncCall)) and call.name.lower() not in self.own:
+            args = global_argument_effects(call.name).written(args)
+        elif receiver_type and isinstance(call, _METHODS):
+            name = call.method if isinstance(call, c.MethodCall) else call.name
+            args = method_write_args(receiver_type, name, args)
+        by_value = self.by_value.get(id(call), ())
+        for i, arg in enumerate(args):
+            if i not in by_value:
+                for cell in byref_cells(arg, (b.Tern, c.Ternary)):
+                    if isinstance(cell, _NAMES):
+                        yield cell.name.lower()
 
 
-def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
-    """Однократные прямые присваивания. Для поиска корней, записей и типов нужны повторные обходы."""
-    if not ctx.metadata_member or not active:
+def metadata_results(body, nodes, ctx, symbols: Symbols, active, bindings: CallBindings, *, linked=(), call_modes=None):
+    """Привязка внешних получателей. BSL уже разделён на проекции, в 1C++ учитываем условие вызова."""
+    if not active:
         return {}
     if not isinstance(nodes, Sequence):
         nodes = tuple(nodes)
-    roots = {name: folder for name, folder in METADATA_ROOTS.items() if folder in ("Catalogs", "Documents")}
-    roots.update(ctx.attribute_types)
-    object_names = THIS_OBJECT if ctx.kind == "ObjectModule" and ctx.attribute_types else frozenset()
-    root_names = roots.keys() | object_names
-    if not any(isinstance(n, _NAMES) and n.name.lower() in root_names for n in nodes):
-        return {}
+    calls = []
+    schema = bool(ctx.metadata_member)
     direct = {id(stmt) for stmt in body if isinstance(stmt, _ASSIGN)}
     writes = set()
     blocked = set()
     for n in nodes:
         if isinstance(n, (b.Goto, b.Label, b.Execute)):
-            return {}
+            schema = False
         if isinstance(n, (b.Call, c.FuncCall)) and n.name.lower() in EXECUTE_WORDS | EVALUATE_WORDS:
-            return {}
+            schema = False
         if isinstance(n, (*_ASSIGN, c.AugAssign)) and isinstance(n.target, _NAMES):
             key = n.target.name.lower()
             if key in writes or id(n) not in direct:
@@ -55,22 +82,34 @@ def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
         elif isinstance(n, (b.ForEach, b.ForTo, c.ForEachStmt)):
             blocked.add(n.var.lower())
         elif isinstance(n, (*_METHODS, b.Call, c.FuncCall, b.New, c.NewObj)):
-            args = list(written_arguments(n, own))
-            while args:
-                arg = args.pop()
-                if isinstance(arg, _NAMES):
-                    blocked.add(arg.name.lower())
-                elif isinstance(arg, (b.Tern, c.Ternary)):
-                    args.extend((arg.then, arg.other))
+            blocked.update(bindings.written_names(n))
+            if isinstance(n, _METHODS) and isinstance(n.obj, _NAMES):
+                mod = n.obj.name.lower()
+                if mod in ctx.config_names and mod not in linked:
+                    calls.append((mod, n))
 
-    # Локальная Перем и параметр Знач скрывают реквизит или коллекцию менеджеров.
-    # Их собственный тип можно установить по единственной прямой записи.
-    hidden = shadow | writes | blocked
+    hidden = symbols.shadow | writes | blocked
+    results = {}
+    if ctx.common_result:
+        for mod, call in calls:
+            if mod in hidden or mod in symbols.outer:
+                continue
+            modes = call_modes(call) if call_modes else active
+            name = call.method if isinstance(call, c.MethodCall) else call.name
+            if modes and (t := ctx.common_result(mod, name.lower(), len(call.args), modes)):
+                results[id(call)] = t
+
+    if not schema:
+        return results
+    roots = {name: folder for name, folder in METADATA_ROOTS.items() if folder in ("Catalogs", "Documents")}
+    roots.update(ctx.attribute_types)
+    object_names = THIS_OBJECT if ctx.kind == "ObjectModule" and ctx.attribute_types else frozenset()
+    root_names = roots.keys() | object_names
+    if not any(isinstance(n, _NAMES) and n.name.lower() in root_names for n in nodes):
+        return results
     known = {key: t for key, t in roots.items() if key not in hidden}
     object_names = object_names - hidden
-    blocked.update((shadow | ctx.outer_names) - local)
     cache = {}
-    results = {}
 
     def infer(expr):
         chain = []
@@ -94,7 +133,7 @@ def metadata_results(body, nodes, ctx, shadow, active, own, *, local):
     for n in nodes:
         if isinstance(n, _ASSIGN) and isinstance(n.target, _NAMES):
             name = n.target.name.lower()
-            if name not in blocked:
+            if name not in blocked and not symbols.may_alias(name):
                 value = n.value if isinstance(n, b.Assign) else n.expr
                 if t := infer(value):
                     known[name] = t
