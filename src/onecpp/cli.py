@@ -7,7 +7,7 @@
     onecpp bytecode программа.1cpp [-o листинг.txt]                 листинг байт-кода
     onecpp run программа.1cpp|модуль.bsl [--engine vm|oscript] [--entry Метод] [--max-steps N] [--now ДАТА]
                [--file-root КАТАЛОГ [--allow-write]] [--http-scenario ФАЙЛ] [--timeout С] [арг ...]
-    onecpp run каталог --entry Модуль.Метод [--max-steps N] [--now ДАТА]
+    onecpp run каталог --entry Модуль.Метод [--include-bsl] [--max-steps N] [--now ДАТА]
                [--file-root КАТАЛОГ [--allow-write]] [--http-scenario ФАЙЛ] [арг ...]
     onecpp test файл.1cpp|модуль.bsl|каталог [--list | --watch] [--format text|json|junit] [-k ИМЯ] [--tag ТЕГ] [--exclude-tag ТЕГ]
                 [--strict] [--fail-fast] [--max-steps N] [--now ДАТА] [--file-root КАТАЛОГ] [--http-scenario ФАЙЛ]
@@ -23,7 +23,7 @@ check и verify принимают --style, --audit и --performance. В verify 
 включена всегда. В check и bslcheck выберите --queries или --query-style.
 --config ВЫГРУЗКА задаёт каталог XML для bsl, check, bslcheck, verify и run в эмуляторе.
 bsl, check и verify проверяют имена и вызовы по данным конфигурации (E100, E101).
-Для check, bslcheck, verify и run укажите --metadata-extension ВЫГРУЗКА для каждого расширения.
+Для bsl, check, bslcheck, verify и run укажите --metadata-extension ВЫГРУЗКА для каждого расширения.
 
 --extern ФАЙЛ — имена глобального контекста конфигурации, которых нет среди
 проверяемых модулей: общие модули на BSL (МойОбщийМодуль), Перем … Экспорт
@@ -315,11 +315,19 @@ def _execute_vm(program, a, entry):
     return 0
 
 
+def _vm_files(path, *, include_bsl):
+    from .linker import module_files
+
+    files = module_files(path, suffixes=(".1cpp", ".bsl")) if include_bsl else module_files(path)
+    if not files:
+        raise ValueError("нет модулей *.1cpp и *.bsl" if include_bsl else "нет модулей *.1cpp")
+    return files
+
+
 def _run_dir(path: Path, a) -> int:
-    """onecpp run каталог --entry Модуль.Метод: общие модули каталога (<Имя>.1cpp) склеиваются, как у check каталога
-    (onecpp.linker), и выполняются в эмуляторе — тела модулей, затем метод; ошибки — в строках своего модуля."""
+    """До запуска точки входа разбираем и компилируем все выбранные общие модули."""
     from .bytecode import compile_program
-    from .linker import LinkError, link, link_error, module_files, read_modules
+    from .linker import LinkError, link, link_error, read_modules
 
     if a.engine != "vm":
         _error(f"{path}: каталог выполняется только в эмуляторе (--engine vm)")
@@ -328,13 +336,18 @@ def _run_dir(path: Path, a) -> int:
     if not module_name or not method:
         _error(f"{path}: для каталога нужен --entry Модуль.Метод")
         return 2
+    current = path
+    linked = None
+
+    def parse_source(name, text):
+        nonlocal current
+        current = files[name]
+        return _vm_source(current, text)
+
     try:
-        files = module_files(path)
+        files = _vm_files(path, include_bsl=a.include_bsl)
         sources = read_modules(path, files=files)
-        if not sources:
-            _error(f"{path}: нет модулей *.1cpp")
-            return 2
-        linked = link(sources, vm_only=True)
+        linked = link(sources, vm_only=True, parse_source=parse_source)
         try:
             entry = linked.qualified(module_name, method)
         except KeyError:
@@ -359,8 +372,11 @@ def _run_dir(path: Path, a) -> int:
         _error(f"{where}: ошибка выполнения: {linked.display(from_utf16(e.message))}")
         return 1
     except EmulatorLimit as e:
-        module, line = linked.origin(e.line)
-        where = f"{files.get(module, path)}:{line}" if e.line else str(path)
+        if linked is None:
+            where = _where(current, e.line, e.col)
+        else:
+            module, line = linked.origin(e.line)
+            where = f"{files.get(module, path)}:{line}" if e.line else str(path)
         _error(f"{where}: эмулятор: {e.message}")
         return 4
     except KeyboardInterrupt:
@@ -575,7 +591,7 @@ def _verify_diagnostics(path, files, sources, source, a):
 
 def _test_report(path: Path, a, watch=None):
     from .http_transport import HTTPScenario
-    from .linker import LinkError, link, module_files, read_modules
+    from .linker import LinkError, link, read_modules
     from .local_files import LocalFiles
     from .storage import MemoryFiles
     from .testing import Problem, Report, plan_tests, report_tests
@@ -596,9 +612,7 @@ def _test_report(path: Path, a, watch=None):
 
     try:
         if path.is_dir():
-            files = module_files(path, suffixes=(".1cpp", ".bsl"))
-            if not files:
-                raise ValueError("нет модулей *.1cpp и *.bsl")
+            files = _vm_files(path, include_bsl=True)
             sources = read_modules(path, files=files)
         elif path.suffix.lower() in (".1cpp", ".bsl"):
             sources = {"": read_source(path)}
@@ -756,6 +770,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--engine", choices=["vm", "oscript"], default="vm",
                        help="vm — эмулятор байт-кода, oscript — OneScript")
     p_run.add_argument("--entry", help="метод модуля, который вызвать после тела модуля")
+    p_run.add_argument("--include-bsl", action="store_true",
+                       help="при запуске каталога включить общие модули .bsl вместе с .1cpp")
     p_run.add_argument("--max-steps", type=_positive_int, default=None,
                        help="эмулятор: остановиться после N операций (по умолчанию предела нет)")
     p_run.add_argument("--language", metavar="КОД", help="эмулятор: язык НСтр (по умолчанию ru)")
@@ -814,7 +830,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bslchk.add_argument("--context", choices=("auto", *CONTEXT_MODES), default="auto",
                           help="контекст модуля; auto — по пути в выгрузке (модуль формы, объекта, общий модуль…)")
     p_bslchk.add_argument("--config", metavar="ВЫГРУЗКА", help="Выгрузка для проверки типов, запросов и расширений (W338, W341)")
-    for parser in (p_run, p_chk, p_bslchk, p_verify):
+    for parser in (p_bsl, p_run, p_chk, p_bslchk, p_verify):
         parser.add_argument("--metadata-extension", action="append", default=[], metavar="ВЫГРУЗКА",
                             help="добавить метаданные расширения к --config (можно повторить)")
     p_bslchk.add_argument("--query-style", action="store_true", help="проверить запросы и их стиль (W8xx, W9xx)")
@@ -830,6 +846,9 @@ def main(argv: list[str] | None = None) -> int:
         if rest:
             a = p_run.parse_intermixed_args(argv[1:])
         a.command = "run"
+        if a.include_bsl and not Path(a.file).is_dir():
+            _error("Для --include-bsl укажите каталог общих модулей")
+            return 2
         if a.allow_write and not a.file_root:
             _error("Для --allow-write нужен --file-root")
             return 2
@@ -858,7 +877,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         a = ap.parse_args(argv)
-    if a.command in ("run", "check", "bslcheck", "verify") and a.metadata_extension and not a.config:
+    if getattr(a, "metadata_extension", None) and not a.config:
         _error("Для --metadata-extension нужна основная конфигурация --config")
         return 2
     if a.command == "run" and a.args and not a.entry:
@@ -897,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.config:
                 try:
                     ctx = config_context(a.config, path, a.context, module, common=common,
-                                         extensions=getattr(a, "metadata_extension", ()))
+                                         extensions=a.metadata_extension)
                 except (OSError, ValueError) as e:
                     _error(f"{path}: --config: {e}")
                     return 2
