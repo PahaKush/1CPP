@@ -65,7 +65,6 @@ from .common import (
     NON_ITERABLE,
     NON_OBJECTS,
     PRIMITIVES,
-    UNUSED_RESULT_METHODS,
     Scope,
     augmented_type,
     conditions,
@@ -78,8 +77,10 @@ from .common import (
     not_a_number,
     outcomes,
     path_key,
+    platform_method,
     platform_method_table,
     property_out_cells,
+    reads_receiver,
     sub_bodies,
 )
 
@@ -484,7 +485,7 @@ class Types:
         for n in scope.nodes:
             if isinstance(n, ForEachStmt):
                 t = type_of(n.iterable)
-                self.own_loop_rules(n, t)
+                self.own_loop_rules(n, t, flow.collections)
                 if t in NON_OBJECTS or t in NON_ITERABLE:
                     self.add("W201", n.iterable, f"Итератор для значения не определен: обход значения типа {t}")
             if isinstance(n, FuncCall) and self.user_method(n) is None:
@@ -495,15 +496,12 @@ class Types:
                 table = service.members.methods if service else platform_method_table(t)
                 if table is not None:
                     key = n.method.lower()
-                    if not service:
-                        key = rt.METHOD_ALIASES.get(key, key)
-                    if key not in table:
+                    key, entry = (key, table.get(key)) if service else platform_method(t, table, key)
+                    if entry is None:
                         if service or platform_members()[t].methods_complete:
                             self.add("W201", n, f"Метод объекта не обнаружен ({n.method}): у значения типа {t} такого метода нет")
                         continue
-                    low, high, is_func = table[key][-3:]
-                    if t not in rt.METHOD_TABLES:
-                        key = table[key][0].lower()  # русское имя по справке, в том числе для английского вызова
+                    low, high, is_func = entry[-3:]
                     if len(n.args) > high:
                         self.add("W202", n, f"Слишком много фактических параметров ({n.method})")
                     elif len(n.args) < low:
@@ -512,8 +510,7 @@ class Types:
                         self.add("W203", n, f"Обращение к процедуре объекта как к функции ({n.method})")
                     if service:
                         continue
-                    if id(n) in statements and id(n) not in guarded and (key in UNUSED_RESULT_METHODS.get(t, ()) or (
-                            t in ("Структура", "ФиксированнаяСтруктура") and key == "свойство" and len(n.args) == 1)):
+                    if id(n) in statements and id(n) not in guarded and reads_receiver(t, key, len(n.args)):
                         self.add("W316", n, f"результат {n.method}(…) не используется: метод только читает {t} — "
                                             f"нужно присвоить или проверить")
                     self.method_arg_rules(n, t, key)
@@ -697,22 +694,22 @@ class Types:
                 text = " ".join(variants[0].deprecated.split())
                 self.add("W314", n, f"{label} помечен устаревшим (в описании «Устарела»)" + (f": {text}" if text else ""))
 
-    def own_loop_rules(self, loop: ForEachStmt, t: str | None) -> None:
+    def own_loop_rules(self, loop: ForEachStmt, t: str | None, collections: dict[int, int]) -> None:
         if isinstance(loop.iterable, VarRef) and loop.iterable.name.lower() == loop.var.lower():
             self.add("W339", loop.iterable, f"при первом шаге обхода {loop.var} получит элемент вместо коллекции. "
                                             "Выберите другое имя для элемента")
             return
-        key = path_key(loop.iterable)
-        if key is None:
+        token = collections.get(id(loop))
+        if token is None:
             return
         name = "коллекция" if not isinstance(loop.iterable, VarRef) else loop.iterable.name
 
         def visit(stmts: list[Node], after: list[tuple[list[Node], bool, bool]], nested: bool, in_try: bool) -> None:
             for i, s in enumerate(stmts or []):
                 rest = [(stmts[i + 1 :], nested, in_try), *after]
-                if isinstance(s, (ExprStmt, AssignStmt)):
-                    for call in walk(s.expr):
-                        if isinstance(call, MethodCall) and path_key(call.obj) == key:
+                if isinstance(s, (ExprStmt, *ASSIGNMENTS)):
+                    for call in walk(s):
+                        if isinstance(call, MethodCall) and collections.get(id(call)) == token:
                             method = rt.METHOD_ALIASES.get(call.method.lower(), call.method.lower())
                             if method in ("удалить", "вставить", "добавить", "очистить") and not leaves_loop(rest):
                                 self.own_loop_change(call, method, t, name)
@@ -728,7 +725,8 @@ class Types:
         visit(loop.body, [], False, False)
 
     def own_loop_change(self, call: MethodCall, method: str, t: str | None, name: str) -> None:
-        what = f"{name}.{call.method} в обходе {name}"
+        receiver = call.obj.name if isinstance(call.obj, VarRef) else "коллекция"
+        what = f"{receiver}.{call.method} в обходе {name}"
         if method == "удалить":
             effect = {
                 "Массив": "1С обходит массив по индексу — следующий элемент будет пропущен",
@@ -782,8 +780,9 @@ class Types:
             if isinstance(a, UndefLit):
                 self.add("W204", a, f"Ошибка при вызове метода контекста ({n.method}): индекс Неопределено "
                                     "нельзя привести к числу")
-            elif v is not None and rt.int32(v) < 0:
-                self.add("W204", a, f"Ошибка при вызове метода контекста ({n.method}): номер элемента {v} — у массива с 0")
+            elif v is not None and (index := rt.int32(v)) < 0:
+                number = f"{v} после приведения к int32 равен {index}" if v != index else str(v)
+                self.add("W204", a, f"Ошибка при вызове метода контекста ({n.method}): номер элемента {number} — у массива с 0")
         elif t in ("Структура", "ФиксированнаяСтруктура") and key in ("вставить", "свойство", "удалить") \
                 and isinstance(a, StringLit) \
                 and not rt.valid_key(a.value):

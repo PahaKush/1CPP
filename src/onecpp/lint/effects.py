@@ -26,7 +26,10 @@ from .common import (
     Scope,
     is_property_out,
     navigated_params,
+    platform_method,
+    platform_method_table,
     property_out_cells,
+    reads_receiver,
     root_name,
 )
 from .flow import OUTPUT_HINT, Flow, Probe, join
@@ -131,6 +134,7 @@ class Effects:
                 callees[name] |= {c.name.lower() for c in calls}
             eff[name] = e
         self.effects = eff  # infer_types учитывает запись через вызовы своих методов
+        self.shared_args = shared
         blocked = {}
         changed = True
         while changed:
@@ -147,9 +151,7 @@ class Effects:
                     else:
                         e["writes_mod"].add(target)
                         e["touches"].add(target)
-                for callee, i, own, nested in shared[name]:
-                    if i in eff[callee]["mutates_pos"] or nested and i in eff[callee]["writes_pos"]:
-                        e["mutates_pos"].add(own)
+                e["mutates_pos"].update(self.shared_mutations(name))
                 for callee in callees[name]:
                     e["assigns_mod"] |= eff[callee]["assigns_mod"]
                     e["writes_mod"] |= eff[callee]["writes_mod"]
@@ -187,7 +189,13 @@ class Effects:
         return {p.name.lower() for i, p in enumerate(scope.method.params)
                 if not p.by_val and (effects["writes_mod"] or writes - {i})}
 
-    def mutated_objects(self, body: list[Node], params=frozenset()) -> set[str]:
+    def shared_mutations(self, name):
+        for callee, i, own, nested in self.shared_args[name]:
+            effects = self.effects[callee]
+            if i in effects["mutates_pos"] or nested and i in effects["writes_pos"]:
+                yield own
+
+    def mutated_objects(self, body: list[Node], params=frozenset(), *, reads=None) -> set[str]:
         """Переменные, чей объект метод может изменить сам: поле или элемент слева от присваивания (О.Флаг = …,
         О[0] = …), метод объекта (О.Вставить(…)), передача в вызов не встроенной функции и не своего метода
         (ЗаполнитьЗначенияСвойств(О, …)) или в метод объекта; Выполнить и Вычислить — любые. Свой метод — по его
@@ -197,7 +205,11 @@ class Effects:
             if isinstance(n, ASSIGNMENTS) and isinstance(n.target, ACCESSES):
                 out.add(root_name(n.target))
             elif isinstance(n, MethodCall):
-                out.add(root_name(n.obj))
+                kind = reads.get(id(n.obj)) if reads else None
+                table = platform_method_table(kind) if kind else None
+                key, entry = platform_method(kind, table, n.method.lower()) if table else (None, None)
+                if not (entry and entry[-3] <= len(n.args) <= entry[-2] and reads_receiver(kind, key, len(n.args))):
+                    out.add(root_name(n.obj))
                 out |= {root_name(c) for a in n.args for c in byref_cells(a)}
             elif isinstance(n, FuncCall):
                 touched = eval_touched(n)

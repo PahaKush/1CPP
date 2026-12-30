@@ -240,8 +240,8 @@ def check_declarations(module: Module, context: ModuleContext | None = None) -> 
                                            bool(context and context.object_properties_known),
                                            object_module=bool(context and context.kind == "ObjectModule"))
             if conflict:
-                pos = d.name_positions[i] if i < len(d.name_positions) else (d.line, d.col)
-                raise CompileError(f"Переменная с указанным именем уже определена ({name}): это {conflict}", *pos)
+                raise CompileError(f"Переменная с указанным именем уже определена ({name}): это {conflict}",
+                                   *d.position_of(i))
     for m in module.methods:
         params = {p.name.lower() for p in m.params}
         if any(isinstance(s, PreprocIf) for s in m.body) and any(isinstance(n, VarDecl) for n in walk(m.body)):
@@ -305,8 +305,7 @@ def check_await_names(m: FuncDecl) -> None:
     named = [(p.name, identifier_position(p)) for p in m.params]
     for n in walk(m.body):
         if isinstance(n, VarDecl):
-            named.extend((name, n.name_positions[i] if i < len(n.name_positions) else (n.line, n.col))
-                         for i, (name, _) in enumerate(n.names))
+            named.extend((name, n.position_of(i)) for i, (name, _) in enumerate(n.names))
         elif isinstance(n, VarRef):
             named.append((n.name, (n.line, n.col)))
         elif isinstance(n, ForEachStmt):

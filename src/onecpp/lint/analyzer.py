@@ -156,18 +156,21 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
                 self.add("E100", u.node, undefined_text(u))
             else:
                 self.add("W100", u.node, W100_TEXT.format(name=u.node.name))
-        for n in own:
-            self.add("W323", n, W323_TEXT.format(name=n.name) + external_name_hint(self.context))
         if self.context is not None:
             for u in undefined_calls(self.source_module, self.context, self.extern):
                 self.add("E101", u.node, undefined_call_text(u))
         if self.audit:
             audit_private(self)
-        w100 = [u.node for u in undefined] + own
-        w100_ids = {id(n) for n in w100}
+        self_reads = {id(n) for n in own}
+        w100_ids = {id(u.node) for u in undefined} | self_reads
         for scope in self.scopes():
             method, body = scope.method, scope.body
-            skip = {n.name.lower() for n in self.nodes(body) if id(n) in w100_ids}
+            skip = set()
+            for n in scope.nodes:
+                if id(n) in w100_ids:
+                    skip.add(n.name.lower())
+                    if id(n) in self_reads:
+                        self.add("W323", n, W323_TEXT.format(name=n.name) + external_name_hint(self.context_of(method)))
             # Символы = 1 без своей Перем — запись в свойство глобального контекста (W201), а не переменная: свойство
             # определено всегда, W302 о нём ложный (как и эмулятор: операция LdGlb)
             written = {n for n in self.written_names(body) if n not in GLOBAL_CONTEXT_1C or n in scope.shadow}

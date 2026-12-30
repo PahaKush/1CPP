@@ -283,6 +283,9 @@ class VarDecl(Node):
     directive: str | None = field(default=None, kw_only=True)  # &НаКлиенте Перем Х; — в модуле формы
     directive_line: int = field(default=0, kw_only=True, compare=False, repr=False)
 
+    def position_of(self, index: int) -> tuple[int, int]:
+        return self.name_positions[index] if index < len(self.name_positions) else (self.line, self.col)
+
     @property
     def preproc(self) -> tuple:
         """Только ветки #Если вокруг Перем, без областей — как FuncDecl.preproc."""

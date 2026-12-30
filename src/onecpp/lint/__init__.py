@@ -137,6 +137,14 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
     bsl_lines = normalize_newlines(bsl).split("\n")
     source_lines = normalize_newlines(source).split("\n") if source is not None else []
     out = []
+
+    def report(d, line, col):
+        # Шаг цикла может повторяться перед каждым Продолжить. Подавление относится к строке имени.
+        key = line, col, d.code, d.message
+        if key not in reported and not is_suppressed(module, d.code, line):
+            reported.add(key)
+            out.append(Diagnostic(d.code, d.message, line, col))
+
     for d in check(bsl, kind=kind, extern={n.lower() for n in extern}, env=env):
         if (d.code == "B005" and d.kind in ("p", "e") and config
                 and (d.name.lower() in THIS_OBJECT
@@ -145,8 +153,7 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
                      or config.complete and kind.measured_values and d.name.lower() in common_value_modes())):
             continue  # E100 или W100 сообщает о том же чтении по исходному дереву.
         line = t.source_line(d.line)
-        if d.code not in PLATFORM_CODES or not line or not 1 <= d.line <= len(bsl_lines) \
-                or is_suppressed(module, d.code, line):
+        if d.code not in PLATFORM_CODES or not line or not 1 <= d.line <= len(bsl_lines):
             continue
         if d.code == "B024":
             col = d.col
@@ -156,7 +163,7 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
                 if start >= 0:
                     prefix = generated[generated.find("#"):d.col - 1]
                     col = start + 1 + (len(prefix) if original.startswith(prefix, start) else 0)
-            out.append(Diagnostic(d.code, d.message, line, col))
+            report(d, line, col)
             continue
         text = bsl_lines[d.line - 1]
         word = (d.name or _WORD.match(text, d.col - 1).group()).lower()
@@ -170,14 +177,9 @@ def platform_rules(module, source: str | None = None, context=None, transpiled=N
         matches = positions.get((line, word, role))
         if matches:
             line, col = matches.popleft() if len(matches) > 1 else matches[0]
-            # Транслятор может вывести один и тот же шаг цикла перед каждым Продолжить.
-            key = line, col, d.code, d.message
-            if key in reported or is_suppressed(module, d.code, line):
-                continue
-            reported.add(key)
         else:
             col = 1
-        out.append(Diagnostic(d.code, d.message, line, col))
+        report(d, line, col)
     return sorted(out, key=lambda d: (d.line, d.col, d.code))
 
 

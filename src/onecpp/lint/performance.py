@@ -44,7 +44,9 @@ def _repeated(nodes, flow):
     return repeated - skipped
 
 
-def _needs_context(a, scope, ctx):
+def _needs_context(a, scope, ctx, flow):
+    if flow.skip and not (ctx and ctx.complete):
+        return True  # Неизвестное имя может оказаться реквизитом формы.
     fields = (_FORM | scope.visible_module | (ctx.own_vars if ctx else set())) - scope.shadow
     for node in scope.nodes:
         if isinstance(node, VarRef) and node.name.lower() in fields:
@@ -61,16 +63,23 @@ def _needs_context(a, scope, ctx):
     return False
 
 
-def _form_rules(a, scope, ctx, side):
+def _form_rules(a, scope, ctx, side, flow):
     method = scope.method
     if side == "наклиентенасервере":
         a.add("W706", method, "проверьте необходимость &НаКлиентеНаСервере и доступ к контексту формы")
     if side not in _SERVER or method.name.lower() in a.handlers:
         return
-    if side == "насервере" and not _needs_context(a, scope, ctx):
+    if side == "насервере" and not _needs_context(a, scope, ctx, flow):
         a.add("W704", method, "явных обращений к форме нет. Проверьте возможность &НаСервереБезКонтекста")
-    effects = a.effects[method.name.lower()]
-    changed = effects["writes_pos"] | effects["mutates_pos"]
+    key = method.name.lower()
+    effects = a.effects[key]
+    mutated = effects["mutates_pos"]
+    if mutated and flow.read_types and len(a.variants[key]) == 1:
+        # Уточнение по месту чтения не меняет консервативные эффекты для других методов.
+        direct = a.mutated_objects(scope.body, scope.params, reads=flow.read_types)
+        mutated = {i for i, p in enumerate(method.params) if p.name.lower() in direct}
+        mutated.update(a.shared_mutations(key))
+    changed = effects["writes_pos"] | mutated
     for i, p in enumerate(method.params):
         if not p.by_val and i not in changed:
             a.add("W705", p, f"серверный метод не меняет {p.name}. Проверьте возможность передачи с Знач")
@@ -95,7 +104,7 @@ def performance_rules(a, scope, types, flow):
         side = form_side(m)
     client = side == "наклиенте" or (not side and ctx and ctx.modes and set(ctx.modes) <= set("TW"))
     if m and form:
-        _form_rules(a, scope, ctx, side)
+        _form_rules(a, scope, ctx, side, flow)
     repeated = _repeated(scope.nodes, flow)
     name = (m.origin[1] if m.origin else m.name).lower() if m else ""
     writing = name in _WRITE and (not ctx or ctx.kind in ("", "ObjectModule", "RecordSetModule"))

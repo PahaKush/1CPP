@@ -289,5 +289,5 @@ def audit_private(a):
             continue
         for i, (name, export) in enumerate(decl.names):
             if not export and (id(decl), name.lower()) not in reads:
-                line, col = decl.name_positions[i] if i < len(decl.name_positions) else (decl.line, decl.col)
+                line, col = decl.position_of(i)
                 a.add("W609", Node(line=line, col=col), f"закрытая переменная модуля {name} нигде не читается")

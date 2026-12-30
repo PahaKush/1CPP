@@ -151,6 +151,20 @@ def platform_method_table(t: str | None) -> dict | None:
     return info.methods if info is not None else None
 
 
+def platform_method(kind, table, key):
+    """Русское имя и сигнатура из таблицы ВМ или платформы."""
+    key = rt.METHOD_ALIASES.get(key, key)
+    entry = table.get(key)
+    if entry and kind not in rt.METHOD_TABLES:
+        key = entry[0].lower()
+    return key, entry
+
+
+def reads_receiver(kind, key, argc):
+    return key in UNUSED_RESULT_METHODS.get(kind, ()) or (
+        kind in ("Структура", "ФиксированнаяСтруктура") and key == "свойство" and argc == 1)
+
+
 BY_VALUE = frozenset({"ОписаниеТипов", "УникальныйИдентификатор", "КвалификаторыЧисла", "КвалификаторыСтроки",
                       "КвалификаторыДаты", "КвалификаторыДвоичныхДанных", "ДвоичныеДанные"})
 

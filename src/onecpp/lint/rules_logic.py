@@ -336,8 +336,9 @@ class LogicRules:
                 node, name, _ = first.get(n.name.lower(), (n, n.name, True))
                 first[n.name.lower()] = (node, name, True)
             elif isinstance(n, VarDecl) and scope.method is not None:
-                for name, _ in n.names:
-                    first.setdefault(name.lower(), (n, name, False))
+                for i, (name, _) in enumerate(n.names):
+                    line, col = n.position_of(i)
+                    first.setdefault(name.lower(), (Node(line=line, col=col), name, False))
         write_only = self.write_only_collections(scope) - eval_reads
         for key, (node, name, assigned) in first.items():
             if key in loop_vars or not scope.is_local(key):
@@ -840,9 +841,9 @@ class LogicRules:
                 continue
             ctx = self.context_of(m)
             side = directive_key(m.directive) if m.directive else None
-            if ctx is not None:
-                kind = ctx.module_kind()
-                symbols = ctx.view_symbols(m)
+            if ctx is not None or self.form and side is None:
+                kind = ctx.module_kind() if ctx else CONTEXT_OPTIONS["form"]
+                symbols = ctx.view_symbols(m) if ctx else kind.view_symbols()
                 mode = next((k for k in kind.modes or () if kind.forbids_async(k, side)
                              and guard_active(m.preproc, symbols[k])), None)
                 if mode:

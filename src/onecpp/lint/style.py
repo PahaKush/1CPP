@@ -56,7 +56,7 @@ def _locals(method):
     for decl in method.body:
         if isinstance(decl, VarDecl):
             for i, (name, _) in enumerate(decl.names):
-                pos = decl.name_positions[i] if i < len(decl.name_positions) else (decl.line, decl.col)
+                pos = decl.position_of(i)
                 yield name, pos, "локальная Перем"
 
 

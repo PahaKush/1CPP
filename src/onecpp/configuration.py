@@ -1106,7 +1106,7 @@ _KINDS_BY_NAME = {kind.lower(): kind for kind in KIND_MODES}
 _DIRECT_MODULES = KIND_MODES.keys() - ROOT_MODULES - {"Form", "ServiceModule"}
 _FORM_GROUPS = {"Forms", "CommonForms"}
 _GROUPS_BY_NAME = {g.lower(): g for g in (*METADATA_FOLDERS.values(), *SERVICE_GROUPS, *_FORM_GROUPS,
-                                          "Commands", "CommonCommands", "CommonModules")}
+                                          "Commands", "CommonCommands", "CommonModules", "SettingsStorages", "Sequences")}
 
 
 def module_place(stem: str) -> tuple[str, Path] | None:
@@ -1144,15 +1144,23 @@ def module_file_place(path: str | Path) -> tuple[str, Path] | None:
         return ("Form", p.parents[2]) if _GROUPS_BY_NAME.get(parts[-5]) in _FORM_GROUPS else None
     if len(parts) < 2 or parts[-2] != "ext":
         return None
+    kind = _KINDS_BY_NAME.get(p.stem.lower()) if p.suffix.lower() == ".bsl" else None
     folder = p.parent.parent
+    if kind in _DIRECT_MODULES and (len(parts) < 4 or folder.name == ".."):
+        folder = folder.resolve()
     group = _GROUPS_BY_NAME.get(folder.parent.name.lower())
     if parts[-1] == "module.bsl":
         if group == "CommonModules":
             return "Common", folder
         return ("ServiceModule", folder) if group in SERVICE_GROUPS else None
-    kind = _KINDS_BY_NAME.get(p.stem.lower()) if p.suffix.lower() == ".bsl" else None
-    if kind in _DIRECT_MODULES or (kind in ROOT_MODULES and group is None):
+    if kind in ROOT_MODULES and group is None:
         return kind, folder
+    if kind in _DIRECT_MODULES and group:
+        return kind, folder
+    if kind == "ObjectModule" and folder.name:
+        xml = _xml_root(folder.with_suffix(".xml"))
+        if xml is not None and len(xml) and _local(xml[0]) in ("ExternalDataProcessor", "ExternalReport"):
+            return kind, folder
     return None
 
 
@@ -1402,7 +1410,7 @@ def _module_folders(roots: tuple[Path, ...], kind: str, rel: Path) -> Iterator[P
                 yield path
 
 
-def _extension_folder(path: Path, kind: str, rel: Path, cfg: Configuration) -> Path:
+def _extension_folder(path: Path, kind: str, rel: Path, cfg: Configuration) -> Path | None:
     """Путь BSL указывает на свою выгрузку. Для отдельного файла нужен единственный кандидат."""
     if place := module_file_place(path):
         return place[1].resolve()
@@ -1411,7 +1419,7 @@ def _extension_folder(path: Path, kind: str, rel: Path, cfg: Configuration) -> P
         if root == cfg.path or root in cfg.extensions:
             return next(_module_folders((root,), kind, rel), root / rel)
     matches = list(_module_folders(cfg.extensions, kind, rel))
-    return matches[0] if len(matches) == 1 else parent / rel
+    return matches[0] if len(matches) == 1 else None
 
 
 def _common_owner(cfg: Configuration, stem: str, path: Path | None) -> tuple[Path, str, bool] | None:
@@ -1494,10 +1502,11 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
         if not found_in_dump:
             if bsl_path is None:
                 raise ValueError(f"{stem}: в выгрузке {cfg.path} нет {rel.as_posix()}")
-            folder = _extension_folder(bsl_path, kind, rel, cfg)
+            folder = _extension_folder(bsl_path, kind, rel, cfg) or cfg.path / rel
         elif bsl_path is not None and kind in ("ObjectModule", "Form", "ManagerModule"):
             source = _extension_folder(bsl_path, kind, rel, cfg)
-            if source != folder and (kind != "ObjectModule" or source.with_suffix(".xml").is_file()):
+            if source is not None and source != folder and (
+                    kind != "ObjectModule" or source.with_suffix(".xml").is_file()):
                 extension = source
         kind_modes = KIND_MODES[kind]
         form = kind == "Form"

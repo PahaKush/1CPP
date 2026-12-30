@@ -107,6 +107,11 @@ EXCLUDED = "исключённый тип"
 ZERO_UNREACHABLE = ("невозможный исход для W204",)
 # Возможный выходной параметр снимает W302, но не гарантирует запись.
 OUTPUT_HINT = "возможный выход"
+COLLECTION = "ссылка на коллекцию"
+
+
+def _collection_id(state, key):
+    return next((x[2] for x in state if isinstance(x, tuple) and x[:2] == (COLLECTION, key)), None)
 
 
 def join(states: list) -> frozenset | None:
@@ -226,6 +231,8 @@ class Flow:
         self.zero_reads: set[int] = set()  # id чтения, а не имя: вызов слева может изменить делитель
         self.reported: set[str] = set()
         self.loops: list[LoopPaths] = []
+        self.track_collections = not isinstance(analyzer, Probe) and any(isinstance(n, ForEachStmt) for n in scope.nodes)
+        self.collections: dict[int, int] = {}  # обход и вызов метода → одна и та же коллекция
         self.returns: list = []  # состояния в точках Возврат
         # ключ условия -> (его переменные, есть ли С.Поле, пути полей и элементов, есть ли путь сложнее)
         self.fact_info: dict[tuple, tuple[frozenset, bool, frozenset, bool]] = {}
@@ -256,6 +263,9 @@ class Flow:
     def finish_receiver(self, call: MethodCall | IndexAccess, state) -> None:
         # Ячейка получателя разыменовывается после вычисления аргументов или индекса.
         obj = call.obj
+        if self.track_collections and self.loops and isinstance(call, MethodCall):
+            if token := _collection_id(state, path_key(obj)):
+                self.collections[id(call)] = token
         if isinstance(obj, VarRef) and id(obj) in self.read_types and not known_kinds(state, obj.name.lower()):
             self.read_types[id(obj)] = None
 
@@ -367,6 +377,18 @@ class Flow:
         def valid(x):
             if isinstance(x, str):
                 return True
+            if x[0] == COLLECTION:
+                names, everything, bases, _ = self.writes(s)
+                key = x[1]
+                if everything or path_root(key) in names:
+                    return False
+                if key[0] == "v":
+                    return True
+                if isinstance(s, ASSIGNMENTS) and (target := path_key(s.target)):
+                    return not under(key, target)
+                if isinstance(s, MethodCall) and path_key(s.obj) == key and not s.args:
+                    return True
+                return path_root(key) not in bases and "*" not in bases
             if x[0] in (ZERO, USED, EMPTY, KIND, EXTERNAL, CONSTANT, EXCLUDED):
                 names, everything, _, _ = self.writes(s)
                 if everything or x[1] in names:
@@ -621,8 +643,8 @@ class Flow:
             eq |= {(EXCLUDED, name, t) for t in EMPTY_TYPES if t != kind}
             if kind in EMPTY_TYPES:
                 ne |= {(EXCLUDED, name, kind)}
-        if self.audit and kind:
-            if direct and kind == UNDEF:
+        if kind and (self.audit or self.track_types and self.a.performance and name in self.scope.params):
+            if self.audit and direct and kind == UNDEF:
                 if (USED, name) in state:
                     self.a.add("W604", var, f"{var.name} уже разыменована до проверки на Неопределено")
                 eq |= {(EMPTY, name)}
@@ -672,7 +694,16 @@ class Flow:
             if self.audit and isinstance(s.target, VarRef):
                 # Слева у += участвует прежнее значение, до сброса фактов о цели.
                 source = self.audit.text_source(s.expr if isinstance(s, AssignStmt) else s, state)
-            state = self.invalidate(self.read(s.expr, state), s)
+            state = self.read(s.expr, state)
+            alias = (self.track_collections and isinstance(s, AssignStmt)
+                     and isinstance(s.target, VarRef) and path_key(s.expr))
+            if alias:
+                token = _collection_id(state, alias) or id(s)
+            state = self.invalidate(state, s)
+            if alias:
+                state |= {(COLLECTION, path_key(s.target), token)}
+                if path_root(alias) != s.target.name.lower():
+                    state |= {(COLLECTION, alias, token)}
             if isinstance(s.target, VarRef):
                 name = s.target.name.lower()
                 state |= {name}
@@ -715,6 +746,8 @@ class Flow:
             # выполняться не раз, и его изменения нельзя считать верными на входе
             if isinstance(s, ForEachStmt):
                 state = self.read(s.iterable, state)
+                if self.track_collections and (key := path_key(s.iterable)):
+                    self.collections[id(s)] = _collection_id(state, key) or id(s)
                 if self.audit:
                     self.audit.conversion(s.iterable, state, iterator=True)
             elif isinstance(s, (CForStmt, RangeForStmt)) and s.init is not None:
@@ -757,7 +790,11 @@ class Flow:
             self.views = initial
             return join(outs)
         if isinstance(s, ForEachStmt):
-            paths, end = self.loop(s, state | {s.var.lower()}, first)
+            inside = state | {s.var.lower()}
+            if token := self.collections.get(id(s)):
+                # Источник вычислен один раз. До первой записи его имя ещё указывает на прежний объект.
+                inside |= {(COLLECTION, path_key(s.iterable), token)}
+            paths, end = self.loop(s, inside, first)
             return join(paths.exits(state, end, first=first))
         if isinstance(s, RangeForStmt):
             if self.audit:
