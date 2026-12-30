@@ -470,14 +470,14 @@ class LogicRules:
             for sub in sub_bodies(s):
                 self.loop_var_rules(scope, sub, inner)
 
-    def final_write_rules(self, scope: Scope, types: dict[str, str]) -> None:
+    def final_write_rules(self, scope: Scope, flow) -> None:
         byval = {name for name, p in scope.params.items() if p.by_val}
         loops = [n for n in scope.nodes if isinstance(n, ForEachStmt) and scope.is_local(n.var)]
         if not (byval or loops) or any(eval_touched(n) != frozenset() for n in scope.nodes):
             return
         outputs = Counter(id(c) for n in scope.nodes if isinstance(n, MethodCall)
                           and (cells := property_out_cells(n))
-                          and method_argument_outputs(self.expr_type(n.obj, types), n.method) == {1} for c in cells)
+                          and method_argument_outputs(flow.receiver_kind(n), n.method) == {1} for c in cells)
         # Один узел ручного AST может встретиться и в ключе, и в выходе. Учитываем вхождения, а не только id.
         occurrences = Counter(id(n) for n in scope.nodes if id(n) in outputs) if outputs else outputs
         write_only = scope.assignment_targets | {ref for ref, count in outputs.items() if occurrences[ref] == count}

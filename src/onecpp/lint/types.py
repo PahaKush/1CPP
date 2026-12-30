@@ -305,7 +305,7 @@ class Types:
         assignments: dict[str, list[Node]] = {}
         augmented: dict[str, set[str]] = {}
         subtractions = []
-        blocked: set[str] = set()
+        blocked = self.aliased_parameters(scope)
         methods: list[MethodCall] = []
         for n in scope.nodes:
             if isinstance(n, AssignStmt) and isinstance(n.target, VarRef):
@@ -859,7 +859,7 @@ class Types:
         if key in TABLE_FILTERS and n.args:
             f = n.args[0]
             keys = [k for k, _ in f.items] if isinstance(f, StructLit) else \
-                [k.strip() for k in f.args[0].value.split(",") if k.strip()] if isinstance(f, NewObj) \
+                rt.structure_keys(f.args[0].value) if isinstance(f, NewObj) \
                 and literal_type(f) == "Структура" and f.args and isinstance(f.args[0], StringLit) else []
             bad = [k for k in keys if k.lower() not in cols]
             if bad:

@@ -109,6 +109,11 @@ class Array:
         self.items = list(items or [])
 
 
+def structure_keys(text: str) -> list[str]:
+    """Пустые части списка не занимают позицию. Повторный ключ занимает свою."""
+    return [key for part in text.split(",") if (key := part.strip())]
+
+
 def valid_key(key: str) -> bool:
     return re.fullmatch(r"[^\W\d]\w*", key.strip()) is not None
 
@@ -1274,7 +1279,7 @@ def new_object(type_name_: str, args: list, *, dynamic: bool = False):
         if args:
             # Ключи — строковое представление первого аргумента, как в 1С: Структура(Истина, 10) —
             # ключ «Да», Структура(Неопределено) — пустая; неправильное имя ключа — ошибка конструктора.
-            keys = [k for k in present(args[0]).split(",") if k.strip()]
+            keys = structure_keys(present(args[0]))
             if not all(valid_key(k) for k in keys):
                 raise OneCError("Ошибка при вызове конструктора (Структура)",
                                 cause=ErrorInfo(parameter_reason(1, invalid=True)))

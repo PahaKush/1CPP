@@ -13,7 +13,7 @@ from . import nodes as c
 from .ast_utils import byref_cells
 from .lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from .metadata_types import METADATA_ROOTS
-from .platform_data import THIS_OBJECT, global_argument_effects, method_write_args
+from .platform_data import THIS_OBJECT, global_argument_effects, method_write_args, structure_keys
 
 if TYPE_CHECKING:
     from .symbols import Symbols
@@ -37,7 +37,9 @@ def _simple_value(node):
 
 
 def structure_args(expr):
-    if isinstance(expr, (b.New, c.NewObj)) and (expr.type_name or "").lower() in ("структура", "structure"):
+    if isinstance(expr, (b.New, c.NewObj)) and (expr.type_name or "").lower() in (
+        "структура", "structure", "фиксированнаяструктура", "fixedstructure",
+    ):
         return expr.args or ()
     return ()
 
@@ -65,9 +67,9 @@ def structure_guard(block, index, cond, local):
         args = structure_args(expr)
         if not args or (names := _string(args[0])) is None:
             break
-        keys = [v.strip().lower() for v in names.split(",")]
+        keys = [v.lower() for v in structure_keys(names)]
         key = key.strip().lower()
-        if keys.count(key) != 1 or len(args) != len(keys) + 1:
+        if keys.count(key) != 1 or len(args) < len(keys) + 1:
             break
         value = args[1 + keys.index(key)]
         if isinstance(value, _NAMES) and not all(_simple_value(arg) for arg in args[1:]):

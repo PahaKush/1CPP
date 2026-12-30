@@ -25,6 +25,7 @@ from ..nodes import (
     ForEachStmt,
     FuncCall,
     IfStmt,
+    IndexAccess,
     MethodCall,
     NewDynamic,
     NewObj,
@@ -49,6 +50,7 @@ from ..platform_data import (
     QUERY_CHAIN_METHODS,
     QUERY_TYPES,
     global_argument_effects,
+    guard_type,
     method_argument_outputs,
     method_write_args,
     platform_type_names,
@@ -82,6 +84,7 @@ from .common import (
     is_property_out,
     is_true,
     literal_number,
+    literal_type,
     path_key,
     path_root,
     safe_prefix,
@@ -154,10 +157,6 @@ def undef_check_var(e: Node) -> VarRef | None:
     return one_var_call(e, UNDEF_CHECKS)
 
 
-_BASIC_TYPES = {v.lower(): v for v in ("Число", "Строка", "Дата", "Булево", UNDEF, "NULL")}
-_BASIC_TYPES.update(number="Число", string="Строка", date="Дата", boolean="Булево", undefined=UNDEF)
-
-
 def comparison_guard(analyzer, e: BinOp) -> tuple[VarRef, str | None, bool] | None:
     """Переменная, проверяемый тип и признак прямого сравнения с пустым значением."""
     for left, right in ((e.left, e.right), (e.right, e.left)):
@@ -167,8 +166,7 @@ def comparison_guard(analyzer, e: BinOp) -> tuple[VarRef, str | None, bool] | No
         if (var is not None and isinstance(right, FuncCall) and right.name.lower() in ("тип", "type")
                 and len(right.args) == 1 and isinstance(right.args[0], StringLit)
                 and not analyzer.user_method(left) and not analyzer.user_method(right)):
-            label = right.args[0].value.strip().lower()
-            return var, _BASIC_TYPES.get(label) or platform_type_names().get(label), False
+            return var, guard_type(right.args[0].value), False
     return None
 
 
@@ -217,6 +215,9 @@ class Flow:
                    or isinstance(n, NewObj) and platform_type_names().get(n.type_name.lower()) in QUERY_TYPES
                    or isinstance(n, MethodCall) and n.method.lower() in QUERY_CHAIN_METHODS
                    for n in scope.nodes))
+        # Тип получателя до записи выходного параметра нужен и пробному проходу W302.
+        if not self.track_types and scope.params:
+            self.track_types = any(is_property_out(n) for n in scope.nodes)
         self.read_types: dict[int, str | None] = {}
         self.excluded_reads: set[int] = set()
         self.audit = Audit(analyzer, self.types) if not isinstance(analyzer, Probe) and analyzer.audit else None
@@ -252,8 +253,8 @@ class Flow:
         self.fact_info[key] = (variables, bool(cells), frozenset(c for c in cells if c is not None), None in cells)
         return key, pol
 
-    def finish_receiver(self, call: MethodCall, state) -> None:
-        # Один из аргументов мог заменить получателя до входа в метод.
+    def finish_receiver(self, call: MethodCall | IndexAccess, state) -> None:
+        # Ячейка получателя разыменовывается после вычисления аргументов или индекса.
         obj = call.obj
         if isinstance(obj, VarRef) and id(obj) in self.read_types and not known_kinds(state, obj.name.lower()):
             self.read_types[id(obj)] = None
@@ -334,8 +335,12 @@ class Flow:
                 bases |= {x.name.lower() for x in walk(n.obj) if isinstance(x, VarRef)} | passed(n.args)
                 bases |= fields(n.args, nested=True) | fields(assigned)
             elif isinstance(n, (NewObj, NewDynamic)):
-                # конструктор тоже вызов: его аргументы могут быть ячейками по ссылке и объектами, которые он меняет
-                names |= passed(n.args)
+                # Новый(Тип, Параметры) получает массив значений. У конструкторов
+                # коллекций нет выходных аргументов. Вложенные вызовы учитывает walk.
+                if isinstance(n, NewObj) and literal_type(n) not in {
+                    "Структура", "ФиксированнаяСтруктура", "Массив", "ФиксированныйМассив",
+                }:
+                    names |= passed(n.args)
                 bases |= passed(n.args) | fields(n.args)
             elif isinstance(n, AwaitExpr):
                 # пока метод ждёт, выполняется другой код: Перем модуля, имена снаружи (реквизиты, Перем приложения) и
@@ -533,6 +538,8 @@ class Flow:
             return self.invalidate(state | outputs if outputs else state, e)
         for c in children(e):
             state = self.read(c, state)
+        if isinstance(e, IndexAccess):
+            self.finish_receiver(e, state)
         return self.invalidate(state, e) if isinstance(e, CALLS) else state
 
     def read_arg(self, c: Node, state, pure: set[int]):
@@ -572,6 +579,8 @@ class Flow:
             ryes, rno = self.cond(e.right, lno)
             return join([lyes, ryes]), rno
         state = self.read(e, state)
+        if self.audit:
+            self.audit.conversion(e, state)
         yes, no = state, self.transaction_false(e, state)
         if self.audit and id(e) in self.audit.property_results:
             key, kind = self.audit.property_results[id(e)]
@@ -648,12 +657,13 @@ class Flow:
                         key, value = guard
                         if kind := self.value_kind(value):
                             self.audit.property_results[id(cond)] = key, kind
-                self.audit.statement(s)
             state = self.stmt(s, state)
         return state
 
     def stmt(self, s: Node, state):  # noqa: C901 — разбор по видам операторов
         if isinstance(s, ASSIGNMENTS):
+            if self.audit and self.audit.counters:
+                self.audit.check_write(s.target)
             # Вызовы снимают факты в read, в порядке вычисления. Только запись в цель
             # происходит после правой части, в том числе в инициализации и шаге цикла.
             if isinstance(s, AugAssign) or not isinstance(s.target, VarRef):
@@ -705,10 +715,16 @@ class Flow:
             # выполняться не раз, и его изменения нельзя считать верными на входе
             if isinstance(s, ForEachStmt):
                 state = self.read(s.iterable, state)
+                if self.audit:
+                    self.audit.conversion(s.iterable, state, iterator=True)
             elif isinstance(s, (CForStmt, RangeForStmt)) and s.init is not None:
+                if self.audit and isinstance(s, RangeForStmt):
+                    self.audit.conversion(s.init.expr, state)
                 state = self.stmt(s.init, state)
                 if isinstance(s, RangeForStmt):
                     state = self.read(s.stop, state)
+                    if self.audit:
+                        self.audit.conversion(s.stop, state)
             first = first_iteration(s)
             if first is not False:
                 state = self.invalidate(state, s)

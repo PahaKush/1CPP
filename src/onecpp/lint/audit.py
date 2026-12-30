@@ -8,12 +8,11 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
-from ..ast_utils import CALLS, has_statements, walk
+from ..ast_utils import has_statements, walk
 from ..bsl_lexer import tokenize
 from ..lexer import EVALUATE_WORDS, EXECUTE_WORDS
 from ..nodes import (
     ACCESSES,
-    ASSIGNMENTS,
     AugAssign,
     BinOp,
     FuncCall,
@@ -21,14 +20,12 @@ from ..nodes import (
     Node,
     StringLit,
     SwitchStmt,
-    Ternary,
     TryStmt,
-    UnaryOp,
     VarRef,
 )
 from ..platform_data import method_argument_outputs
 from ..semantic import method_modes, site_active, visible_declarations
-from .common import expr_key
+from .common import COLLECTIONS, RAISING_EXPRESSIONS, expr_key
 
 # Факты о значении должны быть верны на всех путях. Для транзакции достаточно
 # одного пути. Глубина меняется только явными вызовами в этом методе.
@@ -37,6 +34,8 @@ EMPTY, USED, TX = "пустое значение", "разыменовано", "
 _DYNAMIC = EXECUTE_WORDS | EVALUATE_WORDS
 _BEGIN = {"начатьтранзакцию", "begintransaction"}
 _CLOSE = {"зафиксироватьтранзакцию", "committransaction", "отменитьтранзакцию", "rollbacktransaction"}
+_ITERABLE = COLLECTIONS | {"ФиксированныйМассив", "ФиксированнаяСтруктура", "ФиксированноеСоответствие",
+                           "ТаблицаЗначений", "СписокЗначений"}
 
 
 EXTERNAL, CONSTANT = "внешний текст", "постоянная строка"
@@ -83,9 +82,12 @@ class Audit:
         self.counters = []
         self.handlers = []
 
-    def statement(self, stmt):
-        if self.counters and isinstance(stmt, ASSIGNMENTS):
-            self.check_write(stmt.target)
+    def conversion(self, expr, state, *, iterator=False):
+        """Само чтение переменной безопасно, получение итератора или приведение типа может бросить."""
+        if self.handlers and isinstance(expr, VarRef):
+            kinds = known_kinds(state, expr.name.lower())
+            if not kinds or not kinds <= (_ITERABLE if iterator else {"Число", "Булево"}):
+                self.raise_point(state)
 
     def check_write(self, target):
         if isinstance(target, VarRef) and target.name.lower() in self.counters:
@@ -127,7 +129,7 @@ class Audit:
                 self.a.add("W613", e, f"{e.name} получает текст из параметра экспорта или обработчика")
             elif origin != CONSTANT:
                 self.a.add("W614", e, f"{e.name} получает вычисляемый текст. Проверьте происхождение строки")
-        if self.handlers and isinstance(e, (*CALLS, *ACCESSES, BinOp, UnaryOp, Ternary)):
+        if self.handlers and isinstance(e, RAISING_EXPRESSIONS):
             self.raise_point(state)
         if self.counters:
             if isinstance(e, FuncCall):

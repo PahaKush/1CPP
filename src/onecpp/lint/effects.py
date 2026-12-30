@@ -161,9 +161,11 @@ class Effects:
             for e, scope, methods, params, byref, cells in receivers:
                 mid = id(scope.method)
                 lost = {a.name.lower() for n in scope.nodes if self.user_method(n) for a in self.out_args(n)}
-                if blocked.get(mid) == lost:
+                # Новая запись через общее имя тоже может лишить получателя типа.
+                inputs = lost, self.aliased_parameters(scope)
+                if blocked.get(mid) == inputs:
                     continue
-                blocked[mid] = lost
+                blocked[mid] = inputs
                 inferred = self._pending_types[mid] = self.infer_types(scope)
                 types = self._effect_types[mid] = inferred[0]
                 outputs = {a.name.lower() for call in methods for a in self.overwritten(call, types)}
@@ -175,6 +177,15 @@ class Effects:
                     changed = True
         self.passes = passes
         return eff
+
+    def aliased_parameters(self, scope: Scope) -> set[str]:
+        """Параметры, которые возможная запись в другую ячейку по ссылке лишает общего типа."""
+        if not scope.params:
+            return set()
+        effects = self.effects[scope.method.name.lower()]
+        writes = effects["writes_pos"]
+        return {p.name.lower() for i, p in enumerate(scope.method.params)
+                if not p.by_val and (effects["writes_mod"] or writes - {i})}
 
     def mutated_objects(self, body: list[Node], params=frozenset()) -> set[str]:
         """Переменные, чей объект метод может изменить сам: поле или элемент слева от присваивания (О.Флаг = …,

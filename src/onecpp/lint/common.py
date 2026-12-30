@@ -20,6 +20,7 @@ from ..nodes import (
     ACCESSES,
     ArrayLit,
     AssignStmt,
+    AugAssign,
     BinOp,
     BoolLit,
     BreakStmt,
@@ -392,6 +393,10 @@ def root_name(n: Node) -> str | None:
     return n.name.lower() if isinstance(n, VarRef) else None
 
 
+RAISING_EXPRESSIONS = (*CALLS, *ACCESSES, BinOp, UnaryOp, Ternary)
+_RAISING_NODES = (*RAISING_EXPRESSIONS, ThrowStmt, AugAssign, *LOOPS)
+
+
 class ReadIndex:
     """Интервалы [начало, конец) в Scope.nodes и позиции чтений для W317, W326, W334.
 
@@ -405,6 +410,7 @@ class ReadIndex:
         self.stop = [0] * len(nodes)
         self.parent = {}
         self.resets = {}
+        self.raises = []
         self.reads = {}
         self.visible = {}
         self.by_loop = {}
@@ -427,6 +433,8 @@ class ReadIndex:
 
         loops, each = {}, {}
         for i, n in enumerate(nodes):
+            if isinstance(n, _RAISING_NODES):
+                self.raises.append(i)
             for body in sub_bodies(n):
                 for stmt in body:
                     self.parent[id(stmt)] = (n, body)
@@ -490,6 +498,15 @@ class ReadIndex:
             yield positions[i]
             i += 1
 
+    def _repeat_start(self, loop):
+        """Первая повторяемая часть цикла в порядке узлов дерева."""
+        start = self.order[id(loop)] + 1
+        if isinstance(loop, RangeForStmt):
+            return self.stop[self.stop[start]]  # обе границы
+        if isinstance(loop, ForEachStmt) or isinstance(loop, CForStmt) and loop.init is not None:
+            return self.stop[start]  # коллекция или инициализатор
+        return start
+
     def read_later(self, a, key, write_only, host=None):
         """Позднейшее чтение вне соседних веток или чтение на следующем шаге объемлющего цикла.
         Следующий обход по key читает ещё старое значение в заголовке, в теле уже своё."""
@@ -506,7 +523,7 @@ class ReadIndex:
             if isinstance(parent, ForEachStmt) and parent.var.lower() == key:
                 owners.append(p)
             if isinstance(parent, LOOPS) and parent is not host:
-                if used(self._between(self.reads[key], p, self.stop[p])):
+                if used(self._between(self.reads[key], self._repeat_start(parent), self.stop[p])):
                     return True
             skip.extend(self._other_branches(parent, body))
         start = self.stop[self.order[id(a)]]
@@ -520,7 +537,7 @@ class ReadIndex:
         for j in range(bisect_right(writes, self.order[id(stmt)]), len(writes)):
             i = writes[j]
             if next(self._between(self.reads.get(key, ()), i, self.stop[i]), None) is None:
-                return self.nodes[i].line, self.nodes[i].col
+                return i
         return None
 
     def read_after(self, host, loop, key):
@@ -528,17 +545,22 @@ class ReadIndex:
         reads = self.by_loop.get(self.order[id(host)], ())
         if not reads:
             return False
-        reset = None
+        reset_at = None
         skip, carried = [], []
         for parent, body, stmt in self._ancestors(loop):
-            if reset is None:
-                reset = self._reset(body, stmt, key)
+            if reset_at is None:
+                reset_at = self._reset(body, stmt, key)
+            if reset_at is not None and isinstance(parent, TryStmt) and body is parent.body:
+                # После получения элемента исключение может обойти запись, в том числе в её правой части.
+                if next(self._between(self.raises, self._repeat_start(loop), self.stop[reset_at]), None) is not None:
+                    reset_at = None
             if parent is host:
                 break
             if isinstance(parent, LOOPS):
                 carried.append(parent)
             skip.extend(self._other_branches(parent, body))
 
+        reset = None if reset_at is None else (self.nodes[reset_at].line, self.nodes[reset_at].col)
         pos = self.order[id(loop)]
         for i in self._between(reads, self.stop[pos], len(self.nodes), sorted(skip)):
             at = self.nodes[i].line, self.nodes[i].col
@@ -548,13 +570,7 @@ class ReadIndex:
             p = self.order[id(parent)]
             if reset is not None and reset <= self.last[p]:
                 continue
-            # При повторе не вычисляются коллекция обхода и инициализатор счётчика.
-            start = p + 1
-            if isinstance(parent, RangeForStmt):
-                start = self.stop[self.stop[start]]
-            elif isinstance(parent, ForEachStmt) or isinstance(parent, CForStmt) and parent.init is not None:
-                start = self.stop[start]
-            if next(self._between(reads, start, self.stop[p], [(pos, self.stop[pos])]), None) is not None:
+            if next(self._between(reads, self._repeat_start(parent), self.stop[p], [(pos, self.stop[pos])]), None) is not None:
                 return True
         return False
 
@@ -614,7 +630,7 @@ def may_raise(nodes) -> bool:
     """Может ли здесь случиться исключение: вызов, Новый, поле, индекс, арифметика и сравнение (тип не тот), ?:. Чтение
     переменной и литерал — нет (неопределённое имя 1С не скомпилирует). Для Попытка: путь в обработчик — только из таких
     мест (W302, W322)."""
-    return any(isinstance(x, (*CALLS, *ACCESSES, BinOp, UnaryOp, Ternary)) for x in walk(nodes))
+    return any(isinstance(x, RAISING_EXPRESSIONS) for x in walk(nodes))
 
 
 def safe_prefix(body: list) -> int:

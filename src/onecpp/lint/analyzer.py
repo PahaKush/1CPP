@@ -200,7 +200,7 @@ class Analyzer(Effects, Types, RuntimeRules, LogicRules):
             self.deprecated_rules(scope)
             self.callback_rules(scope)
             self.loop_var_rules(scope, body, {})
-            self.final_write_rules(scope, types)
+            self.final_write_rules(scope, flow)
             self.duplicate_rules(body)
             self.unused_result_rules(body)
             self.same_branch_rules(body)

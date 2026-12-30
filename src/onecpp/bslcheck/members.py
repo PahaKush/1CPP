@@ -19,7 +19,14 @@ from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKi
 from ..lexer import EVALUATE_WORDS
 from ..metadata_flow import CallBindings, metadata_results, structure_args, structure_guard
 from ..metadata_types import METADATA_ROOTS
-from ..platform_data import QUERY_TYPES, platform_members, platform_type_names, preserves_args, receiver_type
+from ..platform_data import (
+    QUERY_TYPES,
+    guard_type,
+    platform_members,
+    platform_type_names,
+    preserves_args,
+    receiver_type,
+)
 from ..symbols import Symbols
 from .diagnostics import Diagnostic
 
@@ -34,11 +41,19 @@ def _branch_fact(cond, block, index, symbols, facts):
                     and len(value.args) == 1 and isinstance(value.args[0], bsl_parser.Name)
                     and isinstance(name, bsl_parser.Call) and name.name.lower() in ("тип", "type")
                     and len(name.args) == 1 and isinstance(name.args[0], bsl_parser.Lit) and name.args[0].kind == "str"):
-                return value.args[0].name.lower(), platform_type_names().get(name.args[0].text.lower())
+                return value.args[0].name.lower(), guard_type(name.args[0].text)
     if index and (guard := structure_guard(block, index, cond, lambda name: not symbols.may_alias(name))):
         key, value = guard
         return key, member_type(value, {}, {}, "", facts)
     return None, None
+
+
+def _kind(value):
+    return "Булево" if isinstance(value, bool) else value
+
+
+def _logical(expr):
+    return isinstance(expr, bsl_parser.Bin) and expr.op in ("И", "Или")
 
 
 def _shared_types(paths):
@@ -46,15 +61,25 @@ def _shared_types(paths):
     live = [path for path in paths if path is not None]
     if not live:
         return None
-    return {key: t for key, t in live[0].items() if all(path.get(key) == t for path in live[1:])}
+    shared = live[0].copy()
+    for path in live[1:]:
+        for key, value in list(shared.items()):
+            other = path.get(key)
+            if other != value:
+                if _kind(other) == _kind(value):
+                    shared[key] = _kind(value)
+                else:
+                    del shared[key]
+    return shared
 
 
 def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, dependents, assigned_type):
     """Тип получателя в точке обращения. Переход на метку может обойти проверку."""
     b = bsl_parser
-    if not tracked and not any(isinstance(n, (b.If, b.ForTo)) for n in nodes):
-        return {}
+    if not tracked and not any(isinstance(n, (b.If, b.ForTo, b.While)) or _logical(n) for n in nodes):
+        return {}, None
     facts = {}
+    reached = set()
 
     def forget(state, key):
         # Смена источника снимает уточнение по всей цепочке запроса на этом пути.
@@ -67,20 +92,26 @@ def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, depende
                 pending.extend(dependents.get(name, ()))
 
     def inspect(expr, state, *, writes_only=False):
-        if not state:
+        if not state and writes_only:
             return
         # До вызова могли отработать аргументы. Не полагаемся на порядок вычисления
         # частей выражения, если хотя бы одна из них способна заменить ячейку.
         calls = []
         uses = []
+        conditions = []
         written = set()
-        for n in b.nodes(expr):
+        for n in b.nodes(expr, stop_at=None if writes_only else _logical):
+            if not writes_only and _logical(n):
+                conditions.append(n)
+                continue
             if isinstance(n, b.Assign) and isinstance(n.target, b.Name):
                 written.add(n.target.name.lower())
             elif isinstance(n, (b.ForEach, b.ForTo)):
                 written.add(n.var.lower())
-            if not writes_only and isinstance(n, (b.Method, b.Prop)) and isinstance(n.obj, b.Name):
-                uses.append(n)
+            if not writes_only and isinstance(n, (b.Method, b.Prop)):
+                reached.add(id(n))
+                if isinstance(n.obj, b.Name):
+                    uses.append(n)
             if isinstance(n, (b.Call, b.Method, b.New, b.Await)):
                 if isinstance(n, b.Call) and n.name.lower() not in bindings.own and preserves_args(n.name):
                     continue
@@ -89,44 +120,98 @@ def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, depende
             # Вложенный вызов или предыдущая итерация могут заменить сам получатель.
             kind = None
             if not writes_only and len(calls) == 1 and isinstance(call, b.Method) and call.args:
-                kind = assigned_type(call.obj, state)
+                kind = _kind(assigned_type(call.obj, state))
             for name in bindings.written_names(call, kind):
                 forget(state, name)
+        for cond in conditions:
+            merged = _shared_types(condition(cond, state))
+            state.clear()
+            state.update(merged)
         for use in uses:
             key = use.obj.name.lower()
             if key in state and (not symbols.may_alias(key) or all(call is use for call in calls)):
-                facts[id(use.obj)] = state[key]
+                facts[id(use.obj)] = _kind(state[key])
         if calls:
             written.update(key for key in state if symbols.may_alias(key))
         for key in written:
             forget(state, key)
+
+    def condition(expr, state, *, first=False, block=(), index=0):
+        """Состояния при истине и лжи. При первом входе в Пока обязательна только вычисляемая часть."""
+        if isinstance(expr, b.Un) and expr.op == "Не":
+            yes, no = condition(expr.operand, state, first=first)
+            return no, yes
+        if _logical(expr):
+            # Длинная цепочка левоассоциативна. К следующему операнду доходит только один исход.
+            parts = []
+            left = expr
+            while _logical(left) and left.op == expr.op:
+                parts.append(left.right)
+                left = left.left
+            yes, no = condition(left, state, first=first, block=block, index=index)
+            for right in reversed(parts):
+                if first and yes is not None and no is not None:
+                    break
+                if expr.op == "И":
+                    if yes is None:
+                        break
+                    yes, other = condition(right, yes, first=first)
+                    no = _shared_types([no, other])
+                else:
+                    if no is None:
+                        break
+                    other, no = condition(right, no, first=first)
+                    yes = _shared_types([yes, other])
+            return yes, no
+        inspect(expr, state)
+        if isinstance(expr, b.Lit) and expr.kind in ("true", "false"):
+            return (state, None) if expr.kind == "true" else (None, state)
+        if isinstance(expr, b.Name) and isinstance(flag := state.get(expr.name.lower()), bool):
+            return (state, None) if flag else (None, state)
+        key, t = _branch_fact(expr, block, index, symbols, facts)
+        if not t:
+            return state.copy(), state
+        yes, no = state.copy(), state
+        if isinstance(expr, b.Bin) and key in state:
+            if _kind(state[key]) == t:
+                no = None
+            else:
+                yes = None
+        else:
+            yes[key] = t
+        return (no, yes) if isinstance(expr, b.Bin) and expr.op == "<>" else (yes, no)
 
     def visit(block, state):
         for i, stmt in enumerate(block):
             if isinstance(stmt, b.If):
                 paths = []
                 for j, (cond, branch, _, _) in enumerate(stmt.branches):
-                    inspect(cond, state)
-                    yes = state.copy()
-                    key, t = _branch_fact(cond, block, i if not j else 0, symbols, facts)
-                    if t:
-                        if isinstance(cond, b.Bin) and cond.op == "<>":
-                            state[key] = t
-                        else:
-                            yes[key] = t
-                    paths.append(visit(branch, yes))
-                paths.append(visit(stmt.else_body or (), state))
+                    yes, state = condition(cond, state, block=block, index=i if not j else 0)
+                    if yes is not None:
+                        paths.append(visit(branch, yes))
+                    if state is None:
+                        break
+                if state is not None:
+                    paths.append(visit(stmt.else_body or (), state))
                 state = _shared_types(paths)
             elif isinstance(stmt, b.Try):
                 # Исключение возможно после любой записи в теле.
                 failure = state.copy()
                 inspect(stmt.body, failure, writes_only=True)
                 state = _shared_types([visit(stmt.body, state), visit(stmt.handler, failure)])
-            elif isinstance(stmt, (b.While, b.ForEach, b.ForTo)):
-                # Первый раз заголовок вычисляется до возможных записей в теле.
-                if isinstance(stmt, b.While):
-                    inspect(stmt.cond, state)
-                elif isinstance(stmt, b.ForEach):
+            elif isinstance(stmt, b.While):
+                enter, done = condition(stmt.cond, state.copy(), first=True)
+                if enter is None:
+                    state = done
+                    continue
+                inspect(stmt.body, state, writes_only=True)
+                enter, done = condition(stmt.cond, state)
+                state = _shared_types([enter, done])
+                if enter is not None:
+                    visit(stmt.body, enter)
+            elif isinstance(stmt, (b.ForEach, b.ForTo)):
+                # Коллекция и границы вычисляются только один раз.
+                if isinstance(stmt, b.ForEach):
                     inspect(stmt.coll, state)
                     forget(state, stmt.var.lower())
                 else:
@@ -147,12 +232,12 @@ def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, depende
                     key = stmt.target.name.lower()
                     for arg in structure_args(stmt.value):
                         if isinstance(arg, b.Name) and arg.name.lower() in state:
-                            facts[id(arg)] = state[arg.name.lower()]
+                            facts[id(arg)] = _kind(state[arg.name.lower()])
                     inspect(stmt.value, state)
                     t = assigned_type(stmt.value, state) if key in tracked else None
                     forget(state, key)
-                    if t:
-                        state[key] = t
+                    if t is not None:
+                        state[key] = stmt.value.kind == "true" if isinstance(stmt.value, b.Lit) and t == "Булево" else t
                 else:
                     inspect(stmt, state)
                 if isinstance(stmt, (b.Return, b.Raise, b.Break, b.Continue)):
@@ -162,7 +247,7 @@ def _guarded_receivers(body, nodes, symbols: Symbols, bindings, tracked, depende
         return state
 
     visit(body, {})
-    return facts
+    return facts, reached
 
 
 @lru_cache(maxsize=1)
@@ -294,6 +379,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, services, co
         fallback = any(isinstance(n, (bsl_parser.Goto, bsl_parser.Label, bsl_parser.Pre)) for n in nodes)
         tracked = set()
         dependents = {}
+        reached = None
         for n in nodes:
             if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name):
                 key = n.target.name.lower()
@@ -318,9 +404,12 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, services, co
                     types[name] = None
         else:
             if not fallback:
-                external.update(_guarded_receivers(body, nodes, symbols, bindings, tracked, dependents, assigned_type))
+                facts, reached = _guarded_receivers(body, nodes, symbols, bindings, tracked, dependents, assigned_type)
+                external.update(facts)
         for n in nodes:
             if not isinstance(n, (bsl_parser.Method, bsl_parser.Prop)):
+                continue
+            if reached is not None and id(n) not in reached:
                 continue
             t = receiver_type(member_type(n.obj, types, returns, active, external))
             if t in ("Число", "Строка", "Булево", "Дата"):

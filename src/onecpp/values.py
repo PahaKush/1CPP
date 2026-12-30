@@ -41,6 +41,7 @@ from .runtime import (
     map_key,
     present,
     strict_equal,
+    structure_keys,
     to_bool,
     to_date,
     to_number,
@@ -189,7 +190,7 @@ class FixedStructure(PlatformObject):
             return cls(_copy_entries(first))
         if not isinstance(first, str):
             raise OneCError("Ошибка при вызове конструктора (ФиксированнаяСтруктура)")
-        keys = [k.strip() for k in first.split(",") if k.strip()]
+        keys = structure_keys(first)
         if not all(valid_key(k) for k in keys):
             raise OneCError("Ошибка при вызове конструктора (ФиксированнаяСтруктура)")
         return cls({k.lower(): [k, args[i + 1] if i + 1 < len(args) else None] for i, k in enumerate(keys)})

@@ -1116,7 +1116,7 @@ def parse_projected(source: list[SourceTok], pre: tuple[PreprocLine, ...] = ()) 
     return Parser(tokens).parse_items()
 
 
-def nodes(v):
+def nodes(v, *, stop_at=None):
     """Узлы поддерева по порядку (узел, потом его поля): списки и кортежи — насквозь; без рекурсии Python — глубина
     любая. Один обход на всех: имена, присваивания, вызовы, Вычислить и bslcheck."""
     stack = [v]
@@ -1124,6 +1124,8 @@ def nodes(v):
         x = stack.pop()
         if isinstance(x, Node):
             yield x
+            if stop_at is not None and stop_at(x):
+                continue
             stack.extend(reversed(list(vars(x).values())))
         elif isinstance(x, (list, tuple)):
             stack.extend(reversed(x))

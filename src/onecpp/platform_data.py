@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from . import runtime as rt
+from .runtime import structure_keys as structure_keys
 from .signatures import CALLBACK_RUNNERS, DATA, MANY_ARGS
 from .signatures import platform_signature as platform_signature
 from .signatures import platform_signatures as platform_signatures
@@ -443,6 +444,15 @@ _HTTP_RESULTS = {
 CHAIN_RESULTS = QUERY_RESULT_TYPES | _HTTP_RESULTS
 CHAIN_METHODS = {name: name for _, name in CHAIN_RESULTS}
 CHAIN_METHODS.update({alias: key for alias, key in rt.METHOD_ALIASES.items() if key in CHAIN_METHODS})
+
+
+_BASIC_TYPES = {v.lower(): v for v in ("Число", "Строка", "Дата", "Булево", "Неопределено", "NULL")}
+_BASIC_TYPES.update(number="Число", string="Строка", date="Дата", boolean="Булево", undefined="Неопределено")
+
+
+def guard_type(label: str) -> str | None:
+    key = label.strip().lower()
+    return _BASIC_TYPES.get(key) or platform_type_names().get(key)
 
 
 def receiver_type(kind: str | None) -> str | None:

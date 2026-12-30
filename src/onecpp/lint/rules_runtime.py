@@ -189,8 +189,7 @@ class RuntimeRules:
                                 or not_a_number(a)):
                             self.add("W204", a, "Ошибка при вызове конструктора (Массив): размер — целое не меньше 1")
                 elif kind == "Структура" and n.args and isinstance(n.args[0], StringLit):
-                    keys = [k for k in n.args[0].value.split(",") if k.strip()]
-                    bad = [k.strip() for k in keys if not rt.valid_key(k)]
+                    bad = [k for k in rt.structure_keys(n.args[0].value) if not rt.valid_key(k)]
                     if bad:
                         self.add("W204", n.args[0], f"Ошибка при вызове конструктора (Структура): неправильное имя ключа «{bad[0]}»")
                 elif n.args and (rule := COLLECTION_CONSTRUCTORS.get(n.type_name.lower())):
@@ -200,7 +199,7 @@ class RuntimeRules:
                 elif kind == "ФиксированнаяСтруктура" and n.args:
                     first = n.args[0]
                     if isinstance(first, StringLit):
-                        bad = [k.strip() for k in first.value.split(",") if k.strip() and not rt.valid_key(k.strip())]
+                        bad = [k for k in rt.structure_keys(first.value) if not rt.valid_key(k)]
                         if bad:
                             self.add("W204", first, f"Ошибка при вызове конструктора (ФиксированнаяСтруктура): "
                                                     f"неправильное имя ключа «{bad[0]}»")
@@ -245,7 +244,7 @@ class RuntimeRules:
 
     def duplicate_key_rules(self, keys: StringLit, kind: str, values: int) -> None:
         seen: dict[str, tuple[str, int]] = {}
-        names = [k.strip() for k in keys.value.split(",") if k.strip()]
+        names = rt.structure_keys(keys.value)
         for i, k in enumerate(names):
             if k.lower() in seen and (seen[k.lower()][1] < values or i < values):
                 self.add("W324", keys, f"ключ «{k}» в {kind}(\"…\") повторяется («{seen[k.lower()][0]}» выше). "
