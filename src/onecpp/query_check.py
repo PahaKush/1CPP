@@ -37,8 +37,8 @@ _INSERT = ("вставить", "insert")
 _DELETE = ("удалить", "delete")
 _MANAGER = ("менеджервременныхтаблиц", "temptablesmanager")
 _ASSIGN = (b.Assign, c.AssignStmt)
-_MAY_RAISE = (*CALLS, c.PropAccess, c.IndexAccess, c.BinOp, c.UnaryOp, c.Ternary, c.AugAssign, c.ThrowStmt,
-              b.Call, b.Method, b.New, b.Await, b.Prop, b.Index, b.Bin, b.Un, b.Tern, b.Raise, b.Execute)
+_MAY_RAISE = (*CALLS, c.PropAccess, c.IndexAccess, c.BinOp, c.UnaryOp, c.Ternary, c.AugAssign,
+              b.Call, b.Method, b.New, b.Await, b.Prop, b.Index, b.Bin, b.Un, b.Tern, b.Execute)
 
 
 @dataclass
@@ -153,6 +153,15 @@ class Query(ManagerOwner):
 class Columns(Names):
     """У каждой выгрузки своя коллекция, общая для всех её строк."""
 
+    def rename(self, old, new):
+        if old is not None and self.has(old.lower()) is False:
+            return
+        # По номеру колонки нельзя восстановить её имя из множества полей.
+        # При неизвестном новом имени оно могло остаться прежним.
+        if new is not None:
+            self.change(old, False)
+        self.change(new, True)
+
     def update(self, method, args, env):
         if method in ("очистить", "clear"):
             self.reset()
@@ -235,7 +244,7 @@ def _shared_objects(live):
     owners = {}
     shared = {}
     for key in common:
-        if not linked(key) or not linked((key, "manager")):
+        if not linked(key):
             continue
         value = first[key]
         if isinstance(value, ManagerOwner):
@@ -247,6 +256,9 @@ def _shared_objects(live):
             else:
                 # Один объект для всех псевдонимов. О тексте и параметрах судить нельзя.
                 value = owners.setdefault(id(value), ManagerOwner(value.manager))
+            if not linked((key, "manager")):
+                # Неизвестная связь не означает, что запрос работает без менеджера.
+                value.manager = TempTables(default=None)
         elif isinstance(value, Names):
             if not all(type(env[key]) is type(value) for env in live):
                 continue
@@ -269,7 +281,7 @@ def _merge_objects(objects):
                     if value.origins is not other[key].origins:
                         value.origins = ()
                 value.parameters.merge(other[key].parameters)
-            if isinstance(value, ManagerOwner) and value.manager is not None:
+            if isinstance(value, ManagerOwner) and value.manager is not None and other[key].manager is not None:
                 value.manager.merge(other[key].manager)
             elif isinstance(value, Names):
                 value.merge(other[key])
@@ -316,6 +328,15 @@ def _member(expr):
             expr.prop if isinstance(expr, c.PropAccess) else expr.name).lower()
 
 
+def _flat_unload(args):
+    if not args:
+        return True
+    mode = args[0]
+    return (len(args) == 1 and isinstance(mode, _PROP) and isinstance(mode.obj, _NAME)
+            and mode.obj.name.lower() in ("обходрезультатазапроса", "queryresultiteration")
+            and _member(mode) in ("прямой", "linear"))
+
+
 def _text_owner(expr, env):
     if isinstance(expr, _PROP) and _member(expr) in ("текст", "text") and isinstance(expr.obj, _NAME):
         obj = env.get(expr.obj.name.lower())
@@ -337,9 +358,24 @@ class _Template(Enum):
     LOCALIZED = auto()
 
 
+def _template_kind(left, right):
+    """Динамическая подстановка существенна и в части строки, и в одном из вариантов текста."""
+    if left is _Template.DYNAMIC or right is _Template.DYNAMIC:
+        return _Template.DYNAMIC
+    if (left is _Template.LOCALIZED and isinstance(right, (str, _Template))
+            or right is _Template.LOCALIZED and isinstance(left, str)):
+        return _Template.LOCALIZED
+    return None
+
+
 def _string(expr, env):
     value = _text_value(expr, env)
     return value if isinstance(value, str) else None
+
+
+def _branch_value(expr, env, values):
+    value = values[id(expr)]
+    return _text_value(expr, env, values=values) if value is None else value
 
 
 def _text_value(expr, env, *, prefix=None, values=None) -> str | _Template | None:
@@ -360,11 +396,9 @@ def _text_value(expr, env, *, prefix=None, values=None) -> str | _Template | Non
     if parts := _addition(expr):
         left = _text_value(parts[0], env, prefix=prefix, values=values)
         right = _text_value(parts[1], env, values=values)
-        if _Template.DYNAMIC in (left, right):
-            return _Template.DYNAMIC
+        if marker := _template_kind(left, right):
+            return marker
         if left is not None and right is not None:
-            if _Template.LOCALIZED in (left, right):
-                return _Template.LOCALIZED
             return left + right
     return None
 
@@ -761,10 +795,11 @@ class Queries:
             def lookup(table):
                 schema = self.lookup(table)
                 guard = env.guards.get(table[:2], frozenset())
-                if table in env.guards or (schema is False and guard is None):
+                if guard is None and schema is False:
                     return None
-                if (schema and guard and len(table) == 3 and table[2] in QUERY_SLICES
-                        and QUERY_FOLDERS.get(table[0]) == "InformationRegisters"):
+                if schema and guard and (len(table) == 2 or (
+                        len(table) == 3 and table[2] in QUERY_SLICES
+                        and QUERY_FOLDERS.get(table[0]) == "InformationRegisters")):
                     fields, dims, balances = schema
                     return fields | guard, dims, balances
                 return schema
@@ -853,13 +888,17 @@ class Queries:
                 result = _execute(obj, self.report(expr), self.script_variant)
                 return result if key in ("выполнить", "execute") else None
         if isinstance(obj, Result):
-            if key in ("выбрать", "select", "choose"):
+            if obj.kind in ("result", "selection") and key in ("выбрать", "select", "choose"):
                 return Result(obj.columns, "selection")
-            if key in ("выгрузить", "unload"):
+            if obj.kind == "result" and key in ("выгрузить", "unload") and _flat_unload(expr.args):
                 if obj.unload_names is not None:
                     return Result(Columns(dict.fromkeys(obj.unload_names, True)), "table")
                 return Result(deepcopy(obj.columns), "table")
-            if key in ("получить", "get") and obj.kind == "table":
+            if obj.kind == "table" and (
+                key in ("получить", "get")
+                or key in ("добавить", "add") and not expr.args
+                or key in _INSERT and len(expr.args) == 1
+            ):
                 return Result(obj.columns, "row")
         return None
 
@@ -875,6 +914,12 @@ class Queries:
         if not isinstance(target, (*_PROP, b.Index, c.IndexAccess)):
             return
         receiver = target.obj
+        if (isinstance(target, _PROP) and _member(target) in ("имя", "name")
+                and isinstance(receiver, (*_PROP, b.Index, c.IndexAccess))
+                and isinstance(columns := values.get(id(receiver.obj)), Columns)):
+            old = _member(receiver) if isinstance(receiver, _PROP) else _string(receiver.index, env)
+            columns.rename(old, _string(expr, env))
+            return
         if isinstance(receiver, _NAME):
             obj = env.get(receiver.name.lower())
         elif isinstance(receiver, _PROP) and isinstance(receiver.obj, _NAME):
@@ -962,14 +1007,18 @@ class Queries:
             if taken is not None:
                 branch = node.then if taken else node.other
                 yield branch, env
-                values[id(node)] = values[id(branch)]
+                values[id(node)] = _branch_value(branch, env, values)
                 return
             memo = {}
             other = deepcopy(env, memo)
             yield node.then, env
+            first = _branch_value(node.then, env, values)
             yield node.other, other
+            second = _branch_value(node.other, other, values)
             _join((env, other))
-            first, second = values[id(node.then)], values[id(node.other)]
+            if marker := _template_kind(first, second):
+                values[id(node)] = marker
+                return
             if isinstance(first, (int, str)):
                 same = type(first) is type(second) and first == second
             else:
@@ -1230,14 +1279,18 @@ class Queries:
             return None
         expr = stmt.value if isinstance(stmt, b.Assign) else stmt.expr if isinstance(stmt, c.AssignStmt) else stmt
         assignment = isinstance(stmt, _ASSIGN)
+        target_values = None
         if assignment and not isinstance(stmt.target, _NAME):
-            self.expression(stmt.target, env)
+            # У известного запроса запись строки в Текст не проверяет синтаксис запроса.
+            if _text_owner(stmt.target, env) is None or self.handlers and _string(expr, env) is None:
+                target_values = self.expression(stmt.target, env)
         test = _availability_test(expr, env, self.requirements) if assignment and self.lookup else None
         values = self.expression(expr, env)
         if assignment:
             if test:
                 values[id(expr)] = test
-            if not isinstance(stmt.target, _NAME):
+            if target_values is not None:
+                values.update(target_values)
                 self.possible_failure(env)
             self.assign(stmt.target, expr, env, values)
         elif isinstance(stmt, c.AugAssign):
@@ -1249,6 +1302,9 @@ class Queries:
                 self.assign(stmt.target, stmt, env, values)
             else:
                 self.forget(stmt.target, env)
+        elif isinstance(stmt, (b.Raise, c.ThrowStmt)) and self.handlers:
+            self.possible_failure(env)
+            return None
         elif isinstance(stmt, (b.Return, c.ReturnStmt, b.Raise, c.ThrowStmt)):
             self.finish_path(env)
             return None
