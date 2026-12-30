@@ -120,6 +120,13 @@ def test_methods(module: Module) -> Iterator[FuncDecl]:
             yield m
 
 
+def _test_number(value: Decimal, line: int, col: int) -> Decimal:
+    try:
+        return rt.bounded_decimal(value, "Число в данных теста")
+    except rt.EmulatorLimit as error:
+        raise CompileError(error.message, line, col) from None
+
+
 def _arguments(text: str, method: str, line: int, col: int) -> tuple:
     def freeze(value):
         if isinstance(value, list):
@@ -127,7 +134,7 @@ def _arguments(text: str, method: str, line: int, col: int) -> tuple:
         if isinstance(value, (dict, float)):
             raise ValueError
         if isinstance(value, Decimal):
-            return rt.to_vm(value)
+            return _test_number(value, line, col)
         return value
 
     try:
@@ -135,7 +142,7 @@ def _arguments(text: str, method: str, line: int, col: int) -> tuple:
         if not isinstance(values, list):
             raise ValueError
         return freeze(values)
-    except (ValueError, RecursionError, ArithmeticError, rt.EmulatorLimit):
+    except (ValueError, RecursionError, ArithmeticError):
         raise CompileError(f"{method}: параметры должны быть JSON-массивом простых значений или массивов",
                            line, col) from None
 
@@ -144,7 +151,7 @@ def _literal(node):
     if isinstance(node, ArrayLit):
         return tuple(map(_literal, node.elements))
     if isinstance(node, NumberLit):
-        return rt.to_vm(Decimal(node.value))
+        return _test_number(Decimal(node.value), node.line, node.col)
     if isinstance(node, DateLit):
         return rt.date_from_value(node.value)
     if isinstance(node, NullLit):
@@ -224,7 +231,7 @@ def _invoke(vm, case, call):
     if case.expected is not None:
         actual = rt.serialize(value)
         if actual != case.expected:
-            raise Verdict("FAIL", f"ожидалось {case.expected}, получено {actual}", expected=case.expected, actual=actual)
+            raise Verdict.mismatch(case.expected, actual)
         return actual
     if case.is_func:
         if not isinstance(value, bool):

@@ -65,21 +65,27 @@ def _totals(element):
 def junit_report(report: Report) -> str:
     root = ET.Element("testsuites", name="onecpp")
     suites = {}
+    modules = {case.suite or "onecpp" for case, _ in report.items()}
 
     def suite(name):
         if name not in suites:
             suites[name] = ET.SubElement(root, "testsuite", name=name)
         return suites[name]
 
+    def service(name):
+        while name in modules:
+            name += ".service"
+        return suite(name)
+
     if report.diagnostics:
-        analysis = suite("onecpp.analysis")
+        analysis = service("onecpp.analysis")
         notes = []
         for i, d in enumerate(report.diagnostics, 1):
             text = f"{d.file}:{d.line}:{d.col}: {d.code} {d.message}"
             if not d.blocking:
                 notes.append(text)
                 continue
-            node = ET.SubElement(analysis, "testcase", classname="onecpp.analysis", name=f"{d.code}[{i}]",
+            node = ET.SubElement(analysis, "testcase", classname=analysis.get("name"), name=f"{d.code}[{i}]",
                                  time="0", file=d.file, line=str(d.line))
             tag = "error" if d.code.startswith("E") else "failure"
             ET.SubElement(node, tag, type=d.code, message=d.message).text = text
@@ -87,12 +93,13 @@ def junit_report(report: Report) -> str:
             ET.SubElement(analysis, "system-err").text = "\n".join(notes)
 
     if report.problems:
+        errors = service("onecpp")
         first = report.problems[0]
         detail = "\n".join(map(_detail, report.problems))
         if report.stop == "empty":
-            ET.SubElement(suite("onecpp"), "system-err").text = detail
+            ET.SubElement(errors, "system-err").text = detail
         else:
-            node = ET.SubElement(suite("onecpp"), "testcase", classname="onecpp", name=first.phase,
+            node = ET.SubElement(errors, "testcase", classname=errors.get("name"), name=first.phase,
                                  time="0", file=first.file, line=str(first.line))
             ET.SubElement(node, "error", type=first.status, message=first.message).text = detail
 

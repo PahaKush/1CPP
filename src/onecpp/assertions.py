@@ -3,7 +3,8 @@
 
 
 from decimal import Decimal
-from itertools import zip_longest
+from functools import wraps
+from itertools import count, zip_longest
 
 from . import runtime as rt
 from .clock import VirtualClock
@@ -16,6 +17,8 @@ _ARRAYS = (rt.Array, FixedArray)
 _STRUCTURES = (rt.Structure, FixedStructure)
 _MAPS = (rt.Map, FixedMap)
 _MISSING = object()
+_PREVIEW = 512
+_CUT = "…[сокращено]…"
 
 
 def _cells(a, b):
@@ -48,12 +51,13 @@ def _children(a, b):
                 yield key_part(key), _MISSING, value
 
 
-def _difference(left, right, *, tables=False):
+def _difference(left, right, *, tables=False, work=None):
     """Первое различие в порядке обхода. Итераторы хранят только текущую ветку."""
     containers = _ARRAYS + _STRUCTURES + _MAPS + ((ValueTable,) if tables else ())
     stack = [iter([("$", left, right)])]
     path, seen = [], set()
-    work = 0
+    if work is None:
+        work = count(1)
     while stack:
         item = next(stack[-1], None)
         if item is None:
@@ -61,8 +65,7 @@ def _difference(left, right, *, tables=False):
             if path:
                 path.pop()
             continue
-        work += 1
-        rt.check_collection_work(work, "сравнение значений")
+        rt.check_collection_work(next(work), "сравнение значений")
         part, a, b = item
         if a is b:
             continue
@@ -77,10 +80,13 @@ def _difference(left, right, *, tables=False):
             if rt.equal(a, b):
                 continue
         path.append(part)
-        where = rt.join_limited((p if isinstance(p, str) else f"[{rt.serialize(p[0])}]" for p in path),
-                                "", "путь различия")
-        return where, a, b
+        return path, a, b
     return None
+
+
+def _format_path(path):
+    return rt.join_limited((p if isinstance(p, str) else f"[{rt.serialize(p[0])}]" for p in path),
+                           "", "путь различия")
 
 
 def same_value(left, right) -> bool:
@@ -97,20 +103,57 @@ def _display(value):
     return rt.serialize(value)
 
 
+def _brief(text, focus=None):
+    if len(text) <= _PREVIEW:
+        return text
+    half = _PREVIEW // 2
+    if focus is None:
+        return text[:half] + _CUT + text[-half:]
+    start = max(0, min(focus - half, len(text) - _PREVIEW))
+    end = start + _PREVIEW
+    return (_CUT if start else "") + text[start:end] + (_CUT if end < len(text) else "")
+
+
 class Verdict(CallError):
     def __init__(self, status, message, at=None, expected=None, actual=None):
         self.status, self.message = status, message
         self.line, self.col = (at.line, at.col) if at else (0, 0)
         self.expected, self.actual = expected, actual
 
+    @classmethod
+    def mismatch(cls, want, got, at=None, detail="", *, leaves=None):
+        # Сокращаем только пояснение. Полные значения остаются доступны из Python и JSON.
+        short = max(len(want), len(got)) > _PREVIEW
+        prefix = _brief(detail) + ": " if detail else ""
+        left, right = want, got
+        if short and leaves is not None:
+            left, right = map(_display, leaves)
+            prefix += _CUT + " "
+        focus = None
+        if max(len(left), len(right)) > _PREVIEW and left != right:
+            focus = next((i for i, (x, y) in enumerate(zip_longest(left, right)) if x != y), None)
+        msg = f"ожидалось {_brief(left, focus)}, получено {_brief(right, focus)}"
+        return cls("FAIL", prefix + msg, at, want, got)
 
-class _CheckObject(ExternalObject):
-    def call(self, name, args, as_func):
-        # Аргументы уже вычислены. Ошибка самого вызова не может выполнить ожидание.
+
+def _check_operation(operation):
+    # Аргументы уже вычислены. Ошибка самой проверки не может выполнить ожидание.
+    @wraps(operation)
+    def invoke(self, *args, **kwargs):
         try:
-            return super().call(name, args, as_func)
+            return operation(self, *args, **kwargs)
         except rt.OneCError as error:
             raise Verdict("ERROR", error.message, self.instance.vm.frames[-1]) from None
+
+    return invoke
+
+
+class _CheckObject(ExternalObject):
+    call = _check_operation(ExternalObject.call)
+    get_prop = _check_operation(ExternalObject.get_prop)
+    set_prop = _check_operation(ExternalObject.set_prop)
+    get_index = _check_operation(ExternalObject.get_index)
+    set_index = _check_operation(ExternalObject.set_index)
 
 
 class Checks:
@@ -122,9 +165,8 @@ class Checks:
     def wrap(self):
         return _CheckObject(CHECKS, self)
 
-    def _fail(self, want, got, detail=""):
-        msg = f"ожидалось {want}, получено {got}"
-        raise Verdict("FAIL", f"{detail}: {msg}" if detail else msg, self.vm.frames[-1], want, got)
+    def _fail(self, want, got, detail="", *, leaves=None):
+        raise Verdict.mismatch(want, got, self.vm.frames[-1], detail, leaves=leaves)
 
     def _error(self, text):
         raise Verdict("ERROR", text, self.vm.frames[-1])
@@ -132,11 +174,12 @@ class Checks:
     def equal(self, actual, expected):
         self.count += 1
         if diff := _difference(actual, expected):
-            where, a, b = diff
+            path, a, b = diff
+            where = _format_path(path)
             want, got = _display(expected), _display(actual)
             if want == got:
                 want, got = _display(b), _display(a)
-            self._fail(want, got, where)
+            self._fail(want, got, where, leaves=(b, a) if where != "$" else None)
 
     def not_equal(self, actual, expected):
         self.count += 1
@@ -167,7 +210,8 @@ class Checks:
             found = item in data
         elif isinstance(data, _ARRAYS):
             needle = rt.to_vm(item)
-            found = any(same_value(v, needle) for v in data.items)
+            work = count(1)
+            found = any(_difference(v, needle, work=work) is None for v in data.items)
         elif isinstance(data, _STRUCTURES) and isinstance(item, str):
             found = rt.call_method(data, "Свойство", [rt.to_vm(item)])
         elif isinstance(data, _MAPS):
@@ -189,8 +233,8 @@ class Checks:
         if not isinstance(actual, ValueTable) or not isinstance(expected, ValueTable):
             self._error("ТаблицаРавна: нужны две таблицы значений")
         if diff := _difference(actual, expected, tables=True):
-            where, a, b = diff
-            self._fail(_display(b), _display(a), where)
+            path, a, b = diff
+            self._fail(_display(b), _display(a), _format_path(path))
 
     def raises(self, text):
         if not isinstance(text, str) or self.exception is not None:
