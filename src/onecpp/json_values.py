@@ -126,12 +126,13 @@ class JSONReader(TextStream):
             return self.value
         return super().property_value(key)
 
+    def set_text(self, key, value):
+        self.reader = _Reader(self.source(key, value))
+        self.kind, self.value = "Ничего", None
+        self.line = self.line_start = self.depth = 0
+
     def process(self, key, args):
-        if key == "УстановитьСтроку":
-            self.reader = _Reader(self.source(key, args[0]))
-            self.kind, self.value = "Ничего", None
-            self.line = self.line_start = self.depth = 0
-        elif key == "Закрыть":
+        if key == "Закрыть":
             self.reader = None
         elif key in ("Прочитать", "Пропустить"):
             if self.reader is None:

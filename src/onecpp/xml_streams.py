@@ -184,15 +184,15 @@ class XMLReader(TextStream):
     READ_ONLY = ("Имя", "ЛокальноеИмя", "Значение", "ИмеетИмя", "ИмеетЗначение", "ТипУзла")
 
     @staticmethod
-    def _check_settings(key, args):
-        for index, value in enumerate(args[1:3], 2):
+    def _check_settings(key, settings):
+        for index, value in enumerate(settings, 2):
             if value is not None:
                 raise rt._context_error(key, reason=rt.parameter_reason(index))
 
     def open_options(self, key, args):
         from .file_io import codec
 
-        self._check_settings(key, args)
+        self._check_settings(key, args[1:3])
         value = args[3] if len(args) > 3 else None
         if value is not None and not isinstance(value, str):
             # У потока 8.3.27 указывает параметр 2 при передаче перечисления кодировки.
@@ -201,7 +201,7 @@ class XMLReader(TextStream):
             raise rt._context_error(key, reason=rt.parameter_reason(index))
         return (codec(value) if value else None), False
 
-    def load_source(self, data, encoding):
+    def load_source(self, key, data, encoding):
         from .file_io import codec
 
         if not encoding and data.startswith((codecs.BOM_UTF16_LE, b"<\x00?\x00")):
@@ -213,7 +213,7 @@ class XMLReader(TextStream):
             if encoding == "utf-16-le":
                 encoding = "utf-8"
         if encoding and encoding != "utf-8":
-            super().load_source(data, encoding)
+            super().load_source(key, data, encoding)
         else:
             self._reset(_events(data))
 
@@ -239,11 +239,12 @@ class XMLReader(TextStream):
             return node.kind in ("Текст", _PI)
         return super().property_value(key)
 
+    def set_text(self, key, value, *settings):
+        self._check_settings(key, settings)
+        self._reset(_events(rt.from_utf16(self.source(key, value))))
+
     def process(self, key, args):
-        if key == "УстановитьСтроку":
-            self._check_settings(key, args)
-            self._reset(_events(rt.from_utf16(self.source(key, args[0]))))
-        elif key == "Закрыть":
+        if key == "Закрыть":
             self._reset(None)
         elif key == "Прочитать":
             return self._read(key)
@@ -323,9 +324,13 @@ class XMLWriter(TextWriter):
             "utf-8": "UTF-8", "utf-16-le": "UTF-16LE", "cp1251": "cp-1251", "cp866": "cp-866",
         }[self.encoding]
 
-    def start(self, label=None):
+    def before_open(self, key, label=None):
         if label is not None and not isinstance(label, str):
-            raise rt._context_error("УстановитьСтроку", reason=rt.parameter_reason(1))
+            raise rt._context_error(key, reason=rt.parameter_reason(1))
+        if self.parts is not None:
+            raise rt._context_error(key, reason="Операция не может быть выполнена в процессе записи")
+
+    def start(self, label=None):
         self.label = label
         super().start()
         self.root_started = self.duplicate = False

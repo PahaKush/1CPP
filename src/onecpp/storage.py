@@ -197,6 +197,9 @@ class MemoryFiles:
                 and fnmatchcase(key.rpartition("\\")[2], pattern)}
 
     def find(self, path, mask="*", recursive=False):
+        if mask is None:
+            entry = self._entries.get(path_name(path).lower())
+            return [entry[0]] if entry else []
         keys = self._matching(self._entries, path, mask, recursive)
         return [self._entries[key][0] for key in sorted(keys)]
 

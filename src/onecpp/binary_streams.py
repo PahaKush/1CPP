@@ -104,10 +104,14 @@ class MemoryStream(PlatformMethods):
             self.TYPE = "Поток"
         self.data = bytearray() if source is None else source
 
-    def check(self, writing=False):
+    def check(self, writing=False, *, method=None):
         if self.lease.closed:
+            if method:
+                raise rt._context_error(method, reason="Ошибка обращения к закрытому потоку")
             raise rt.OneCError("Поток закрыт")
         if writing and self.readonly:
+            if method:
+                raise rt._context_error(method, reason="Попытка записи в поток не поддерживающий запись")
             raise rt.OneCError("Поток доступен только для чтения")
 
     def property_value(self, key):
@@ -144,11 +148,46 @@ class MemoryStream(PlatformMethods):
         self.data[start:end] = data
         self._advance(len(data))
 
+    def _transfer(self, key, args):
+        buf, offset, size = args
+        if not isinstance(buf, Buffer):
+            raise rt._context_error(key, reason=rt.parameter_reason(1))
+        if not isinstance(offset, Decimal):
+            raise rt._context_error(key, reason=rt.parameter_reason(2))
+        start = rt._method_int32(offset, key)
+        if start < 0:
+            raise rt._context_error(key, reason="Значение индекса выходит за границы диапазона")
+        if not isinstance(size, Decimal):
+            raise rt._context_error(key, reason=rt.parameter_reason(3))
+        if not 0 <= size <= 0xFFFFFFFF or size != int(size):
+            raise rt._context_error(key, reason="Недопустимое значение числа")
+        count = int(size)
+        writing = key == "Записать"
+        self.check(writing=writing, method=key)
+        if writing:
+            if count == 0:
+                return None
+        else:
+            if buf.readonly:
+                raise rt._context_error(key, reason="Попытка записи в буфер, открытый только для чтения")
+            if count == 0:
+                count = len(buf.data) - start
+        if start >= len(buf.data) or start + count > len(buf.data):
+            raise rt._context_error(key, reason="Переполнение буфера")
+        if writing:
+            self.write(buf.data[start:start + count])
+            return None
+        part = self.read(count)
+        buf.data[start:start + len(part)] = part
+        return Decimal(len(part))
+
     def invoke(self, key, args):
         if key == "Закрыть":
             self.lease.close()
             self.data = b""
             return None
+        if key in ("Прочитать", "Записать"):
+            return self._transfer(key, args)
         self.check()
         if key == "ЗакрытьИПолучитьДвоичныеДанные":
             data = BinaryData(bytes(self.data))
@@ -179,27 +218,6 @@ class MemoryStream(PlatformMethods):
                 self.data.extend(bytes(size - len(self.data)))
             self.pos = min(self.pos, size)
             return None
-        if key in ("Прочитать", "Записать"):
-            buf = _require(args[0], Buffer)
-            start, count = (rt._method_int32(v, key) for v in args[1:])
-            if start < 0:
-                raise rt._context_error(key, reason="Значение индекса выходит за границы диапазона")
-            if count < 0:
-                raise rt._context_error(key, reason="Недопустимое значение числа")
-            if key == "Записать" and count == 0:
-                return None
-            if key == "Прочитать":
-                buf.writable()
-                if count == 0:
-                    count = len(buf.data) - start
-            if start >= len(buf.data) or start + count > len(buf.data):
-                raise rt._context_error(key, reason="Переполнение буфера")
-            if key == "Записать":
-                self.write(buf.data[start:start + count])
-                return None
-            part = self.read(count)
-            buf.data[start:start + len(part)] = part
-            return Decimal(len(part))
         return super().invoke(key, args)
 
 

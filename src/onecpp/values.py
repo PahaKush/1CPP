@@ -176,7 +176,6 @@ class FixedStructure(PlatformObject):
     TYPE = "ФиксированнаяСтруктура"
     METHODS = {"количество": (0, 0, True), "свойство": (1, 2, True)}
     PROPERTY_OUT = True  # Свойство(Ключ, Значение): второй параметр — выходной (vm, CallFunc)
-    FILL_READ_ONLY = True  # ЗаполнитьЗначенияСвойств: без списка нечего записать, неизменяемость других объектов не затрагивает
 
     def __init__(self, data: dict):
         self.data = data  # ключ в нижнем регистре -> [ключ как задан, значение]
@@ -206,7 +205,7 @@ class FixedStructure(PlatformObject):
             raise OneCError(f"Поле объекта не обнаружено ({name})")
         raise OneCError(f"Поле объекта недоступно для записи ({name})")
 
-    def props(self) -> list[str]:
+    def source_props(self) -> list[str]:
         return [k for k, _ in self.data.values()]
 
     def get_index(self, key):
@@ -941,7 +940,6 @@ class TypeDescription(PlatformObject):
                   "stringqualifiers": "sq", "квалификаторыдаты": "dq", "datequalifiers": "dq",
                   "квалификаторыдвоичныхданных": "bq", "binarydataqualifiers": "bq"}
     FILL_ALIASES = QUALIFIERS
-    FILL_READ_ONLY = True
     _OWNER = {"nq": ("Число", NumberQualifiers), "sq": ("Строка", StringQualifiers), "dq": ("Дата", DateQualifiers),
               "bq": ("ДвоичныеДанные", BinaryDataQualifiers)}
     _BY_CLASS = {qualifier: attr for attr, (_, qualifier) in _OWNER.items()}

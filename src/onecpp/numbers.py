@@ -136,27 +136,28 @@ def negate(v) -> Decimal:
     return bounded_decimal(EXACT.minus(numeric_operand(v)).normalize(EXACT), "Унарный минус")
 
 
-_M32 = 1 << 32
-
-
 def int32(v) -> int:
+    r = unsigned_integer(v, 32)
+    return r - (1 << 32) if r >= 1 << 31 else r
+
+
+def unsigned_integer(v, bits: int) -> int:
+    """Отбросить дробную часть к нулю и оставить младшие биты без разворачивания больших степеней."""
+    modulus = 1 << bits
     d = to_number(v)
     sign, digits, exp = d.as_tuple()
     if not isinstance(exp, int):
         raise OneCError("Преобразование значения к типу Число не может быть выполнено", cause=None)
-    if exp >= 32:
-        r = 0  # 10^32 уже делится на 2^32
+    if exp >= bits:
+        r = 0  # 10**bits кратно 2**bits
     elif exp >= 0:
-        # 10^32 = 0 (mod 2^32): хвост из 32 цифр достаточен, длинный int не нужен
-        r = int("".join(map(str, digits[-32:]))) % _M32 * pow(10, exp, _M32) % _M32
+        r = int("".join(map(str, digits[-bits:]))) * pow(10, exp, modulus) % modulus
     elif -exp >= len(digits):
         r = 0
     else:
         cut = len(digits) + exp
-        r = int("".join(map(str, digits[max(0, cut - 32):cut]))) % _M32
-    if sign:
-        r = -r % _M32
-    return r - _M32 if r >= 1 << 31 else r
+        r = int("".join(map(str, digits[max(0, cut - bits):cut]))) % modulus
+    return -r % modulus if sign else r
 
 
 def _add_numbers(a: Decimal, b: Decimal, operation: str) -> Decimal:

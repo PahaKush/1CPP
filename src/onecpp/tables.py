@@ -843,7 +843,6 @@ class ValueTable(_Rows):
     METHODS = {**_Rows.METHODS, "заполнитьзначения": (1, 2, False), "свернуть": (1, 2, False),
                "скопировать": (0, 2, True), "скопироватьколонки": (0, 1, True)}
     FILL_ALIASES = {"колонки": "columns", "columns": "columns", "индексы": "indexes", "indexes": "indexes"}
-    FILL_READ_ONLY = True
 
     def __init__(self):
         self.owner = self
@@ -1039,7 +1038,6 @@ class ValueTree(_ReadOnlyProperties):
     TYPE = "ДеревоЗначений"
     METHODS = {"скопировать": (0, 0, True)}
     FILL_ALIASES = {"колонки": "columns", "columns": "columns", "строки": "rows", "rows": "rows"}
-    FILL_READ_ONLY = True
 
     def __init__(self):
         self.columns = TreeColumns(self)

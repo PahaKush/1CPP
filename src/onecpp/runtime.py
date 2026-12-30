@@ -2017,9 +2017,8 @@ def _fill_props(dst, src, names=None, exclude=None):
     dst_aliases = dst.FILL_ALIASES if isinstance(dst, PlatformObject) else {}
     src_aliases = ERROR_INFO_ALIASES if isinstance(src, ErrorInfo) else getattr(src, "FILL_ALIASES", {})
     writable = _fill_fields(to, dst_aliases)
-    have_to = _fill_fields(dst.source_props(), dst_aliases) if dst_aliases else writable
+    have_to = _fill_fields(source_props(dst), dst_aliases) if names is not None or exclude is not None else writable
     have_from = _fill_fields(from_names, src_aliases)
-    read_only = getattr(dst, "FILL_READ_ONLY", False)
 
     def copy_property(name: str) -> None:
         try:
@@ -2047,14 +2046,14 @@ def _fill_props(dst, src, names=None, exclude=None):
 
     if names is not None:
         for name in listed(names, 3):
-            if read_only:
+            if name.lower() not in writable:
                 raise fill_field_error(dst, name, 3, "недоступно для записи")
             copy_property(name)
         return
 
     skip = {x.lower() for x in listed(exclude, 4)} if exclude is not None else set()
-    if read_only:
-        return  # у ФиксированнойСтруктуры нет записываемых свойств; исключения уже проверены
+    if not writable:
+        return
     drop_to = {have_to[x] for x in skip}
     drop_from = {have_from[x] for x in skip}
     # У приемника с алиасами выигрывает последний ключ источника. У источника с алиасами — английское имя.

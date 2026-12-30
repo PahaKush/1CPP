@@ -81,8 +81,6 @@ class PlatformMethods(rt.PlatformObject):
                            cause=rt.ErrorInfo("Несоответствие типов"))
 
     def fill_prop(self, name, value):
-        if self.FILL_ALIASES.get(name.lower()) in self.READ_ONLY:
-            raise rt.fill_field_error(self, name, 3, "недоступно для записи")
         try:
             self.set_prop(name, value)
         except rt.OneCError:
@@ -120,23 +118,40 @@ class TextStream(PlatformMethods):
             args = [None if arg is rt.SKIPPED else arg for arg in args]
         if key in ("ОткрытьПоток", "ОткрытьФайл"):
             return self.open(key, args)
-        if self.lease is not None:
-            if key == "Закрыть":
-                try:
-                    result = self.process(key, args)
-                    self.lease.close()
-                    if self.lease.writing:
-                        self.save(result)
-                        return ""
-                    return result
-                finally:
+        if key == "Закрыть":
+            return self.close()
+        if key == "УстановитьСтроку":
+            if isinstance(self, TextWriter):
+                self.before_open(key, *args)
+                self.start(*args)
+            else:
+                # Сначала проверить и принять новый источник. При ошибке читатель не теряет прежнюю позицию.
+                self.set_text(key, *args)
+                if self.lease is not None:
                     self.release()
-            if key == "УстановитьСтроку":
-                self.release()
+            return None
         return self.process(key, args)
 
+    def close(self):
+        if self.lease is None:
+            return self.process("Закрыть", [])
+        self.lease.close()  # Освободить путь перед записью в хранилище.
+        try:
+            result = self.process("Закрыть", [])
+            if self.lease.writing:
+                self.save(result)
+                return ""
+            return result
+        finally:
+            self.release()
+
+    def before_open(self, key, option=None):
+        if self.lease is not None:
+            self.close()
+
     def release(self):
-        self.lease.close()
+        if not self.lease.closed:
+            self.lease.close()
         self.lease = self.target = self.encoding = None
 
     def open_options(self, key, args):
@@ -158,38 +173,36 @@ class TextStream(PlatformMethods):
 
     def open(self, key, args):
         from .binary_streams import MemoryStream
-        from .file_io import string
 
         writing = isinstance(self, TextWriter)
         encoding, bom = self.open_options(key, args)
         fs = current_files()
-        if self.lease is not None:
-            self.invoke("Закрыть", [])
+        target = args[0]
+        if not isinstance(target, MemoryStream if key == "ОткрытьПоток" else str):
+            raise rt._context_error(key, reason=rt.parameter_reason(1))
         if key == "ОткрытьПоток":
-            target = args[0]
-            if not isinstance(target, MemoryStream):
-                raise rt._context_error(key, reason=rt.parameter_reason(1))
             target.check(writing=writing)
             path = None
         else:
-            path = target = string(args[0])
+            path = target = rt.from_utf16(target)
+        self.before_open(key)
         lease = fs.acquire(path, writing=writing)
         try:
             if writing:
                 self.start()
             else:
                 data = fs.read(path) if path is not None else target.read()
-                self.load_source(data, encoding)
+                self.load_source(key, data, encoding)
         except BaseException:
             lease.close()
             raise
         self.lease, self.target, self.encoding = lease, target, encoding or "utf-8"
         self.bom = bom
 
-    def load_source(self, data, encoding):
+    def load_source(self, key, data, encoding):
         from .file_io import decode
 
-        self.process("УстановитьСтроку", [decode(data, encoding)])
+        self.set_text(key, decode(data, encoding))
 
     def save(self, text):
         from .file_io import encode
@@ -218,9 +231,12 @@ class TextWriter(TextStream):
         self.parts = None
         self.stack = []
 
-    def start(self, option=None):
+    def before_open(self, key, option=None):
         if option is not None:
-            raise rt._context_error("УстановитьСтроку", reason=rt.parameter_reason(1))
+            raise rt._context_error(key, reason=rt.parameter_reason(1))
+        super().before_open(key)
+
+    def start(self, option=None):
         self.parts = []
         self.stack.clear()
         self.length = 0
@@ -230,9 +246,7 @@ class TextWriter(TextStream):
         self.stack.clear()
 
     def process(self, key, args):
-        if key == "УстановитьСтроку":
-            self.start(*args)
-        elif key == "Закрыть":
+        if key == "Закрыть":
             if self.parts is not None:
                 try:
                     self.finish()

@@ -11,6 +11,7 @@ from decimal import Decimal
 from functools import partial, wraps
 
 from . import runtime as rt
+from .numbers import unsigned_integer
 from .storage import TEMP, active_vm, current_files, path_name
 from .streams import PlatformMethods
 from .values import BinaryData
@@ -75,12 +76,17 @@ def deferred(fn, name=None):
 
 
 def _find(path, mask=None, recursive=False):
-    fs = current_files()
     path = string(path)
     if mask is None:
-        names = [path] if fs.kind(path) else []
+        names = current_files().find(path, None)
+        root = ntpath.dirname(path_name(path))
     else:
-        names = fs.find(path, string(mask), rt.to_bool(recursive))
+        names = current_files().find(path, string(mask), rt.to_bool(recursive))
+        root = path_name(path)
+    # 1С сохраняет написание указанного каталога. Регистр найденной части берётся с диска.
+    if root:
+        depth = root.count("\\") + 1
+        names = [ntpath.join(root, name.split("\\", depth)[-1]) for name in names]
     return rt.Array([File(name) for name in names])
 
 
@@ -149,9 +155,11 @@ class TextFile(PlatformMethods):
             return self.open(*args)
         if key == "Закрыть":
             return self.close()
-        if not self.lease or self.lease.closed:
-            raise rt._context_error(key, reason="Файл не открыт")
         return self.process(key, *args)
+
+    def check_open(self, key):
+        if not self.lease or self.lease.closed:
+            raise rt._context_error(key, reason="Файл не открыт.")
 
     def close(self):
         if self.lease and not self.lease.closed:
@@ -178,19 +186,20 @@ class Reader(TextFile):
         self.pos = 0
         self.lease = fs.acquire(path)
 
-    def process(self, key, arg=None):
+    def process(self, key, *args):
+        if key == "Прочитать":
+            try:
+                count = unsigned_integer(args[0], 64) if args else None
+            except (rt.OneCError, ArithmeticError):
+                raise rt._context_error(key, reason=rt.parameter_reason(1)) from None
+        self.check_open(key)
         if self.pos >= len(self.text):
             return None
         start = self.pos
         if key == "Прочитать":
-            count = len(self.text) if arg is None else rt.int32(arg)
-            if count < 0:
-                raise rt._context_error(key)
-            self.pos = min(start + count, len(self.text))
+            self.pos = len(self.text) if count is None else min(start + count, len(self.text))
             return self.text[start:self.pos]
-        separator = self.delimiter if arg is None else arg
-        if not isinstance(separator, str):
-            raise rt._context_error(key)
+        separator = (rt.present(args[0]) if args else "") or self.delimiter
         end = self.text.find(separator, start) if separator else -1
         if end == -1:
             self.pos = len(self.text)
@@ -222,6 +231,7 @@ class Writer(TextFile):
         self.lease = fs.acquire(self.path, writing=True)
 
     def process(self, key, text, separator=None):
+        self.check_open(key)
         if not isinstance(text, str):
             raise rt._context_error(key)
         if key == "ЗаписатьСтроку":
