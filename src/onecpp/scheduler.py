@@ -87,6 +87,11 @@ class Scheduler:
             while self._delayed and self._delayed[0][0] <= now:
                 self._ready.append(heappop(self._delayed)[2])
 
+    def _enqueue(self, *tasks):
+        # Между двумя добавлениями в очередь приложение могло сдвинуть часы.
+        self._promote_due()
+        self._ready.extend(tasks)
+
     def next_delay(self, *, timers=False) -> int | None:
         """Ноль для готовой работы, None при отсутствии запланированных событий."""
         if self._ready:
@@ -130,8 +135,7 @@ class Scheduler:
         if delay_ms:
             heappush(self._delayed, (self._now() + delay_ms, promise._number, task))
         else:
-            self._promote_due()
-            self._ready.append(task)
+            self._enqueue(task)
         return promise
 
     def _check_queue_limit(self):
@@ -140,7 +144,7 @@ class Scheduler:
 
     def notify(self, promise: rt.Promise, method: str, error: rt.ErrorInfo):
         self._check_queue_limit()
-        self._ready.append(Notification(promise._number, method, error))
+        self._enqueue(Notification(promise._number, method, error))
 
     def suspend(self, task: Continuation):
         self._check_queue_limit()
@@ -150,7 +154,7 @@ class Scheduler:
             self._waiting.setdefault(target, []).append((next(self._subscriptions), task))
             self._waiting_count += 1
         else:
-            self._ready.append(task)
+            self._enqueue(task)
 
     def promise(self, *, external=False) -> rt.Promise:
         return rt.Promise(owner=self._session, external=external, number=next(self._numbers))
@@ -176,7 +180,7 @@ class Scheduler:
         # После слияния цепочек важен исходный порядок подписки.
         self._waiting_count -= len(subscribers)
         subscribers.sort()
-        self._ready.extend(task for _, task in subscribers)
+        self._enqueue(*(task for _, task in subscribers))
 
     def _cycles(self) -> list[tuple[rt.Promise, ...]]:
         """На каждую остановленную функцию приходится одна зависимость. Обход без рекурсии."""

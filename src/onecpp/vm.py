@@ -312,10 +312,14 @@ class VM:
 
     def dispatch(self, name: str, *args):
         """Выполняет обработчик до возврата или первого Ждать. Очередью управляет приложение."""
-        result = self._invoke(name, args, event=True)
+        try:
+            return self._invoke(name, args, event=True)
+        finally:
+            self._wake_adapter()
+
+    def _wake_adapter(self):
         if self._adapter_wakeup and self._queue.has_work:
             self._adapter_wakeup()
-        return result
 
     def _invoke(self, name, args, *, event):
         idx = self.p.method_index(name)
@@ -416,10 +420,14 @@ class VM:
         if isinstance(value, rt.Promise):
             raise TypeError("Для resolve нужно итоговое значение")
         self._queue.complete_external(promise, to_vm(value), None)
+        self._wake_adapter()
 
     def reject(self, promise: rt.Promise, error: rt.OneCError) -> None:
         """Отказ внешнего источника будет виден в точке Ждать."""
+        if not isinstance(error, rt.OneCError):
+            raise TypeError("Для reject нужна ошибка OneCError")
         self._queue.complete_external(promise, None, error.info())
+        self._wake_adapter()
 
     def pending_tasks(self) -> tuple[PendingTask, ...]:
         """Снимок готовых записей в порядке очереди и ожидающих в порядке подписки."""
