@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from .transpiler import BSLTranspiler, transpile
 
 __all__ = ["BSLTranspiler", "CompileError", "Parser", "parse", "tokenize", "transpile"]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 _EXPORTS = {"tokenize": "lexer", "Parser": "parser", "parse": "parser",
             "BSLTranspiler": "transpiler", "transpile": "transpiler"}

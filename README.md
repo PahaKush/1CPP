@@ -39,7 +39,7 @@
 во время работы. Для сборки из исходников `pip` устанавливает `setuptools` версии 77.0.3
 или новее в окружение сборки. Если его нет в кэше, понадобится доступ к индексу пакетов.
 
-Скачайте [архив исходников 0.2.0](https://github.com/PahaKush/1CPP/archive/refs/tags/v0.2.0.zip)
+Скачайте [архив исходников 0.2.1](https://github.com/PahaKush/1CPP/archive/refs/tags/v0.2.1.zip)
 и распакуйте его. Откройте терминал в каталоге с `pyproject.toml`.
 Если на [странице выпусков](https://github.com/PahaKush/1CPP/releases)
 к нужной версии приложен файл `.whl`, можно скачать только его и открыть
@@ -48,7 +48,7 @@
 выполните
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\onecpp-0.2.0-py3-none-any.whl
+Get-FileHash -Algorithm SHA256 -LiteralPath .\onecpp-0.2.1-py3-none-any.whl
 ```
 
 Значение `Hash` должно совпасть с суммой именно этого файла в описании
@@ -72,7 +72,7 @@ python3 -m venv .venv
 
 Для установки из распакованных исходников выполните `python -m pip install .`.
 Для установки из скачанного wheel выполните
-`python -m pip install ./onecpp-0.2.0-py3-none-any.whl`.
+`python -m pip install ./onecpp-0.2.1-py3-none-any.whl`.
 Выберите один способ и проверьте, что команда доступна.
 
 ```sh
@@ -81,7 +81,7 @@ onecpp --help
 onecpp check --help
 ```
 
-Версия этой поставки — `onecpp 0.2.0`. Любую команду можно вызвать и через
+Версия этой поставки — `onecpp 0.2.1`. Любую команду можно вызвать и через
 `python -m onecpp`, например `python -m onecpp run example.1cpp`.
 Если команда `python` недоступна, в Windows можно использовать `py -3`,
 если установлен Python Launcher. Если PowerShell запрещает активацию, используйте `.\.venv\Scripts\python.exe`
