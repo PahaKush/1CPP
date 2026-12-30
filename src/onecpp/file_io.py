@@ -68,10 +68,10 @@ def decode(data, encoding=None, *, errors="strict"):
         raise rt.OneCError("Ошибка декодирования текста") from None
 
 
-def deferred(fn, name=None):
+def deferred(fn, name):
     @wraps(fn)
     def submit(*args):
-        return active_vm.get()._queue.defer(name or fn.__name__, partial(fn, *args))
+        return active_vm.get()._queue.defer(name, partial(fn, *args))
     return submit
 
 
@@ -118,7 +118,7 @@ class File(PlatformMethods):
 
     def invoke(self, key, args):
         if key == "ИнициализироватьАсинх":
-            return deferred(self.initialize)(args[0])
+            return deferred(self.initialize, key)(args[0])
         method = key.removesuffix("Асинх")
         if method not in ("Существует", "Размер", "ЭтоКаталог", "ЭтоФайл"):
             return super().invoke(key, args)

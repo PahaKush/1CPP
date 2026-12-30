@@ -645,6 +645,7 @@ def to_utf16(s: str) -> str:
 
 def _python_scalar(v):
     if type(v) is str:
+        check_length(utf16_length(v), "Строка Python")
         return to_utf16(v)
     if v is None or v is NULL or type(v) is bool:
         return v
@@ -2108,9 +2109,7 @@ GLOBAL_PROCEDURES = {
 }
 
 # Перечень имён без создания обработчиков ВМ и импорта модулей значений.
-BUILTIN_NAMES = (BUILTIN_EXPRESSION_ONLY | EVALUATE_WORDS | EXECUTE_WORDS | GLOBAL_PROCEDURES
-                 | BUILTIN_ALIASES.keys() | set(BUILTIN_ALIASES.values())
-                 | BUILTIN_ARITY_1C.keys() | DATE_BUILTINS.keys() | BITWISE_FUNCTIONS.keys())
+BUILTIN_NAMES = BUILTIN_EXPRESSION_ONLY | EVALUATE_WORDS | EXECUTE_WORDS | _VM_METHODS | BUILTIN_ALIASES.keys()
 
 
 def make_builtins(vm) -> dict:

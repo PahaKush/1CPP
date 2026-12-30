@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 MAX_DEPTH = 1000
 DEFAULT_MAX_STEPS = 2_000_000
+_EXECUTION_ERRORS = (rt.OneCError, rt.EmulatorLimit, ArithmeticError, MemoryError)
 
 
 class StepLimit(rt.EmulatorLimit):
@@ -357,8 +358,16 @@ class VM:
 
     # ---------- исключения ----------
 
-    def handle(self, err: rt.OneCError) -> int:
-        """Передаёт ошибку ближайшему обработчику Попытка или пробрасывает выше."""
+    def handle(self, err: rt.OneCError | rt.EmulatorLimit | ArithmeticError | MemoryError) -> int:
+        """Привязать ошибку к текущей инструкции. Только ошибку 1С передать в Попытка."""
+        if isinstance(err, ArithmeticError):
+            err = rt.EmulatorLimit(f"число вне пределов эмулятора ({type(err).__name__})")
+        elif isinstance(err, MemoryError):
+            err = rt.EmulatorLimit("эмулятору не хватило памяти")
+        if not err.line and self.frames:
+            err.line, err.col = self.frames[-1].line, self.frames[-1].col
+        if isinstance(err, rt.EmulatorLimit):
+            raise err from None
         boundary = self.handlers[-1].frames if self.handlers else 0
         for i in range(len(self.frames) - 1, boundary - 1, -1):
             frame = self.frames[i]
@@ -455,9 +464,7 @@ class VM:
             pc = task.pc
             try:
                 self.stack.append(awaited.result() if isinstance(awaited, rt.Promise) else awaited)
-            except rt.OneCError as error:
-                if not error.line:
-                    error.line, error.col = task.frame.line, task.frame.col
+            except _EXECUTION_ERRORS as error:
                 pc = self.handle(error)
             if pc >= 0:
                 self._execute(pc)
@@ -506,20 +513,8 @@ class VM:
             pc += 1
             try:
                 pc = self.step(ins.op, ins.arg, pc)
-            except rt.OneCError as err:
-                if not err.line and self.frames:
-                    err.line, err.col = self.frames[-1].line, self.frames[-1].col
+            except _EXECUTION_ERRORS as err:
                 pc = self.handle(err)
-            except rt.EmulatorLimit as err:
-                if not err.line and self.frames:
-                    err.line, err.col = self.frames[-1].line, self.frames[-1].col
-                raise  # Попытка его не перехватывает
-            except ArithmeticError as err:
-                # Переполнение возможно и при обычной арифметике с Decimal, переданным через Python API.
-                raise rt.EmulatorLimit(f"число вне пределов эмулятора ({type(err).__name__})",
-                                       self.frames[-1].line if self.frames else 0) from None
-            except MemoryError:
-                raise rt.EmulatorLimit("эмулятору не хватило памяти", self.frames[-1].line if self.frames else 0) from None
             except VMError as err:
                 line = self.frames[-1].line if self.frames else 0
                 raise VMError(f"{err} (строка {line}, адрес {pc - 1})" if line else f"{err} (адрес {pc - 1})") from None

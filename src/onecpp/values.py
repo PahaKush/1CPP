@@ -329,7 +329,8 @@ class BinaryData(PlatformObject):
 
             asynchronous = name.lower() in {"записатьасинх", "writeasync"}
             check_method_args(name, args, as_func, 0, 1, asynchronous)
-            return (deferred(write_binary) if asynchronous else write_binary)(self.data, *args)
+            write = deferred(write_binary, "ЗаписатьАсинх") if asynchronous else write_binary
+            return write(self.data, *args)
         if name.lower() in {"открытьпотокдлячтения", "openstreamforread"}:
             from .binary_streams import MemoryStream
             from .runtime import check_method_args
