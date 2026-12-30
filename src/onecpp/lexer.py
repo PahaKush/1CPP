@@ -312,8 +312,11 @@ def tokenize(
     """
     if full_code is None and not normalized:
         code = normalize_source(code)
+    return _tokenize(code, base_pos, full_code, comments, line_locator(full_code if full_code is not None else code))
+
+
+def _tokenize(code, base_pos, full_code, comments, locate):
     src = full_code if full_code is not None else code
-    locate = line_locator(src)
     tokens: list[Token] = []
     pos = 0
     n = len(code)

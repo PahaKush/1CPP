@@ -129,6 +129,7 @@ class ManagerOwner:
 @dataclass
 class Query(ManagerOwner):
     text: str | None = ""
+    origins: tuple = field(default=(), compare=False, repr=False)
     parsed: tuple | None = None
     inherited_text: bool = field(default=False, compare=False)
     reported: Counter = field(default_factory=Counter, compare=False)
@@ -144,6 +145,7 @@ class Query(ManagerOwner):
 
     def forget_text(self):
         self.text = self.parsed = None
+        self.origins = ()
         self.reported.clear()
         self.syntax.clear()
 
@@ -264,6 +266,8 @@ def _merge_objects(objects):
                     value.forget_text()
                 else:
                     value.syntax.update(other[key].syntax)
+                    if value.origins is not other[key].origins:
+                        value.origins = ()
                 value.parameters.merge(other[key].parameters)
             if isinstance(value, ManagerOwner) and value.manager is not None:
                 value.manager.merge(other[key].manager)
@@ -362,6 +366,51 @@ def _text_value(expr, env, *, prefix=None, values=None) -> str | _Template | Non
             if _Template.LOCALIZED in (left, right):
                 return _Template.LOCALIZED
             return left + right
+    return None
+
+
+def _origins(expr, offset, env, values, skip):
+    """Начала частей склейки. Источник ИЗ может появиться в следующем присваивании."""
+    pending = [expr]
+    while pending:
+        node = pending.pop()
+        if node is skip:
+            continue
+        if parts := _addition(node):
+            pending.extend(reversed(parts))
+            continue
+        text = _text_value(node, env, values=values)
+        if not isinstance(text, str):
+            return
+        if text:
+            yield offset, node
+            offset += len(text)
+
+
+def _position(node):
+    line, col = getattr(node, "name_position", (0, 0))
+    return line or node.line, col or getattr(node, "col", 0) or 1
+
+
+def _text_position(origins, offset):
+    for base, node in reversed(origins):
+        if offset < base:
+            continue
+        if not isinstance(node, (c.StringLit, b.Lit)):
+            return _position(node)
+        text = node.value if isinstance(node, c.StringLit) else node.text
+        offset -= base
+        row = text.count("\n", 0, offset)
+        start = text.rfind("\n", 0, offset) + 1
+        if not row:
+            line, col = node.line, node.col + 1
+        elif isinstance(node, c.StringLit):
+            line, col = node.line + row, 1
+        elif row <= len(node.continuations):
+            line, col = node.continuations[row - 1]
+        else:
+            return None
+        return line, col + offset - start + text.count('"', start, offset)
     return None
 
 
@@ -606,6 +655,7 @@ class Queries:
                     self.requirements[method.name.lower()] = found
         self.script_variant = context.script_variant if context else None
         self.lookup = context.query_fields if context else None
+        self.sources = context.query_sources if context else None
         self.style = style
         self.issues = []
         self.templates = {}
@@ -632,9 +682,9 @@ class Queries:
             self.handlers[-1] = _join((previous, env))
 
     def report(self, node):
-        def add(code, message):
-            line, col = getattr(node, "name_position", (0, 0))
-            self.issues.append((line or node.line, col or getattr(node, "col", 0) or 1, code, message))
+        def add(code, message, position=None):
+            line, col = position or _position(node)
+            self.issues.append((line, col, code, message))
         return add
 
     def replace_source(self, query, expr, env, pending):
@@ -667,14 +717,24 @@ class Queries:
         if self.style and (text is _Template.DYNAMIC or text is None and computed):
             self.report(expr)("W906", "текст запроса составлен из переменных. Для значений используйте параметры")
         value = text if isinstance(text, str) else None
+        prefix_length = 0
         if extends:
             # При накоплении в цикле префикс мог измениться на предыдущей итерации.
             known = query.text is not None and not (self.loops and query.inherited_text)
+            prefix_length = len(query.text) if known else 0
             value = query.text + value if known and value is not None else None
         pending = self.templates.pop(query.template_key, None)
         replacement = self.replace_source(query, expr, env, pending) if pending and not append else None
         if replacement is not None:
             value = replacement
+        origins = query.origins if extends else ()
+        if value is not None:
+            if replacement is not None:
+                origins = ((0, expr),)
+            else:
+                skip = head if extends and not append else None
+                origins += tuple(_origins(expr, prefix_length, env, values, skip))
+        query.origins = origins if value is not None else ()
         query.inherited_text = False
         query.text = value
         query.parsed = None
@@ -682,31 +742,21 @@ class Queries:
         query.reported = Counter()
         partial = query.syntax
         query.syntax = set()
-        if value is None:
-            return
 
-        def report(code, message, *, source=None):
+        def report(code, message, *, source=None, incomplete=False, offset=None):
             key = code, message
             query.reported[key] += 1
             if query.reported[key] > previous[key]:
-                self.report(expr)(code, message)
+                position = _text_position(query.origins, offset) if offset is not None else None
+                self.report(expr)(code, message, position)
                 if source is not None:
                     self.templates.setdefault(query.template_key, []).append((source, len(self.issues) - 1))
-                if code == "W804":
+                if code == "W804" or incomplete:
                     index = len(self.issues) - 1
                     query.syntax.add(index)
                     env.unfinished.add(index)
 
-        query.parsed = parsed = parse_text(value, report)
-        if extends and partial:
-            # Сохраняем исходную позицию, если та же ошибка осталась после продолжения.
-            for index in partial:
-                issue = self.issues[index]
-                if issue and query.reported[issue[2:]]:
-                    query.syntax.add(index)
-                else:
-                    self.completed_syntax.add(index)
-                    env.unfinished.discard(index)
+        query.parsed = parsed = parse_text(value, report) if value is not None else None
         if parsed and (self.lookup or self.style):
             def lookup(table):
                 schema = self.lookup(table)
@@ -720,7 +770,19 @@ class Queries:
                 return schema
 
             for statement in parsed[1]:
-                inspect_statement(statement, lookup if self.lookup else None, self.style, report)
+                inspect_statement(statement, lookup if self.lookup else None, self.style, report, self.sources)
+        if extends:
+            # Продолжение может закрыть скобку или добавить источник. Сохраняем
+            # исходную позицию, если то же замечание осталось в новом тексте.
+            for index in partial:
+                issue = self.issues[index]
+                if value is None and issue and issue[2] == "W804":
+                    continue
+                if issue and query.reported[issue[2:]]:
+                    query.syntax.add(index)
+                else:
+                    self.completed_syntax.add(index)
+                    env.unfinished.discard(index)
 
     def resolve(self, expr, env, values):
         if isinstance(expr, _NAME):

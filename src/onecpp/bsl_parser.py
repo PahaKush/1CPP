@@ -60,10 +60,23 @@ class Tok:
     col: int
     end: int = 0  # последняя строка токена (многострочная строка)
     kw: str | None = None
+    continuations: tuple[tuple[int, int], ...] = field(default=(), compare=False, repr=False)
 
     @property
     def low(self) -> str:
         return self.text.lower()
+
+
+def _append_string(tokens, scan, line, col, end):
+    """Соседние литералы 1С соединяет переводом строки. Сохраняем начало каждой части."""
+    starts = tuple((line + delta, column) for delta, column in scan.continuations)
+    if tokens and tokens[-1].kind == "str":
+        previous = tokens[-1]
+        previous.text += "\n" + scan.value
+        previous.continuations += ((line, col + 1),) + starts
+        previous.end = end
+    else:
+        tokens.append(Tok("str", scan.value, line, col, end, continuations=starts))
 
 
 @dataclass
@@ -154,11 +167,7 @@ def tokenize(
             if string.marked:
                 marked.append(line)
             end_line = where(pos - 1)[0]
-            if toks and toks[-1].kind == "str":
-                toks[-1].text += "\n" + string.value
-                toks[-1].end = end_line
-            else:
-                toks.append(Tok("str", string.value, line, col, end_line))
+            _append_string(toks, string, line, col, end_line)
             continue
         if c == "'":
             literal = DATE.match(text, pos)
@@ -220,6 +229,7 @@ class Name(Node):
 class Lit(Node):
     kind: str  # num, str, date, true, false, undef, null
     text: str
+    continuations: tuple[tuple[int, int], ...] = field(default=(), compare=False, repr=False)
 
 
 @dataclass
@@ -636,7 +646,7 @@ class Parser:
         t = self.cur()
         if t.kind in ("num", "str", "date"):
             self.eat()
-            return Lit(t.kind, t.text, line=t.line, end=t.end, col=t.col)
+            return Lit(t.kind, t.text, line=t.line, end=t.end, col=t.col, continuations=t.continuations)
         if t.kind == "name" and t.kw in ("true", "false", "undef", "null"):
             self.eat()
             return Lit(t.kw, t.text, line=t.line, end=t.end, col=t.col)
@@ -1060,11 +1070,7 @@ def parse_projected(source: list[SourceTok], pre: tuple[PreprocLine, ...] = ()) 
             if not scan.closed or scan.error:
                 raise BslError("Некорректный строковый литерал", t.line, t.col)
             end = t.line + t.text.count("\n")
-            if tokens and tokens[-1].kind == "str":
-                tokens[-1].text += "\n" + scan.value
-                tokens[-1].end = end
-            else:
-                tokens.append(Tok("str", scan.value, t.line, t.col, end))
+            _append_string(tokens, scan, t.line, t.col, end)
         elif kind == "dir" and not t.closed:
             raise _annotation_error(*unclosed_annotation(t))
         elif kind == "label" and not t.closed:

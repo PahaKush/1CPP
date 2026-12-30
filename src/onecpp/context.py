@@ -228,6 +228,7 @@ class ModuleContext:
     app_var_modes: dict[str, str] = field(default_factory=dict)
     script_variant: str | None = None
     query_fields: Callable | None = field(default=None, compare=False, repr=False)
+    query_sources: Callable | None = field(default=None, compare=False, repr=False)
     server_calls: frozenset[str] = frozenset()  # виды доступности в пределах этого модуля
 
     manager_methods_only: bool = False

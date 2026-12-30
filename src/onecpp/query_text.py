@@ -7,8 +7,9 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
-from .errors import line_col
+from .errors import line_locator
 from .metadata_types import QUERY_FOLDERS, QUERY_STANDARD
+from .spelling import unique_spelling
 
 _TOKEN = re.compile(r'//[^\r\n]*|"(?:[^"]|"")*"|&\w+|\d+\.\d+|\w+|[^\s]', re.UNICODE)
 _ALIAS = {"select": "выбрать", "from": "из", "as": "как", "into": "поместить", "drop": "уничтожить",
@@ -17,12 +18,14 @@ _ALIAS = {"select": "выбрать", "from": "из", "as": "как", "into": "�
           "totals": "итоги", "index": "индексировать", "for": "для",
           "left": "левое", "right": "правое", "join": "соединение", "on": "по", "inner": "внутреннее"}
 _END = {"из", "поместить", "где", "сгруппировать", "имеющие", "упорядочить", "итоги", "объединить", "индексировать", "для"}
-_TABLE_KEYWORDS = _END | {"выбрать", "как", "по", "соединение"}
 _JOIN = {"соединение", "левое", "правое", "внутреннее", "полное", "full", "outer", "внешнее"}
 _LOGICAL = {"и", "and", "или", "or"}
 _GROUP_START = {"где", "по", "("} | _LOGICAL
 _OPERAND_START = _GROUP_START | {"не", "not", "когда", "when", "тогда", "then", "иначе", "else"}
 _LITERALS = {"истина", "ложь", "null", "true", "false", "неопределено", "undefined"}
+_TABLE_KEYWORDS = (set(_ALIAS.values()) | _JOIN | _LOGICAL | _LITERALS
+                   | {"выбор", "case", "когда", "when", "тогда", "then", "иначе", "else", "конец", "end",
+                      "в", "in", "не", "not", "все", "all"})
 
 
 _PERIODS = {
@@ -33,6 +36,17 @@ _AUTO_FIELDS = {"период" + ru for ru in _PERIODS} | {en + "period" for en 
 _PERIOD = {"период", "period"}
 _RECORDER = {"регистратор", "recorder"}
 _LINE = {"номерстроки", "linenumber"}
+
+
+class _Word(str):
+    """Нормализованное слово со смещением до перевода английских ключевых слов."""
+
+    __slots__ = ("offset",)
+
+    def __new__(cls, value, offset=0):
+        word = super().__new__(cls, value)
+        word.offset = offset
+        return word
 
 
 @dataclass(frozen=True)
@@ -238,7 +252,22 @@ def _source_starts(tokens):
                 yield i + 1
 
 
+def _drop_error(tokens):
+    if len(tokens) == 1 or not tokens[1].isidentifier() or (
+            tokens[1] in _TABLE_KEYWORDS and tokens[2:3] != ["."]):
+        return 1, "после УНИЧТОЖИТЬ ожидается имя временной таблицы"
+    # 1С ищет А.Б как одно имя, а «А . Б» отвергает на точке.
+    for i in range(2, len(tokens)):
+        prev, part = tokens[i - 1], tokens[i]
+        valid = part.isidentifier() if i % 2 else part == "."
+        if not valid or part.offset != prev.offset + len(prev):
+            return i, "после имени временной таблицы ожидается конец команды"
+    return None
+
+
 def _missing_name(tokens):
+    if tokens[0] == "уничтожить":
+        return _drop_error(tokens)
     for i, t in enumerate(tokens):
         if t.startswith("&") and not t[1:].isidentifier():
             return i, "после «&» ожидается имя параметра"
@@ -251,46 +280,55 @@ def _missing_name(tokens):
 
 def parse_text(text, report):
     params = set()
-    groups = [[]]
-    depth = 0
+    groups = []
+    current = []
+    openings = []
     for match in _TOKEN.finditer(text):
         t = match[0]
         if t.startswith("//"):
             continue
         if t == '"':
-            report("W804", "незакрытая строка в тексте запроса")
+            report("W804", "незакрытая строка в тексте запроса", offset=match.start())
             return None
         if t == "(":
-            depth += 1
+            openings.append(match.start())
         elif t == ")":
-            depth -= 1
-            if depth < 0:
-                break
-        if not depth and t == ";":
-            groups.append([])
+            if not openings:
+                report("W804", "несогласованные скобки в запросе", offset=match.start())
+                return None
+            openings.pop()
+        if not openings and t == ";":
+            groups.append((current, match.start()))
+            current = []
         else:
-            groups[-1].append(match)
-    if depth:
-        report("W804", "несогласованные скобки в запросе")
+            current.append(match)
+    if openings:
+        report("W804", "несогласованные скобки в запросе", offset=openings[-1])
         return None
     statements = []
-    for matches in groups:
+    locate = None
+    groups.append((current, len(text)))
+    for matches, end in groups:
         if not matches:
             continue
         group = [m[0].lower() for m in matches]
         _normalize(group)
+        group = [_Word(t, m.start()) for t, m in zip(group, matches, strict=True)]
         if missing := _missing_name(group):
             i, message = missing
-            line, col = line_col(text, matches[i].start())
-            report("W804", f"{message} (в запросе строка {line}, колонка {col})")
+            offset = group[i].offset if i < len(group) else end
+            if locate is None:
+                locate = line_locator(text)
+            line, col = locate(offset)
+            report("W804", f"{message} (в запросе строка {line}, колонка {col})", offset=offset)
             # Сохраняем место в пакете, чтобы результатом не стал предыдущий оператор.
             statements.append(Statement([]))
             continue
         params.update(t[1:] for t in group if t.startswith("&"))
         stmt = Statement(group)
         tokens = list(top_level(group))
-        if tokens[0] == "уничтожить" and len(tokens) == 2:
-            stmt.drop = tokens[1]
+        if tokens[0] == "уничтожить":
+            stmt.drop = "".join(tokens[1:])
         elif tokens[0] == "выбрать":
             stmt.columns = _projection(tokens)
             # Временные таблицы видны и подзапросам. Поля и псевдонимы проверяются на своём уровне.
@@ -311,10 +349,10 @@ def parse_text(text, report):
                                or t == "индексировать" and following == "по" and not stmt.create
                                or t in ("сгрупировать", "сгруппироват", "упорядочит"))
                 if invalid:
-                    report("W804", f"проверьте синтаксис запроса около «{t}»")
+                    report("W804", f"проверьте синтаксис запроса около «{t}»", offset=t.offset)
                     stmt.columns = None
         else:
-            report("W804", f"неизвестное начало запроса «{tokens[0]}»")
+            report("W804", f"неизвестное начало запроса «{tokens[0]}»", offset=group[0].offset)
             return None
         statements.append(stmt)
     return (params, statements) if statements else None
@@ -516,18 +554,45 @@ def _filter_names(tokens):
             yield t
 
 
+def _unbound_paths(tokens, alias, fields):
+    """На верхнем уровне имя перед точкой может быть и полем, например Ссылка.Код."""
+    for item in _projections(tokens):
+        part, _, _ = _column(item)
+        if len(part) >= 3 and _path(part) and len(part) % 2:
+            if part[0] != alias and part[0] not in fields:
+                yield tuple(part[::2])
+    for key in ("где", "имеющие"):
+        clause = _clause(tokens, key)
+        for i, t in enumerate(clause):
+            if t == alias or t in fields or (i and _keyword(clause, i - 1) not in _OPERAND_START | {"=", "<", ">"}):
+                continue
+            if field := _field_path(clause, i, ()):
+                yield field[1]
+
+
+def _hint(name, candidates):
+    match = unique_spelling(name, candidates)
+    return f". Возможно, «{match}»?" if match else ""
+
+
 def _unknown_fields(tokens, single, prefix, references, fields, args, report):
     used = set(references.get(prefix, ()))
     if single:
         used.update(_projection_names(tokens))
         used.update(_filter_names(tokens))
+        if len(prefix) == 1 and prefix[0].isidentifier() and "{" not in tokens and "%" not in tokens:
+            for path in dict.fromkeys(_unbound_paths(tokens, prefix[0], fields)):
+                report("W807", f"в пути {'.'.join(path)} имя {path[0]} не обозначает источник "
+                       f"или поле таблицы {prefix[0]}" + _hint(path[0], fields | {prefix[0]}),
+                       incomplete=True, offset=path[0].offset)
     if args:
         used.update(_filter_names(list(top_level(args))))
     for name in sorted(used - fields):
-        report("W807", f"поля {name} нет в XML источника {'.'.join(prefix)}")
+        report("W807", f"поля {name} нет в XML источника {'.'.join(prefix)}" + _hint(name, fields),
+               offset=name.offset)
 
 
-def inspect_statement(stmt, lookup, style, report):
+def inspect_statement(stmt, lookup, style, report, source_names=None):
     groups = {}
     ts = list(top_level(stmt.tokens, groups))
     if not ts or ts[0] != "выбрать" or _position(ts, "объединить") < len(ts):
@@ -560,7 +625,11 @@ def inspect_statement(stmt, lookup, style, report):
             continue
         schema = lookup(table)
         if schema is False:
-            report("W806", f"проверьте имя таблицы {'.'.join(table)} в конфигурации", source=table)
+            index = 2 if len(table) == 3 and lookup(table[:2]) is not False else 1
+            name = table[index]
+            names = source_names(table[:index]) if source_names else None
+            report("W806", f"проверьте имя таблицы {'.'.join(table)} в конфигурации" + _hint(name, names or ()),
+                   source=table, offset=name.offset)
         elif schema:
             fields, dims, balances = schema
             if (len(table) == 3 and table[0] in ("регистрнакопления", "accumulationregister")

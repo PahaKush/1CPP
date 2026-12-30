@@ -333,15 +333,27 @@ class Configuration:
         """Только виды с полным перечнем объектов во всех подключённых выгрузках."""
         return _type_inventory(self.path, self.extensions)
 
+    def query_sources(self, prefix):
+        """Для вида объектов возвращаем полный перечень, для объекта — имена его табличных частей."""
+        folder = QUERY_FOLDERS[prefix[0]]
+        if len(prefix) == 2:
+            if folder not in ("Catalogs", "Documents"):
+                return None
+            paths = _metadata_paths((self.path, *self.extensions), folder, prefix[1])
+            return {name.lower() for path in paths
+                    for name in _child_names(path.with_suffix(".xml"), ("TabularSection",), FAMILIES[folder].en)}
+        names = self.type_inventory.get(folder)
+        if (names is None and not self.extensions and not (self.path / "ConfigDumpInfo.xml").is_file()
+                and not _is_extension(_configuration_node(self.path))):
+            # В исходниках без ведомости явный перечень даёт имена таблиц даже без XML их полей.
+            names = _query_index(self.path, FAMILIES[folder].en) or None
+        return names
+
     def query_fields(self, table):
         if len(table) not in (2, 3) or not (folder := QUERY_FOLDERS.get(table[0])):
             return None
         if self.extensions or table[1] not in _metadata_objects(self.path, folder)[1]:
-            names = self.type_inventory.get(folder)
-            if (names is None and not self.extensions and not (self.path / "ConfigDumpInfo.xml").is_file()
-                    and not _is_extension(_configuration_node(self.path))):
-                # В исходниках без ведомости явный перечень даёт имена таблиц даже без XML их полей.
-                names = _query_index(self.path, FAMILIES[folder].en) or None
+            names = self.query_sources(table[:1])
             if names is None:
                 return None
             if table[1] not in names:
@@ -1526,6 +1538,7 @@ def module_context(cfg: Configuration, stem: str, modes: str | None = None, form
                          own, app_vars, handlers, app_var_modes=app_modes,
                          script_variant=cfg.script_variant,
                          query_fields=cfg.query_fields,
+                         query_sources=cfg.query_sources,
                          server_calls=cfg.server_calls,
                          attribute_types=attributes, metadata_member=partial(metadata_member, cfg),
                          common_result=partial(common_result, cfg),

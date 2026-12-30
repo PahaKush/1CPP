@@ -88,6 +88,7 @@ class StringScan:
     comments: int = 0
     marked: bool = False
     error: tuple[int, str] | None = None
+    continuations: tuple[tuple[int, int], ...] = ()
 
 
 def scan_string(text: str, pos: int, *, decode: bool = False) -> StringScan:
@@ -95,6 +96,8 @@ def scan_string(text: str, pos: int, *, decode: bool = False) -> StringScan:
     а для перевода также собирает значение и первое нарушение в метках расширения."""
     i, n = pos + 1, len(text)
     parts: list[str] = []
+    continuations = []
+    line = 0
     comments = deleting = 0
     marked = False
     error = None
@@ -105,7 +108,7 @@ def scan_string(text: str, pos: int, *, decode: bool = False) -> StringScan:
         if end == n:
             break
         if text[end] == '"':
-            return StringScan(end + 1, True, "".join(parts), comments, marked, error)
+            return StringScan(end + 1, True, "".join(parts), comments, marked, error, tuple(continuations))
 
         # Между живыми строками с «|» допустимы пустые строки, комментарии и метки расширения.
         # Удалённое тело пропускается целыми строками. При сбое конец токена остаётся на последней живой строке.
@@ -135,6 +138,8 @@ def scan_string(text: str, pos: int, *, decode: bool = False) -> StringScan:
             break
         if decode:
             parts.append("\n")
+            line += text.count("\n", end, i)
+            continuations.append((line, i - text.rfind("\n", end, i) + 1))
         i += 1
     return StringScan(end, False, error=error or (pos, "Незакрытая строка"))
 

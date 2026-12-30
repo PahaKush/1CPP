@@ -22,7 +22,7 @@ from .ast_utils import (
     directive_key,
     has_statements,
 )
-from .errors import DYNAMIC_NEW_ARGS, CompileError, line_col, raise_arity_error, too_deep
+from .errors import DYNAMIC_NEW_ARGS, CompileError, line_col, line_locator, raise_arity_error, too_deep
 from .lexer import (
     ASYNC_WORDS,
     AWAIT_WORDS,
@@ -31,9 +31,9 @@ from .lexer import (
     RESERVED_1C,
     RESERVED_TYPE_NAMES,
     Token,
+    _tokenize,
     normalize_source,
     token_end,
-    tokenize,
 )
 from .lexer import RESERVED_PREFIX as RESERVED_PREFIX
 from .nodes import (
@@ -129,6 +129,7 @@ class Parser:
         self.tokens = tokens
         self.pos = 0
         self.code = code if normalized else normalize_source(code)
+        self._positions = None
         self.comments = comments  # комментарии из выражений внутри $"…{}" (для «// 1cpp-ignore»)
         self.in_method = False
         self.in_async = False
@@ -1106,12 +1107,17 @@ class Parser:
                 parts.append(part[1])
                 continue
             _, src, offset, full = part
+            # У Parser(tokenize(...)) полный текст может быть только в самом токене.
+            if self._positions is None or self._positions[0] is not full:
+                self._positions = full, line_locator(full)
+            _, locate = self._positions
             # Комментарии внутри {} тоже собираются: «// 1cpp-ignore» в многострочном выражении интерполяции.
-            tokens = tokenize(src, base_pos=offset, full_code=full, comments=self.comments)
+            tokens = _tokenize(src, offset, full, self.comments, locate)
             # У вложенного выражения те же правила разбора и тот же метод, включая async.
             if tokens[0].type == "EOF":
-                raise CompileError("Пустое выражение {} в интерполированной строке", *line_col(full, offset - 1))
+                raise CompileError("Пустое выражение {} в интерполированной строке", *locate(offset - 1))
             sub = type(self)(tokens, full, self.comments, normalized=True)
+            sub._positions = self._positions
             sub.in_method, sub.in_async = self.in_method, self.in_async
             expr = sub.parse_expr()
             if sub.cur().type != "EOF":
@@ -1206,11 +1212,13 @@ def parse(code: str) -> Module:
     code = normalize_source(code)
     comments: list = []
     try:
-        tokens = tokenize(code, comments=comments, normalized=True)
+        locate = line_locator(code)
+        tokens = _tokenize(code, 0, None, comments, locate)
     except RecursionError:
         # $"{$"{…}"}" и скобки в условии #Если тысячами — разбор вложенного в лексере
         raise too_deep(1, 1) from None
     parser = Parser(tokens, code, comments, normalized=True)
+    parser._positions = code, locate
     try:
         module = parser.parse_module()
     except RecursionError:

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import bisect
 from collections.abc import Callable
-from functools import lru_cache
 
 DYNAMIC_NEW_ARGS = "Новый(…) требует имя или тип и допускает массив параметров. Пропуски недопустимы"
 
@@ -46,22 +45,12 @@ def too_deep(line: int = 0, col: int = 0) -> CompileError:
 
 
 def line_locator(code: str) -> Callable[[int], tuple[int, int]]:
-    """Лексер держит таблицу до конца прохода, даже если другие потоки вытеснили её из кэша.
-
-    Первым в ключе идёт id, чтобы на каждом запросе не сравнивать равные копии
-    большого файла целиком. Сам текст в ключе не даёт Python переиспользовать его id.
-    """
-    return _line_locator(id(code), code)
-
-
-@lru_cache(maxsize=8)
-def _line_locator(_identity: int, code: str) -> Callable[[int], tuple[int, int]]:
-    found = [0]
+    """Таблица смещений на время одного разбора. Ссылку на исходный текст не хранит."""
+    starts = [0]
     pos = code.find("\n")
     while pos >= 0:
-        found.append(pos + 1)
+        starts.append(pos + 1)
         pos = code.find("\n", pos + 1)
-    starts = tuple(found)
 
     def locate(pos: int) -> tuple[int, int]:
         pos = max(0, pos)

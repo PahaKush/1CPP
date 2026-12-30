@@ -71,6 +71,7 @@ from ..preproc import DIRECTIVES as PREPROC_DIRECTIVES
 from ..preproc import SYMBOLS, symbols_hint
 from ..query_check import bsl_queries
 from ..runtime import BUILTIN_EXPRESSION_ONLY, DATE_ARITIES, builtin_rejects_skip
+from ..spelling import CYRILLIC_LOOKALIKES, LATIN_LOOKALIKES, distance
 from .declarations import (
     BLOCK_END,
     CATCH_WORDS,
@@ -152,28 +153,6 @@ def module_kind(path: str | Path | None, *, config: ModuleContext | None = None)
 
 # ---------- проверка ----------
 
-def _distance(a: str, b: str, limit: int) -> int:
-    """Расстояние Дамерау — Левенштейна (перестановка соседних — одна правка); больше limit — limit + 1."""
-    if abs(len(a) - len(b)) > limit:
-        return limit + 1
-    prev2, prev = None, list(range(len(b) + 1))
-    for i in range(1, len(a) + 1):
-        cur = [i] + [0] * len(b)
-        for j in range(1, len(b) + 1):
-            cost = a[i - 1] != b[j - 1]
-            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
-            if prev2 is not None and i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
-                cur[j] = min(cur[j], prev2[j - 2] + 1)
-        if min(cur) > limit:
-            return limit + 1
-        prev2, prev = prev, cur
-    return prev[-1]
-
-
-LATIN_LOOKALIKES = str.maketrans("abcehkmoptxy", "авсенкмортху")
-CYRILLIC_LOOKALIKES = str.maketrans("авсенкмортху", "abcehkmoptxy")
-
-
 @lru_cache(maxsize=4096)
 def _nearest(name: str, pool: str) -> str | None:
     ctx = platform_context()
@@ -187,7 +166,7 @@ def _nearest(name: str, pool: str) -> str | None:
     for cand in names:
         if cand[0] != name[0] and len(name) > 3:
             continue
-        d = _distance(name, cand, limit)
+        d = distance(name, cand, limit)
         if 0 < d < best_d:
             best, best_d = cand, d
     if best is None:
