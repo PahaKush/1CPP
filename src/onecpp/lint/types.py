@@ -54,7 +54,9 @@ from ..platform_data import (
     PROPERTY_RESULT_TYPES,
     QUERY_TYPES,
     global_write_error,
+    method_result_type,
     platform_members,
+    receiver_type,
 )
 from ..semantic import external_name_hint, method_modes, site_active
 from .common import (
@@ -422,7 +424,8 @@ class Types:
             if right == "Дата" and e.op == "-":
                 return "Число"
         if isinstance(e, PropAccess):
-            return PROPERTY_RESULT_TYPES.get((self.expr_type(e.obj, known, deps, reads), e.prop.lower()))
+            base = receiver_type(self.expr_type(e.obj, known, deps, reads))
+            return PROPERTY_RESULT_TYPES.get((base, e.prop.lower()))
         if isinstance(e, FuncCall) and self.user_method(e) is not None:
             results = {self.result_types.get(id(m)) for m in self.bound[id(e)]}
             return results.pop() if len(results) == 1 else None
@@ -436,7 +439,7 @@ class Types:
             key = rt.METHOD_ALIASES.get(e.method.lower(), e.method.lower())
             if base == "РезультатЗапроса" and key == "выгрузить":
                 return None if e.args else "ТаблицаЗначений"  # с обходом по группировкам — дерево значений
-            return METHOD_RESULT_TYPES.get((base, key))
+            return method_result_type(base, key, len(e.args), results=METHOD_RESULT_TYPES)
         return None
 
     def global_write_rules(self, scope: Scope) -> None:
@@ -473,7 +476,7 @@ class Types:
         def type_of(obj: Node) -> str | None:
             if id(obj) in flow.excluded_reads or flow.audit and id(obj) in flow.audit.empty_receivers:
                 return None  # Защищённое чтение или уже выдан W604.
-            return read_types.get(id(obj)) or self.expr_type(obj, local_types, reads=flow.read_types)
+            return receiver_type(read_types.get(id(obj)) or self.expr_type(obj, local_types, reads=flow.read_types))
 
         def text(side: Node) -> bool:
             return isinstance(side, VarRef) and side.name.lower() in texts

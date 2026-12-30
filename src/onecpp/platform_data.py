@@ -427,12 +427,44 @@ QUERY_RESULT_TYPES = {
 }
 QUERY_TYPES = frozenset(kind for kind, _ in QUERY_RESULT_TYPES)
 QUERY_CHAIN_METHODS = frozenset(name for _, name in QUERY_RESULT_TYPES)
-METHOD_RESULT_TYPES = QUERY_RESULT_TYPES | {
+_HTTP_MEMORY = "HTTPОтвет (тело в памяти)"
+_HTTP_RESULTS = {
+    (kind, method): result
+    for kind, methods, result in (
+        ("HTTPСоединение", "получить записать put отправитьдляобработки post изменить patch", "HTTPОтвет"),
+        ("HTTPСоединение", "получитьзаголовки head удалить вызватьhttpметод callhttpmethod", "HTTPОтвет"),
+        ("HTTPЗапрос", "получитьтелокакпоток getbodyasstream", "Поток"),
+        ("HTTPОтвет", "получитьтелокакпоток getbodyasstream", "Поток"),
+        ("HTTPОтвет", "получитьтелокакстроку getbodyasstring", "Строка"),
+        ("HTTPОтвет", "получитьтелокакдвоичныеданные getbodyasbinarydata", "ДвоичныеДанные"),
+    )
+    for method in methods.split()
+}
+CHAIN_RESULTS = QUERY_RESULT_TYPES | _HTTP_RESULTS
+CHAIN_METHODS = {name: name for _, name in CHAIN_RESULTS}
+CHAIN_METHODS.update({alias: key for alias, key in rt.METHOD_ALIASES.items() if key in CHAIN_METHODS})
+
+
+def receiver_type(kind: str | None) -> str | None:
+    return "HTTPОтвет" if kind == _HTTP_MEMORY else kind
+
+
+def method_result_type(kind: str | None, method: str, argc: int, *, results=CHAIN_RESULTS) -> str | None:
+    """Ключ уже приведён к синониму ВМ. При выводе в файл строка и байты ответа не определены."""
+    result = results.get((receiver_type(kind), method))
+    if kind == "HTTPСоединение" and result == "HTTPОтвет":
+        required = platform_members()[kind].methods[method][1]
+        if argc == required:
+            return _HTTP_MEMORY
+    if kind == "HTTPОтвет" and result in ("Строка", "ДвоичныеДанные"):
+        return None
+    return result
+
+
+METHOD_RESULT_TYPES = CHAIN_RESULTS | {
     (kind, method): result
     for kind, methods, result in (
         ("РезультатЗапроса", "пустой", "Булево"),
-        ("HTTPСоединение", "получить записать put отправитьдляобработки post изменить patch", "HTTPОтвет"),
-        ("HTTPСоединение", "получитьзаголовки head удалить вызватьhttpметод callhttpmethod", "HTTPОтвет"),
         ("ВыборкаИзРезультатаЗапроса", "следующий next найтиследующий findnext", "Булево"),
         ("ВыборкаИзРезультатаЗапроса", "количество", "Число"),
         ("ДвоичныеДанные", "размер", "Число"),

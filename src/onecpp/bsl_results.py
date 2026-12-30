@@ -8,24 +8,24 @@ from __future__ import annotations
 from . import bsl_parser
 from .ast_utils import compile_side
 from .context import ModuleKind, method_views
-from .platform_data import QUERY_CHAIN_METHODS, QUERY_RESULT_TYPES, platform_type_names
+from .platform_data import CHAIN_METHODS, method_result_type, platform_type_names
 from .symbols import Symbols
 
 
-def query_chain(expr, external):
+def member_chain(expr, external):
     """Экспорт общего модуля может сам называться Выбрать."""
     chain = []
     while isinstance(expr, bsl_parser.Method) and not (external and id(expr) in external):
-        name = expr.name.lower()
-        if name not in QUERY_CHAIN_METHODS:
+        name = CHAIN_METHODS.get(expr.name.lower())
+        if name is None:
             break
-        chain.append(name)
+        chain.append((name, len(expr.args)))
         expr = expr.obj
     return expr, chain
 
 
 def member_type(expr, types: dict[str, str | None], returns, active: str, external=None) -> str | None:
-    expr, chain = query_chain(expr, external)
+    expr, chain = member_chain(expr, external)
     if external and id(expr) in external:
         kind = external[id(expr)]
     elif isinstance(expr, bsl_parser.New) and expr.type_name:
@@ -38,8 +38,8 @@ def member_type(expr, types: dict[str, str | None], returns, active: str, extern
             return None
     else:
         return None
-    for name in reversed(chain):
-        kind = QUERY_RESULT_TYPES.get((kind, name))
+    for name, argc in reversed(chain):
+        kind = method_result_type(kind, name, argc)
     return kind
 
 

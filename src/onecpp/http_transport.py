@@ -177,9 +177,8 @@ def _size(data):
 
 
 class _Message(PlatformMethods):
-    def __init__(self, headers, body=None):
+    def __init__(self, headers):
         self.headers = headers
-        self.body = body
         self.charset = None
 
     def property_value(self, key):
@@ -191,15 +190,57 @@ class _Message(PlatformMethods):
         if key == "ПолучитьИмяФайлаТела":
             return None
         if key == "ПолучитьТелоКакДвоичныеДанные":
-            return BinaryData(self.body) if self.body is not None else None
-        if key == "ПолучитьТелоКакПоток":
-            return MemoryStream(self.body) if self.body is not None else None
+            return BinaryData(bytes(self.body)) if self.body is not None else None
         if key == "ПолучитьТелоКакСтроку":
             if self.body is None:
                 return None
-            charset = args[0] if args and args[0] is not None else self.charset
+            charset = args[0] if args and args[0] not in (None, "") else self.charset
+            if charset == "":
+                raise rt._context_error(key, reason="Ошибка преобразования символов")
             return decode(self.body, codec(charset), errors="replace")
         return super().invoke(key, args)
+
+
+@dataclass
+class _RequestBody:
+    data: bytes | bytearray
+    offset: int = 0
+
+
+class _RequestStream(MemoryStream):
+    """Потоки одного тела делят место чтения и записи, но ведут свои счётчики позиции."""
+
+    TYPE = "Поток"
+
+    def __init__(self, content):
+        super().__init__()
+        self.content = content
+        self.data = content.data
+        content.offset = 0
+
+    def _offset(self):
+        return self.content.offset
+
+    def _advance(self, count):
+        self.content.offset += count
+        super()._advance(count)
+
+    def write(self, data):
+        if isinstance(self.data, bytes):
+            self.check()
+            raise rt._context_error("Записать")
+        super().write(data)
+
+    def invoke(self, key, args):
+        if key == "УстановитьРазмер" and isinstance(self.data, bytes):
+            self.check()
+            raise rt._context_error(key)
+        result = super().invoke(key, args)
+        if key in ("Перейти", "УстановитьРазмер"):
+            self.content.offset = self.pos
+        elif key == "Закрыть":
+            self.content = None
+        return result
 
 
 class Request(_Message):
@@ -211,6 +252,11 @@ class Request(_Message):
             raise rt.OneCError("Ошибка при вызове конструктора (HTTPЗапрос)")
         super().__init__(headers if headers is not None else rt.Map())
         self.address = address
+        self.content = None
+
+    @property
+    def body(self):
+        return self.content.data if self.content is not None else None
 
     def property_value(self, key):
         if key == "АдресРесурса":
@@ -235,30 +281,46 @@ class Request(_Message):
                 bom = isinstance(encoding, str) and encoding.lower() == "utf-16"
             else:
                 bom = mark.name == "Использовать"
-            self.body = encode(text, codec(None if encoding == "" else encoding), bom=bom)
+            data = encode(text, codec(None if encoding == "" else encoding), bom=bom)
+            self.content = _RequestBody(bytearray(data))
         elif key == "УстановитьТелоИзДвоичныхДанных":
             if not isinstance(args[0], BinaryData):
                 raise rt._context_error(key, reason=rt.parameter_reason(1))
-            self.body = _size(args[0].data)
+            self.content = _RequestBody(_size(args[0].data))
+        elif key == "ПолучитьТелоКакПоток":
+            content = self.content or _RequestBody(bytearray())
+            stream = _RequestStream(content)
+            self.content = content
+            return stream
         else:
+            if self.content and key in ("ПолучитьТелоКакСтроку", "ПолучитьТелоКакДвоичныеДанные"):
+                self.content.offset = len(self.content.data)
             return super().invoke(key, args)
 
 
 class Response(_Message):
     TYPE = "HTTPОтвет"
+    FILL_TYPE_NAME = ""  # В причине ошибки ЗаполнитьЗначенияСвойств 1С оставляет имя пустым.
     READ_ONLY = ("КодСостояния", "Заголовки")
 
     def __init__(self, status, headers, body):
-        super().__init__(rt.Map(), _size(body))
+        super().__init__(rt.Map())
+        self.body = _size(body)
         self.status = Decimal(status)
         for key, value in headers:
             k = rt.to_utf16(key)
             self.headers.data[rt.map_key(k)] = [k, rt.to_utf16(value)]
             if key.lower() == "content-type":
-                for option in value.split(";")[1:]:
+                # 1С различает отсутствующее значение charset= и явно пустое charset="".
+                for option in value.rstrip().split(";")[1:]:
                     field, sep, charset = option.partition("=")
-                    if sep and field.strip().lower() == "charset":
-                        self.charset = charset.strip().strip('"').strip() or None
+                    if sep and field.lstrip() == "charset" and charset:
+                        self.charset = charset.strip().strip('"').strip()
+
+    def invoke(self, key, args):
+        if key == "ПолучитьТелоКакПоток":
+            return MemoryStream(self.body)
+        return super().invoke(key, args)
 
     def property_value(self, key):
         if key == "КодСостояния":
@@ -270,10 +332,29 @@ _METHODS = {"Получить": "GET", "Записать": "PUT", "Отправ�
             "ПолучитьЗаголовки": "HEAD", "Удалить": "DELETE"}
 
 
-class _Proxy(rt.PlatformObject):
+class _Proxy(PlatformMethods):
     """Объект по умолчанию у соединения. Настройка прокси в ВМ недоступна."""
 
     TYPE = "ИнтернетПрокси"
+    FILL_TYPE_NAME = ""
+    _DEFAULTS = {"Пользователь": "", "Пароль": "", "НеИспользоватьПроксиДляЛокальныхАдресов": False}
+    WRITABLE = tuple(_DEFAULTS)
+    READ_ONLY = ("НеИспользоватьПроксиДляАдресов",)
+    FILL_ALIASES = {
+        alias.lower(): name
+        for name, en in (("Пользователь", "User"), ("Пароль", "Password"),
+                         ("НеИспользоватьПроксиДляЛокальныхАдресов", "BypassProxyOnLocal"),
+                         ("НеИспользоватьПроксиДляАдресов", "BypassProxyOnAddresses"))
+        for alias in (name, en)
+    }
+
+    def property_value(self, key):
+        if key in self._DEFAULTS:
+            return self._DEFAULTS[key]
+        return super().property_value(key)
+
+    def write_property(self, key, value):
+        raise rt.EmulatorLimit("Настройка прокси в ВМ не поддерживается")
 
     def call(self, name, args, as_func):
         raise rt.EmulatorLimit("Прокси в ВМ не поддерживается")
@@ -315,6 +396,8 @@ class Connection(PlatformMethods):
             method, request, *target = args
             if not isinstance(method, str):
                 raise rt._context_error(key, reason=rt.parameter_reason(1))
+            if not method.strip():
+                raise rt._context_error(key, reason=rt.parameter_reason(1, invalid=True))
         else:
             if sync not in _METHODS:
                 return super().invoke(key, args)

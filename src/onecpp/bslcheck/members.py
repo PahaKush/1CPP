@@ -14,12 +14,12 @@ from typing import TYPE_CHECKING
 from .. import bsl_parser
 from ..ast_utils import compile_side
 from ..bsl_lexer import Tok
-from ..bsl_results import member_type, method_index, method_symbols, query_chain, returned_types
+from ..bsl_results import member_chain, member_type, method_index, method_symbols, returned_types
 from ..context import DEFAULT_METHOD_DIRECTIVES, NO_CONTEXT_DIRECTIVES, ModuleKind, method_views
 from ..lexer import EVALUATE_WORDS
 from ..metadata_flow import CallBindings, metadata_results, structure_args, structure_guard
 from ..metadata_types import METADATA_ROOTS
-from ..platform_data import QUERY_TYPES, platform_members, platform_type_names, preserves_args
+from ..platform_data import QUERY_TYPES, platform_members, platform_type_names, preserves_args, receiver_type
 from ..symbols import Symbols
 from .diagnostics import Diagnostic
 
@@ -298,7 +298,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, services, co
             if isinstance(n, bsl_parser.Assign) and isinstance(n.target, bsl_parser.Name):
                 key = n.target.name.lower()
                 if not symbols.may_alias(key):
-                    source, chain = query_chain(n.value, external)
+                    source, chain = member_chain(n.value, external)
                     if not fallback:
                         tracked.add(key)
                         if chain and isinstance(source, bsl_parser.Name):
@@ -322,7 +322,7 @@ def _member_rules(toks: list[Tok], kind: ModuleKind, modes: str, *, services, co
         for n in nodes:
             if not isinstance(n, (bsl_parser.Method, bsl_parser.Prop)):
                 continue
-            t = member_type(n.obj, types, returns, active, external)
+            t = receiver_type(member_type(n.obj, types, returns, active, external))
             if t in ("Число", "Строка", "Булево", "Дата"):
                 add(n, f"Значение не является значением объектного типа ({n.name}): здесь {t}")
                 continue

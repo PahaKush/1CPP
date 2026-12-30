@@ -1999,8 +1999,9 @@ def _fill_fields(names: Iterable[str], aliases: dict[str, str]) -> dict[str, str
 
 
 def fill_field_error(obj, name: str, argument: int, problem: str) -> OneCError:
+    type_name = getattr(obj, "FILL_TYPE_NAME", present(type_of(obj)))
     reason = (f"Недопустимое значение параметра (параметр номер '{argument}') "
-              f"(Поле '{name}' объекта '{present(type_of(obj))}' {problem})")
+              f"(Поле '{name}' объекта '{type_name}' {problem})")
     return _context_error("ЗаполнитьЗначенияСвойств", reason=reason)
 
 

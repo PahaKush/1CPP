@@ -117,24 +117,32 @@ class MemoryStream(PlatformMethods):
             return not self.readonly
         return super().property_value(key)
 
+    def _offset(self):
+        return self.pos
+
+    def _advance(self, count):
+        self.pos += count
+
     def read(self, count=None):
         self.check()
-        end = len(self.data) if count is None else min(len(self.data), self.pos + count)
-        data = bytes(self.data[self.pos:end])
-        self.pos += len(data)
+        start = self._offset()
+        end = len(self.data) if count is None else start + count
+        data = bytes(self.data[start:end])
+        self._advance(len(data))
         return data
 
     def write(self, data):
         self.check(writing=True)
         if not data:
             return
-        end = self.pos + len(data)
+        start = self._offset()
+        end = start + len(data)
         if end > self.lease.store.limits.file_bytes:
             raise rt.EmulatorLimit("Превышен размер потока ВМ")
-        if self.pos > len(self.data):
-            self.data.extend(bytes(self.pos - len(self.data)))
-        self.data[self.pos:end] = data
-        self.pos = end
+        if start > len(self.data):
+            self.data.extend(bytes(start - len(self.data)))
+        self.data[start:end] = data
+        self._advance(len(data))
 
     def invoke(self, key, args):
         if key == "Закрыть":
@@ -158,7 +166,7 @@ class MemoryStream(PlatformMethods):
             offset, origin = args
             if not isinstance(origin, rt.EnumValue) or origin.enum != "ПозицияВПотоке":
                 raise rt._context_error(key, reason=rt.parameter_reason(2))
-            base = {"Начало": 0, "Текущая": self.pos, "Конец": len(self.data)}[origin.name]
+            base = {"Начало": 0, "Текущая": self._offset(), "Конец": len(self.data)}[origin.name]
             self.pos = max(0, base + rt._method_int32(offset, key))
             if self.readonly:
                 self.pos = min(self.pos, len(self.data))
