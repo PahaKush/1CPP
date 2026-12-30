@@ -601,7 +601,8 @@ def _test_report(path: Path, a, watch=None):
     pattern = a.keyword.casefold()
     current = path
     plan = None
-    diagnostics = () if a.command == "verify" else None
+    analysis_pending = a.command == "verify"
+    diagnostics = () if analysis_pending else None
 
     def parse_source(name, text):
         nonlocal current
@@ -635,8 +636,9 @@ def _test_report(path: Path, a, watch=None):
             source = (link(sources, vm_only=True, parse_source=parse_source) if files
                       else parse_source("", sources[""]))
             current = path
-            if diagnostics is not None:
+            if analysis_pending:
                 diagnostics = _verify_diagnostics(path, files, sources, source, a)
+                analysis_pending = False
                 if any(d.code.startswith("E") for d in diagnostics):
                     return Report(None, (), 2, "analysis", diagnostics=diagnostics)
             plan = plan_tests(source, select=selected,
@@ -660,7 +662,8 @@ def _test_report(path: Path, a, watch=None):
         issue = Problem("analysis", status, message, str(file),
                         module or (file.stem if file in files.values() else ""),
                         getattr(e, "line", getattr(e, "lineno", 0)), getattr(e, "col", getattr(e, "colno", 0)))
-        report = Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,), diagnostics)
+        report = Report(plan, (), 4 if status == "UNSUPPORTED" else 2, "analysis", a.list_tests, (issue,),
+                        diagnostics, analysis_incomplete=analysis_pending)
         if watch:
             watch.failed(report, source_error=plan is None and isinstance(e, (CompileError, EmulatorLimit)))
         return report
@@ -692,7 +695,9 @@ def _show_report(report, a, reused=0) -> int:
 
         _print(json_report(report) if a.format == "json" else junit_report(report))
         return report.exit_code
-    if report.diagnostics is not None:
+    if report.analysis_incomplete:
+        _print("Анализ и запросы не завершены")
+    elif report.diagnostics is not None:
         for d in report.diagnostics:
             _print(f"{_where(d.file, d.line, d.col)}: {d.code} {d.message}")
         _print(f"Анализ и запросы. Замечаний {len(report.diagnostics)}")

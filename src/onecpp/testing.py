@@ -400,6 +400,7 @@ class Report:
     listing: bool = False
     problems: tuple[Problem, ...] = ()
     diagnostics: tuple[Finding, ...] | None = None
+    analysis_incomplete: bool = False
 
     def items(self) -> Iterator[tuple[Case, Result | None]]:
         if self.plan:
