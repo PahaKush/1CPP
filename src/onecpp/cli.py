@@ -54,25 +54,21 @@ import os
 import re
 import sys
 from dataclasses import replace
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 
 from . import __version__
-from .clock import Clock, VirtualClock
-from .context import CONTEXT_MODES, form_module
 from .errors import CompileError
 from .lexer import read_source
-from .oscript import OScriptTimeout
-from .parser import parse
-from .runtime import EmulatorLimit, OneCError, RuntimeEnv, from_utf16, parse_number, serialize
-from .runtime_base import VMError
-from .transpiler import BSLTranspiler
+from .preproc import CONTEXT_MODES
+from .runtime_base import EmulatorLimit, OneCError, VMError, from_utf16
 
 
 def _arg(text: str):
     """Аргумент командной строки -> значение: число (по правилам Число() 1С — «NaN», «1e5»
     остаются строками), Истина/Ложь или строка."""
+    from .numbers import parse_number
+
     low = text.lower()
     if low in ("истина", "true"):
         return True
@@ -85,6 +81,10 @@ def _arg(text: str):
 
 
 def _clock_factory(text: str):
+    from datetime import datetime
+
+    from .clock import VirtualClock
+
     try:
         if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?(?:Z|[+-]\d\d:[0-5]\d)?", text, re.ASCII):
             raise ValueError
@@ -190,6 +190,7 @@ def config_context(config: str, path: str | Path, context: str | None, module=No
 
 def _module_config_context(cfg, stem: str, context: str | None, module=None, *, common=False):
     from .configuration import module_context
+    from .context import form_module
 
     inferred = not common and context is None and module is not None and form_module(module)
     ctx = module_context(cfg, stem, default_context="form" if inferred else context, common=common)
@@ -217,6 +218,7 @@ def _source_diagnostics(module, source, ctx, a, extern):
 def _check_dir(path: Path, a, extern: frozenset[str]) -> int:
     """Склеиваем общие модули. С --config остальные модули выгрузки проверяем по одному."""
     from .linker import LinkError, check_modules, module_files, read_modules
+    from .parser import parse
 
     try:
         files = module_files(path)
@@ -290,11 +292,13 @@ def _check_dir(path: Path, a, extern: frozenset[str]) -> int:
 def _execute_vm(program, a, entry):
     from .http_transport import HTTPMismatch, HTTPScenario
     from .local_files import LocalFiles
+    from .runtime import serialize
     from .vm import VM
 
     http = HTTPScenario.load(a.http_scenario) if a.http_scenario is not None else None
     files = LocalFiles(a.file_root, writable=a.allow_write) if a.file_root is not None else None
-    vm = VM(program, max_steps=a.max_steps, env=a.env, clock=a.clock_factory(), files=files, http=http)
+    clock = a.clock_factory() if a.clock_factory else None
+    vm = VM(program, max_steps=a.max_steps, env=a.env, clock=clock, files=files, http=http)
     try:
         vm.run_main()
         if entry:
@@ -537,6 +541,8 @@ def _vm_source(path: Path, source: str):
         from .dynamic_bsl import parse_module
 
         return parse_module(source)
+    from .parser import parse
+
     return parse(source)
 
 
@@ -590,6 +596,7 @@ def _verify_diagnostics(path, files, sources, source, a):
 
 
 def _test_report(path: Path, a, watch=None):
+    from .clock import Clock
     from .http_transport import HTTPScenario
     from .linker import LinkError, link, read_modules
     from .local_files import LocalFiles
@@ -668,7 +675,7 @@ def _test_report(path: Path, a, watch=None):
             watch.failed(report, source_error=plan is None and isinstance(e, (CompileError, EmulatorLimit)))
         return report
     options = dict(strict=a.strict, fail_fast=a.fail_fast, files_factory=local.fork if local else MemoryFiles,
-                   clock_factory=a.clock_factory, http=http,
+                   clock_factory=a.clock_factory or Clock, http=http,
                    on_result=_print_result if a.format == "text" and diagnostics is None else None,
                    max_steps=a.max_steps or DEFAULT_MAX_STEPS)
     if watch:
@@ -809,7 +816,7 @@ def main(argv: list[str] | None = None) -> int:
     for parser in (p_run, p_test, p_verify):
         parser.add_argument("--http-scenario", metavar="ФАЙЛ", help="сценарий HTTP в формате JSON без доступа к сети")
         parser.add_argument("--file-root", metavar="КАТАЛОГ", help="загрузить в ВМ снимок локального каталога")
-        parser.add_argument("--now", dest="clock_factory", type=_clock_factory, default=Clock, metavar="ДАТА",
+        parser.add_argument("--now", dest="clock_factory", type=_clock_factory, metavar="ДАТА",
                             help="начало виртуального времени ВМ, например 2024-02-29T23:59:59.999+03:00 (без зоны UTC)")
     p_chk = sub.add_parser("check", help="статический анализ: ошибки компиляции и предупреждения (onecpp.lint)")
     p_chk.add_argument("file", help="файл .1cpp или каталог конфигурации из общих модулей <Имя>.1cpp")
@@ -851,6 +858,8 @@ def main(argv: list[str] | None = None) -> int:
         if rest:
             a = p_run.parse_intermixed_args(argv[1:])
         a.command = "run"
+        from .runtime import RuntimeEnv
+
         if a.include_bsl and not Path(a.file).is_dir():
             _error("Для --include-bsl укажите каталог общих модулей")
             return 2
@@ -863,7 +872,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.engine != "vm" and a.http_scenario is not None:
             _error("Параметр --http-scenario действует только в эмуляторе")
             return 2
-        if a.engine != "vm" and a.clock_factory is not Clock:
+        if a.engine != "vm" and a.clock_factory is not None:
             _error("Параметр --now действует только в эмуляторе")
             return 2
         if a.engine != "vm" and a.config:
@@ -894,6 +903,9 @@ def main(argv: list[str] | None = None) -> int:
                          queries=a.queries, query_style=a.query_style)
     if a.command == "frombsl":
         return _frombsl(a.file, a.output)
+    from .oscript import OScriptTimeout
+    from .parser import parse
+
     path = a.file
     try:
         extern = read_extern(a.extern) if a.command == "check" else frozenset()
@@ -931,6 +943,7 @@ def main(argv: list[str] | None = None) -> int:
                 ctx = standalone_context(a.context, common=common)
         if a.command == "bsl":
             from .semantic import prepare, undefined_error
+            from .transpiler import BSLTranspiler
 
             # ошибки — в том же порядке, что у check --config: проверки компилятора (prepare), затем E100/E101
             prepared = prepare(module, ctx, form=form)

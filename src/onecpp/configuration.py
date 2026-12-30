@@ -178,6 +178,10 @@ class ConfigurationError(ValueError):
 def _xml_root(path: Path, *, required=False):
     text = _read(path)
     try:
+        # Большие выгрузки иначе требуют ещё одной полной копии текста в буфере XML-парсера.
+        chunk = 64 * 1024
+        if len(text) > chunk:
+            return ET.fromstringlist(text[i:i + chunk] for i in range(0, len(text), chunk))
         return ET.fromstring(text)
     except (ET.ParseError, ValueError) as error:
         if required:
@@ -331,7 +335,10 @@ class Configuration:
     @cached_property
     def type_inventory(self) -> dict[str, frozenset[str]]:
         """Только виды с полным перечнем объектов во всех подключённых выгрузках."""
-        return _type_inventory(self.path, self.extensions)
+        if not self.extensions:
+            return _dump_inventory(self.path, extension=False)
+        base = _read_configuration(self.path, ())
+        return _with_extensions(base.type_inventory, self.extensions)
 
     def query_sources(self, prefix):
         """Для вида объектов возвращаем полный перечень, для объекта — имена его табличных частей."""
@@ -748,14 +755,26 @@ def _validate_extensions(extensions: tuple[Path, ...]) -> None:
             raise ConfigurationError(root / "Configuration.xml", "ожидалась выгрузка расширения")
 
 
-def _dump_inventory(root: Path, *, extension: bool) -> dict[str, frozenset[str]]:
-    """Сверяем по каждому виду списки конфигурации, ведомости Конфигуратора и каталога."""
+def _declared_objects(root: Path, extension: bool, kinds):
+    """Дерево Configuration.xml нужно только до открытия ведомости."""
     cfg = _configuration_node(root)
     children = cfg.find("./{*}ChildObjects")
-    if (children is None or not cfg.get("uuid") or _is_extension(cfg) != extension
-            or not (root / "ConfigDumpInfo.xml").is_file()):
-        return {}
+    if children is None or not cfg.get("uuid") or _is_extension(cfg) != extension:
+        return None
+    declared = {kind: set() for kind in kinds}
+    for node in children:
+        if (kind := _local(node)) in kinds:
+            declared[kind].add((node.text or "").strip().lower())
+    return cfg.get("uuid"), declared
+
+
+def _dump_inventory(root: Path, *, extension: bool) -> dict[str, frozenset[str]]:
+    """Сверяем по каждому виду списки конфигурации, ведомости Конфигуратора и каталога."""
     kinds = {family.en: folder for folder, family in FAMILIES.items()}
+    config = _declared_objects(root, extension, kinds)
+    if config is None or not (root / "ConfigDumpInfo.xml").is_file():
+        return {}
+    uuid, declared = config
     listed = {kind: set() for kind in kinds}
     config_ids = []
     try:
@@ -764,31 +783,32 @@ def _dump_inventory(root: Path, *, extension: bool) -> dict[str, frozenset[str]]
             stack = []
             for event, item in ET.iterparse(stream, events=("start", "end")):
                 if event == "start":
-                    stack.append(_local(item))
+                    stack.append(item)
                     continue
-                if len(stack) == 3 and stack == ["ConfigDumpInfo", "ConfigVersions", "Metadata"]:
+                stack.pop()
+                if (len(stack) == 2 and _local(item) == "Metadata"
+                        and _local(stack[1]) == "ConfigVersions" and _local(stack[0]) == "ConfigDumpInfo"):
                     kind, _, name = item.get("name", "").partition(".")
                     if kind == "Configuration" and name and "." not in name:
                         config_ids.append(item.get("id"))
                     if kind in kinds and name and "." not in name:
                         listed[kind].add(name.lower())
-                stack.pop()
-                item.clear()
+                if stack:
+                    # clear() оставляет в родителе пустой узел для каждой записи ведомости.
+                    stack[-1].remove(item)
     except ET.ParseError:
         return {}
-    if config_ids != [cfg.get("uuid")]:
+    if config_ids != [uuid]:
         return {}
     result = {}
     for kind, folder in kinds.items():
-        declared = {(node.text or "").strip().lower() for node in children if _local(node) == kind}
         files = frozenset(p.stem.lower() for p in (root / folder).glob("*.xml"))
-        if declared == listed[kind] == files:
+        if declared[kind] == listed[kind] == files:
             result[folder] = files
     return result
 
 
-def _type_inventory(root: Path, extensions: tuple[Path, ...]) -> dict[str, frozenset[str]]:
-    complete = _dump_inventory(root, extension=False)
+def _with_extensions(complete: dict[str, frozenset[str]], extensions: tuple[Path, ...]) -> dict[str, frozenset[str]]:
     for path in extensions:
         addon = _dump_inventory(path, extension=True)
         # Отсутствие доказано только на пересечении полных видов, имена складываются.
@@ -800,7 +820,7 @@ def runtime_type_index(path: str | Path, *, extensions: Iterable[str | Path] = (
     """Проверенные во внешнем соединении типы из согласованных выгрузок."""
     roots = tuple(Path(p).resolve() for p in extensions)
     _validate_extensions(roots)
-    inventory = _type_inventory(Path(path), roots)
+    inventory = _with_extensions(_dump_inventory(Path(path), extension=False), roots)
     return {prefix: inventory[folder] for folder, prefixes in EXTERNAL_TYPES.items() if folder in inventory
             for prefix in prefixes}
 
@@ -1050,8 +1070,11 @@ def read_configuration(path: str | Path, *, extensions: Iterable[str | Path] = (
 
 @lru_cache(maxsize=4)
 def _read_configuration(root: Path, extensions: tuple[Path, ...]) -> Configuration:
+    if extensions:
+        base = _read_configuration(root, ())
+        _validate_extensions(extensions)
+        return replace(base, extensions=extensions)
     _configuration_node(root)
-    _validate_extensions(extensions)
     common = {}
     common_names: dict[str, str] = {}
     global_modules = set()
@@ -1085,7 +1108,7 @@ def _read_configuration(root: Path, extensions: tuple[Path, ...]) -> Configurati
         for name, available in methods.items():
             app_functions[name] = "".join(k for k in ALL_VIEWS if k in available or k in app_functions.get(name, ""))
     return Configuration(root, common, frozenset(app), global_functions, app_functions, common_names, app_var_modes,
-                         extensions=extensions, global_modules=frozenset(global_modules))
+                         global_modules=frozenset(global_modules))
 
 
 def clear_configuration_cache() -> None:

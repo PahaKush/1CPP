@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from .ast_utils import compile_side, directive_key
-from .preproc import CONTEXTS, guard_active
+from .preproc import CONTEXT_MODES, CONTEXTS, guard_active
 
 # Виды компиляции -> имена в таблице истинности препроцессора.
 COMPILATION_VIEWS = {
@@ -176,9 +176,6 @@ class ModuleKind:
 
 
 UNKNOWN = ModuleKind(None)
-# --context у bslcheck и onecpp check: вид модуля без выгрузки; у E100/E101 с --config — виды компиляции модуля,
-# которого в выгрузке нет (новый модуль). Виды формы, объекта и команды — как в configuration.KIND_MODES.
-CONTEXT_MODES = {"server": "S", "client": "TW", "extconn": "X", "form": "TWKS", "object": "SXK", "command": "TWKS"}
 CONTEXT_OPTIONS = {
     name: ModuleKind.for_module(modes, "CommandModule" if name == "command" else "",
                                 {"form": ("F",), "object": ("O",)}.get(name, ()),

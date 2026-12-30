@@ -38,6 +38,9 @@ CONTEXTS = {
     "МобильныйАвтономныйСервер": frozenset(_SERVER | {"МобильныйАвтономныйСервер"}),
 }
 
+# Виды компиляции для --context без выгрузки и для нового модуля с --config.
+CONTEXT_MODES = {"server": "S", "client": "TW", "extconn": "X", "form": "TWKS", "object": "SXK", "command": "TWKS"}
+
 DIRECTIVES = {
     "если": "if", "if": "if",
     "иначеесли": "elif", "elsif": "elif", "elseif": "elif", "elif": "elif",
