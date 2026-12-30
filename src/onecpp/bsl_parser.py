@@ -16,6 +16,7 @@ from .bsl_lexer import (
     LINE_BLANKS,
     NUMBER,
     WORD,
+    annotation_blank_error,
     annotation_span,
     closed_date,
     number_touches_name,
@@ -25,7 +26,7 @@ from .bsl_lexer import (
     word_blank_error,
 )
 from .bsl_lexer import Tok as SourceTok
-from .bsl_views import PreprocLine, TokenViews, mark_tokens, next_live
+from .bsl_views import DeclarationOrder, PreprocLine, TokenViews, mark_tokens, next_live
 from .errors import DYNAMIC_NEW_ARGS, CompileError, raise_arity_error, too_deep
 from .lexer import ASYNC_WORDS, AWAIT_WORDS, normalize_source
 
@@ -379,7 +380,7 @@ class Raise(Node):
         """Пропуск описания в BSL равен пустой строке. Остальные пропуски сохраняют свои позиции."""
         if self.args and isinstance(self.args[0], Skip):
             first = self.args[0]
-            return [Lit("str", "", line=first.line, end=first.end), *self.args[1:]]
+            return [Lit("str", "", line=first.line, col=first.col, end=first.end), *self.args[1:]]
         return self.args
 
 
@@ -455,12 +456,13 @@ class Module:
 
 class Parser:
     directive_in_expression = "Директива препроцессора внутри выражения"
+    check_declaration_order = False
 
     def __init__(self, toks: list[Tok]):
         self.toks = toks
         self.i = 0
         self.in_async = False
-        self._continuations: TokenViews | None = None
+        self._views: TokenViews | None = None
 
     def cur(self) -> Tok:
         return self.toks[self.i]
@@ -533,11 +535,28 @@ class Parser:
             tok = self.cur()
             raise self.error(too_deep().message, tok) from None
 
+    def check_order(self, order: DeclarationOrder, *, local: bool) -> None:
+        if self.cur().kind in ("pre", "dir"):
+            return
+        modes = self.token_views().certain[self.i]
+        if self.is_kw("var"):
+            if not order.variable_allowed(modes):
+                raise self.error("Перем — только в начале метода" if local else
+                                 "Перем модуля должна предшествовать методам и операторам")
+        elif not local and self.at_method_start():
+            if not order.start_method(modes):
+                raise self.error("Объявления должны предшествовать телу модуля")
+        else:
+            order.statements.update(modes)
+
     def module(self) -> list:
         items: list = []
         dirs: list = []
+        order = DeclarationOrder() if self.check_declaration_order else None
         while self.cur().kind != "eof":
             t = self.cur()
+            if order is not None:
+                self.check_order(order, local=False)
             if t.kind == "pre":
                 items.append(Pre(t.text, line=t.line, end=t.end, col=t.col))
                 self.eat()
@@ -578,7 +597,7 @@ class Parser:
                 break
             self.eat()
         self.end_stmt()
-        return Var(names, line=start.line, end=self.prev().end, name_positions=tuple(positions))
+        return Var(names, line=start.line, col=start.col, end=self.prev().end, name_positions=tuple(positions))
 
     def method(self, dirs: list) -> MethodDecl:
         start = self.cur()
@@ -636,7 +655,7 @@ class Parser:
         lit = self.literal()
         if lit is None:
             raise self.error("Значение по умолчанию — только константа")
-        return Un(sign.text, lit, line=sign.line, end=lit.end) if sign else lit
+        return Un(sign.text, lit, line=sign.line, col=sign.col, end=lit.end) if sign else lit
 
     def check_default_sign(self, t: Tok) -> None:
         if t.kind != "num" and t.kw not in {"true", "false", "undef", "null"}:
@@ -657,6 +676,7 @@ class Parser:
     def block(self, ends: set, allow_var: bool = False) -> list:
         """В теле метода Перем предшествует операторам своего вида компиляции."""
         stmts: list = []
+        order = DeclarationOrder() if allow_var and self.check_declaration_order else None
         branches = 0  # глубина #Если в этом блоке
         while True:
             t = self.cur()
@@ -666,6 +686,8 @@ class Parser:
                 if t.kw in ends:
                     return stmts
                 raise self.error(f"Неожиданное {t.text}")
+            if order is not None:
+                self.check_order(order, local=True)
             if self.is_op(";"):
                 self.eat()
                 continue
@@ -677,7 +699,7 @@ class Parser:
                 continue
             if self.is_kw("var"):
                 # Для B018 предыдущие операторы могут относиться к альтернативной ветке.
-                if not allow_var or (not branches and any(not isinstance(s, (Var, Pre)) for s in stmts)):
+                if not allow_var or (order is None and not branches and any(not isinstance(s, (Var, Pre)) for s in stmts)):
                     raise self.error("Перем — только в начале метода")
                 stmts.append(self.var_decl(conditional=bool(branches)))
                 continue
@@ -693,16 +715,19 @@ class Parser:
     def at_stmt_end(self) -> bool:
         return self.cur().kind == "pre" or self.statement_boundary(self.cur())
 
-    def continuation(self) -> Tok | None:
-        """Первый токен за директивами, который продолжает оператор хотя бы в одном виде."""
-        if self._continuations is None:
+    def token_views(self) -> TokenViews:
+        if self._views is None:
             # В дереве директивы сохраняются, при поиске продолжения пропускаются.
             pre = [(i, t.text if t.line == t.end else "", t.line, t.col)
                    for i, t in enumerate(self.toks) if t.kind == "pre"]
-            self._continuations = mark_tokens(len(self.toks), pre)
+            self._views = mark_tokens(len(self.toks), pre)
             for j, *_ in pre:
-                self._continuations.dead[j] = True
-        marks = self._continuations
+                self._views.dead[j] = True
+        return self._views
+
+    def continuation(self) -> Tok | None:
+        """Первый токен за директивами, который продолжает оператор хотя бы в одном виде."""
+        marks = self.token_views()
         positions = {next_live(marks.dead, marks.possible, self.i, mode)
                      for mode in marks.possible[self.i - 1]}
         return next((self.toks[k] for k in sorted(positions)
@@ -896,7 +921,7 @@ class Parser:
         if self.is_kw("not"):
             t = self.eat()
             operand = self.not_expr()
-            return Un("Не", operand, line=t.line, end=operand.end)
+            return Un("Не", operand, line=t.line, col=t.col, end=operand.end)
         return self.cmp_expr()
 
     def cmp_expr(self) -> Node:
@@ -928,13 +953,13 @@ class Parser:
         if self.is_op("-") or self.is_op("+"):
             self.eat()
             operand = self.unary()
-            return Un(t.text, operand, line=t.line, end=operand.end)
+            return Un(t.text, operand, line=t.line, col=t.col, end=operand.end)
         if self.in_async and t.kind == "name" and t.low in AWAIT_WORDS:
             self.eat()
             if self.cur().kind == "op" and self.cur().text in ("=", ".", "["):
                 raise self.error(f"После оператора {t.text} в асинхронном методе ожидается выражение", t)
             operand = self.unary()
-            return Await(operand, line=t.line, end=operand.end)
+            return Await(operand, line=t.line, col=t.col, end=operand.end)
         return self.postfix(self.primary())
 
     def args(self, *, dynamic_new: bool = False) -> list:
@@ -946,7 +971,7 @@ class Parser:
                     if dynamic_new:
                         raise self.error(DYNAMIC_NEW_ARGS)
                     t = self.cur()
-                    args.append(Skip(line=t.line, end=t.line))
+                    args.append(Skip(line=t.line, col=t.col, end=t.line))
                 else:
                     args.append(self.expr())
                 if not self.is_op(","):
@@ -995,14 +1020,14 @@ class Parser:
             if self.is_op("("):
                 lp = self.cur().line
                 args = self.args(dynamic_new=True)
-                return New(None, args, lp, line=t.line, end=self.prev().line, name_position=(t.line, t.col))
+                return New(None, args, lp, line=t.line, col=t.col, end=self.prev().line, name_position=(t.line, t.col))
             tname = self.type_name()
             pos = tname.line, tname.col
             if self.is_op("("):
                 lp = self.cur().line
                 args = self.args()
-                return New(tname.text, args, lp, line=t.line, end=self.prev().line, name_position=pos)
-            return New(tname.text, None, line=t.line, end=tname.line, name_position=pos)
+                return New(tname.text, args, lp, line=t.line, col=t.col, end=self.prev().line, name_position=pos)
+            return New(tname.text, None, line=t.line, col=t.col, end=tname.line, name_position=pos)
         if self.is_op("?"):
             self.eat()
             self.expect_op("(")
@@ -1012,7 +1037,7 @@ class Parser:
             self.expect_op(",")
             other = self.expr()
             rp = self.expect_op(")")
-            return Tern(cond, then, other, line=t.line, end=rp.line)
+            return Tern(cond, then, other, line=t.line, col=t.col, end=rp.line)
         if self.is_op("("):
             self.eat()
             inner = self.expr()
@@ -1042,7 +1067,7 @@ def extension_target(text: str) -> str | None:
     except BslError:
         return None
     parts = tokens[1:-1]
-    if len(parts) == 5 and parts[1].low == "value" and parts[2].text == "=":
+    if len(parts) == 5 and parts[1].kind == "name" and parts[1].low == "value" and parts[2].text == "=":
         parts = [parts[0], *parts[3:]]
     if (len(parts) == 3 and parts[0].text == "(" and parts[2].text == ")"
             and parts[1].kind == "str" and re.fullmatch(r"[^\W\d]\w*", parts[1].text)):
@@ -1065,6 +1090,8 @@ def parse_projected(source: list[SourceTok], pre: tuple[PreprocLine, ...] = ()) 
             break
         t = source[i]
         kind = kinds.get(t.kind)
+        if kind == "dir" and (message := annotation_blank_error(t.text)):
+            raise BslError(message, t.line, t.col)
         if t.kind == "string":
             scan = scan_string(t.text, 0, decode=True)
             if not scan.closed or scan.error:

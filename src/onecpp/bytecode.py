@@ -65,7 +65,7 @@ from .platform_data import (
     platform_context,
     platform_values,
 )
-from .preproc import VM_SYMBOLS, active_body, guard_active, guard_text
+from .preproc import VM_SYMBOLS, guard_active, guard_text
 from .runtime import EXACT, EmulatorLimit, OneCError, builtin_arity, date_from_value, to_utf16
 from .semantic import (
     analyzed_module,
@@ -75,8 +75,10 @@ from .semantic import (
     form_side,
     method_table,
     prepare,
-    sees_var,
+    undeclared_reads,
+    visible_var,
 )
+from .symbols import method_shadow
 
 BIN_OPS = {
     "+": "Add", "-": "Sub", "*": "Mul", "/": "Div", "%": "Mod",
@@ -90,6 +92,7 @@ class Instr:
     arg: object = 0
     comment: str = ""
     col: int = 0
+    position: tuple[int, int] | None = None  # обращение на продолжении оператора
 
 
 @dataclass
@@ -206,8 +209,9 @@ class BytecodeCompiler:
 
     def reset(self) -> None:
         """Состояние одной компиляции: повторный compile() на том же объекте начинает с нуля."""
+        self.current_line = 0
         self.decl: FuncDecl | None = None  # компилируемый метод (None — тело модуля)
-        self.form = False  # модуль формы: Перем по директивам (semantic.sees_var)
+        self.form = False  # модуль формы: Перем по директивам
         self.module_decls: list[tuple[VarDecl, dict[str, int]]] = []  # Перем модуля -> {имя: ячейка тела модуля}
         self.mod_slots: dict[str, int] = {}  # Перем модуля, которые видит текущий метод: имя -> ячейка
         self.constants: list[tuple[str, object, str]] = []
@@ -249,8 +253,9 @@ class BytecodeCompiler:
     def date_const(self, node: DateLit) -> int:
         return self.const("Дата", date_from_value(node.value), node.text)
 
-    def emit(self, op: str, arg: object = 0, comment: str = "") -> int:
-        self.code.append(Instr(op, arg, comment))
+    def emit(self, op: str, arg: object = 0, comment: str = "", *, at: Node | None = None) -> int:
+        position = (at.line, at.col) if at and at.line and at.col and at.line != self.current_line else None
+        self.code.append(Instr(op, arg, comment, position=position))
         return len(self.code) - 1
 
     def here(self) -> int:
@@ -370,10 +375,10 @@ class BytecodeCompiler:
                 return
             self.compile_base(node.obj, True)
             self.args(node.args)
-            self.emit("CallFunc", self.name_const(node.method), f"Вызов функции .{node.method}()")
+            self.emit("CallFunc", self.name_const(node.method), f"Вызов функции .{node.method}()", at=node)
         elif isinstance(node, PropAccess):
             self.compile_base(node.obj, True)
-            self.emit("LdProp", self.name_const(node.prop), f"Свойство .{node.prop}")
+            self.emit("LdProp", self.name_const(node.prop), f"Свойство .{node.prop}", at=node)
         elif isinstance(node, IndexAccess):
             self.compile_base(node.obj, False)
             self.compile_expr(node.index)
@@ -457,7 +462,7 @@ class BytecodeCompiler:
             self.load_var(target.name, f"Приемник {target.name}")
         elif isinstance(target, PropAccess):
             self.compile_base(target.obj, True)
-            self.emit("LdProp", self.name_const(target.prop), f"Приемник .{target.prop}")
+            self.emit("LdProp", self.name_const(target.prop), f"Приемник .{target.prop}", at=target)
         elif isinstance(target, IndexAccess):
             self.compile_base(target.obj, False)
             self.compile_expr(target.index)
@@ -518,11 +523,10 @@ class BytecodeCompiler:
     def line_num(self, node: Node) -> None:
         """LineNum перед оператором — строка исходника 1C++ для сообщений об ошибках."""
         if node.line:
+            self.current_line = node.line
             self.code.append(Instr("LineNum", node.line, f"строка {node.line}", node.col))
 
     def compile_stmt(self, node: Node, last_in_method: bool = False) -> None:
-        if node.line:
-            self.current_line = node.line  # для too_deep
         if not isinstance(node, LOOPS) and not isinstance(node, VarDecl):
             self.line_num(node)  # у циклов — в начале каждой итерации, см. ниже
         if isinstance(node, AssignStmt):
@@ -547,7 +551,7 @@ class BytecodeCompiler:
             self.compile_lvalue(target)
             self.stmt_head = None
             self.compile_expr(expr)
-            self.emit("Assign", 0, "Присвоить")
+            self.emit("Assign", 0, "Присвоить", at=target)
         elif isinstance(node, AugAssign):
             target = node.target
             if isinstance(target, PropAccess):
@@ -571,7 +575,7 @@ class BytecodeCompiler:
                 self.compile_base(call.obj, True)
                 self.stmt_head = None
                 self.args(call.args)
-                self.emit("CallProc", self.name_const(call.method), f"Вызов процедуры .{call.method}()")
+                self.emit("CallProc", self.name_const(call.method), f"Вызов процедуры .{call.method}()", at=call)
         elif isinstance(node, ReturnStmt):
             if node.expr is not None:
                 self.compile_expr(node.expr)
@@ -638,7 +642,7 @@ class BytecodeCompiler:
             for name, _ in node.names:
                 self.scope.get(name, explicit=True)
         elif isinstance(node, PreprocIf):
-            self.compile_body(active_body(node.branches, node.else_body, VM_SYMBOLS))
+            self.compile_body(node.active_body(VM_SYMBOLS))
         elif isinstance(node, RegionMark):
             pass  # #Область — только для чтения кода
         else:
@@ -797,11 +801,15 @@ class BytecodeCompiler:
     def visible_slots(self, m: FuncDecl) -> dict[str, int]:
         """Для метода с доступом к обеим сторонам при совпадении имён выбираем серверную ячейку."""
         out: dict[str, int] = {}
+        if not self.module_decls:
+            return out
+        shadow = method_shadow(m, VM_SYMBOLS)
         for client in (False, True):
             for decl, slots in self.module_decls:
-                if (form_side(decl) == "наклиенте") == client and sees_var(decl, m, self.form):
+                if (form_side(decl) == "наклиенте") == client and visible_var(decl, m, VM_SYMBOLS, self.form):
                     for k, i in slots.items():
-                        out.setdefault(k, i)
+                        if k not in shadow:
+                            out.setdefault(k, i)
         return out
 
     def compile_method(self, decl: FuncDecl, info: MethodInfo) -> None:
@@ -834,7 +842,6 @@ class BytecodeCompiler:
         prepared = prepare(ast)
         module = analyzed_module(prepared.module, prepared.context)
         self.reset()
-        warnings = list(prepared.warnings)
         # вид модуля — по описателю подготовленного модуля (как у транслятора и анализатора), без него — по директивам
         self.form = directives_split(module, prepared.context)
         # методы под ложным в эмуляторе #Если в модуль не попадают — как у 1С при компиляции
@@ -844,6 +851,9 @@ class BytecodeCompiler:
         names = {m.name.lower() for m in active}
         self.skipped_methods = {m.name.lower(): m for m in module.methods if m.name.lower() not in names}
         module = replace(module, methods=active)
+        # У автономной ВМ один вид исполнения даже для методов с директивами формы.
+        warnings = (list(prepared.warnings) if prepared.context is not None else
+                    undeclared_reads(module, extern=prepared.extern, form=self.form, execution_view=("X", VM_SYMBOLS)))
         for decl in module.variables:
             if not guard_active(decl.preproc, VM_SYMBOLS):
                 continue

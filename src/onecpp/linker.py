@@ -50,8 +50,8 @@ from .semantic import (
     resolve_calls,
     site_active,
 )
-from .symbols import declared_names
 from .symbols import local_names as symbols_local_names
+from .symbols import method_shadow
 from .transpiler import BSLTranspiler
 
 LINE_STRIDE = 100_000
@@ -167,12 +167,10 @@ def _at(new: Node, old: Node) -> Node:
     return new
 
 
-def _checked_exports(views, conds, caller, target, dest, variants):
+def _checked_exports(views, caller, target, dest, variants):
     """Вид вызова → локальная копия или сервер. Недоступность самого модуля проверяет E100."""
     modes = {}
-    for k, symbols in views:
-        if not site_active(conds, symbols):
-            continue
+    for k in views:
         if k in dest.modes:
             modes[k] = k
         elif k in "TW" and "S" in dest.modes and target.lower() in caller.names.get(k, ()):
@@ -189,10 +187,11 @@ def _checked_exports(views, conds, caller, target, dest, variants):
     return exported, missing_exports(modes, covered)
 
 
-def _module_sites(module: Module, ctx: ModuleContext | None, modules: set[str], known: set[str]):
-    """Условия вызовов через точку и ссылки на видимые модули до замены узлов."""
+def _module_sites(module: Module, ctx: ModuleContext, modules: set[str], known: set[str], *,
+                  for_check: bool, vm_only: bool):
+    """Для каждого обращения оставляем виды, где имя обозначает общий модуль."""
     sites = {}
-    visible = set()
+    visible = {}
     kinds = (MethodCall, VarRef, ForEachStmt)
     modes = {}
     for n, conds, caller in call_sites(module, kinds):
@@ -202,13 +201,26 @@ def _module_sites(module: Module, ctx: ModuleContext | None, modules: set[str], 
         key = (n.var if isinstance(n, ForEachStmt) else n.name).lower()
         if key not in modules:
             continue
-        if ctx is None or not ctx.complete or key not in known:
-            visible.add(id(n))
-            continue
         if id(caller) not in modes:
-            modes[id(caller)] = method_modes(module, caller, ctx, ctx.directives_split, for_checks=False)
-        if any(key in ctx.names.get(k, ()) and site_active(conds, s) for k, s in modes[id(caller)]):
-            visible.add(id(n))
+            views = method_modes(module, caller, ctx, ctx.directives_split, for_checks=False)
+            if not for_check:
+                # ВМ исполняет и клиентские методы с символами внешнего соединения.
+                if not any(k == "X" for k, _ in views):
+                    views.append(("X", VM_SYMBOLS))
+                if not vm_only:
+                    views.append(("", OSCRIPT_SYMBOLS))
+            modes[id(caller)] = [(k, s, method_shadow(caller, s) if caller else set()) for k, s in views]
+        bindings = {k: key not in shadow for k, s, shadow in modes[id(caller)] if site_active(conds, s)}
+        if not for_check:
+            # Ветви, недоступные обоим движкам, всё равно проверяем по их видам 1С.
+            if "X" in bindings and "" in bindings and bindings["X"] != bindings[""]:
+                raise CompileError(f"{key}: в эмуляторе и OneScript имя по-разному перекрывает общий модуль",
+                                   n.line, n.col)
+            bindings = {k: bindings[k] for k in ("X", "") if k in bindings} or bindings
+        active = {k for k, bound in bindings.items() if bound
+                  and (not ctx.complete or key not in known or key in ctx.names.get(k, ()))}
+        if active:
+            visible[id(n)] = active
     return sites, visible
 
 
@@ -276,7 +288,8 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
             # transform может заменить вызов вместе с его аргументами. Привязка — по месту до преобразования.
             bound = {(c.node.line, c.node.col): c for c in resolve_calls(parsed[name], ctx, for_checks=False)
                      if c.own}
-            sites, visible = _module_sites(parsed[name], ctx, modules, known)
+            sites, visible = _module_sites(parsed[name], ctx or default, modules, known,
+                                           for_check=for_check, vm_only=vm_only)
         except CompileError as e:
             raise LinkError(name, e.message, e.line, e.col) from None
         except RecursionError:
@@ -287,33 +300,29 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
             if ctx is not None and not views and not method_modes(parsed[name], m, ctx, ctx.directives_split,
                                                                   for_checks=False):
                 continue
-            shadow = ({p.name.lower() for p in m.params}
-                      | declared_names(m.body)) & modules
+            # Запись в общий модуль без своей Перем в 1С падает при выполнении.
             clash = set()
             for stmt in walk(m.body):
                 if isinstance(stmt, ASSIGNMENTS) and id(stmt.target) in visible:
                     clash.add(stmt.target.name.lower())
                 if isinstance(stmt, ForEachStmt) and id(stmt) in visible:
                     clash.add(stmt.var.lower())
-            clash -= shadow
             if clash:
                 raise LinkError(name, f"{m.name}: переменная {min(clash)} названа как общий модуль — в 1С присваивание ей "
                                       f"падает при выполнении («Поле объекта недоступно для записи»), переименуйте",
                                 m.line, m.col)
-            calls_modules = modules - shadow
             # По месту, как sites: transform снизу вверх копирует MethodCall вместе с изменённым аргументом.
             stmt_calls = {(n.expr.line, n.expr.col, n.expr.method.lower()) for n in walk(m)
                           if isinstance(n, ExprStmt) and isinstance(n.expr, MethodCall)}
 
             def relink(node: Node, bound=bound, name=name, sites=sites, stmt_calls=stmt_calls,
-                       calls_modules=calls_modules, visible=visible, views=views, caller=caller) -> Node:
+                       visible=visible, views=views, caller=caller) -> Node:
                 if isinstance(node, FuncCall) and (call := bound.get((node.line, node.col))):
                     return replace(node, name=f"{name}{SEPARATOR}{call.own[0].name}", platform_name=call.platform_name)
-                if isinstance(node, MethodCall) and isinstance(node.obj, VarRef) \
-                        and node.obj.name.lower() in calls_modules and id(node.obj) in visible:
+                if isinstance(node, MethodCall) and isinstance(node.obj, VarRef) and id(node.obj) in visible:
                     # Этот узел — получатель вызова, даже если его не удалось
                     # связать с экспортом. Ниже запрещаем только модуль как значение.
-                    visible.discard(id(node.obj))
+                    active = visible.pop(id(node.obj))
                     target = _key(names, node.obj.name)
                     # варианты метода из веток #Если: экспортный может быть не в каждой (Экспорт — у варианта); в счёт —
                     # те, с которыми вызов может оказаться в одном виде компиляции
@@ -321,7 +330,8 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                     every = variants[target.lower()].get(node.method.lower(), [])
                     if for_check:
                         dest = contexts.get(target, default)
-                        exported, absent = _checked_exports(views, conds, caller, target, dest, every)
+                        module_views = {k for k, _ in views if k in active}
+                        exported, absent = _checked_exports(module_views, caller, target, dest, every)
                         what = f"нет среди экспортных ({absent})" if absent else ""
                     else:
                         found = [v for v in every if coexists(conds, v)]
@@ -355,7 +365,8 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                         raise LinkError(name, f"вызов {target}.{node.method}: в эмуляторе и в OneScript — разные варианты "
                                               f"метода, экспортный и нет; склеенный модуль так не выразить",
                                         node.line, node.col)
-                    if missing or (for_check and contexts):
+                    partial = for_check and any(k not in active and site_active(conds, s) for k, s in views)
+                    if missing or partial or (for_check and contexts):
                         # После склейки виды исходных модулей теряются. Проверяем каждый доступный экспорт
                         # здесь, пока известны обе стороны вызова, а также перед подменой отсутствующего метода.
                         statement = (node.line, node.col, node.method.lower()) in stmt_calls
@@ -364,10 +375,9 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
                                                       qualified=f"{target}.{node.method}")
                             if error:
                                 raise LinkError(name, error, node.line, node.col)
-                    if missing:
+                    if missing or partial:
                         if for_check:
-                            # Вызов уже проверен при склейке. Сохраняем имя модуля
-                            # и аргументы, не подставляя фиктивное значение получателя.
+                            # В части видов получателем может быть локальная переменная.
                             return node
                         return _at(MethodCall(_at(FuncCall("ИнформацияОбОшибке", []), node), node.method, node.args),
                                    node)
@@ -387,7 +397,7 @@ def link(sources: dict[str, str], for_check: bool = False, *, vm_only: bool = Fa
             except RecursionError:
                 raise LinkError(name, too_deep().message, m.line, m.col) from None
             for n in walk(body):
-                if isinstance(n, VarRef) and n.name.lower() in calls_modules and id(n) in visible:
+                if isinstance(n, VarRef) and id(n) in visible:
                     raise LinkError(name, f"общий модуль {n.name} значением (присвоить, передать, свойство) 1С принимает, "
                                           f"а эмулятор и анализатор — нет: вызывайте его методы напрямую", n.line, n.col)
             methods.append(shifted)
@@ -476,11 +486,11 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
 
     linked = link(sources, for_check=True, context_for=context_for, parse_source=parsed)
     # общие модули каталога — тоже имена глобального контекста: Модуль.Метод() — не имя платформы не из контекста
-    names = frozenset(extern) | frozenset(sources)
     new_modules = frozenset(n for n in sources if contexts is not None
                             and not (contexts.get(n) and contexts[n].found_in_dump))
     linked_modules = frozenset(n.lower() for n in sources)
-    bsl_extern = linked_modules | frozenset(n.lower() for n in extern)
+    linked_names = linked_modules | frozenset(n.lower() for n in extern)
+    bsl_modules = {name for name in sources if originals is not None and originals[name][0].suffix.lower() == ".bsl"}
     config_extern = frozenset(extern) | new_modules
     platform: list[ModuleDiagnostic] = []
     for name in sources:
@@ -488,16 +498,16 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
         try:
             form = config.directives_split if config else False
             prepared = prepare(linked.sources[name], config, extern=config_extern, form=form)
-            if originals is not None and originals[name][0].suffix.lower() == ".bsl":
+            if name in bsl_modules:
                 from .bslcheck import check
 
                 # Для BSL сохраняем исходные ветви препроцессора и позиции запроса.
                 found = check(sources[name], originals[name][0], config=config, queries=queries,
-                              query_style=query_style, extern=bsl_extern)
+                              query_style=query_style, extern=linked_names)
             else:
                 t = BSLTranspiler(context=config, form=form)
                 bsl = t.transpile(prepared)
-                found = platform_rules(prepared, sources[name], context, (t, bsl), names)
+                found = platform_rules(prepared, sources[name], context, (t, bsl), linked_names)
                 if queries or query_style:
                     from .lint import query_warnings
                     found.extend(query_warnings(prepared, query_style))
@@ -507,7 +517,7 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
                 # Для известных модулей видимость задаёт выгрузка. Сигнатуры модулей каталога берутся из его файлов.
                 errors = config_errors(prepared.module, config, config_extern)
                 found = merge_platform_diagnostics(errors, found)
-                if config.complete:
+                if config.complete and name not in bsl_modules:
                     found.extend(configuration_warnings(prepared.module, config, config_extern, linked_modules))
         except CompileError as e:
             raise LinkError(name, e.message, e.line, e.col) from None
@@ -517,10 +527,13 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
         # Без описателя каталог содержит общие модули. По директивам склейки форму не определяем.
         # Даже с неполными описателями каждый исходник прошёл prepare в своих видах, а квалифицированные вызовы проверил link.
         # Повторный compile_checks без описателей проверил бы серверный вызов и по клиентским заголовкам.
-        module = Prepared(lower(linked.module), form=False) if contexts else linked.module
-        split = limited.directives_split if limited else False
-        diags = lint(module, info=info, extern=names, form=split, context=limited,
-                     audit=audit, performance=performance, linked_contexts=contexts)
+        if contexts:
+            module = Prepared(lower(linked.module), extern=linked_names, form=False)
+        else:
+            module = prepare(linked.module, limited, extern=linked_names, form=limited.directives_split if limited else False)
+        # Сигнатуры и тела BSL нужны для проверки вызывающего кода 1C++.
+        diags = [] if len(bsl_modules) == len(sources) else lint(
+            module, info=info, audit=audit, performance=performance, linked_contexts=contexts)
     except CompileError as e:
         raise link_error(linked, e) from None
     out = [ModuleDiagnostic(w.module, w.line, w.col, w.code, w.message) for w in linked.warnings] + platform
@@ -529,6 +542,8 @@ def check_modules(sources: dict[str, str], info: bool = False, extern=frozenset(
             # Вызовы проверены до склейки. При частичной видимости имя меняется лишь у части вариантов.
             continue
         module, line = linked.origin(d.line)
+        if module in bsl_modules:
+            continue  # Локальные замечания BSL уже дал bslcheck по исходному тексту.
         if d.code == "W100" and contexts and module in contexts and contexts[module].complete:
             continue  # имена модуля знает описатель: чтение неизвестного имени — E100
         out.append(ModuleDiagnostic(module, line, d.col, d.code, d.message))

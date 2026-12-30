@@ -17,6 +17,21 @@ from .preproc import BSL_DIRECTIVES, evaluate, parse_bsl_directive
 PreprocLine = tuple[int, str, int, int]  # индекс следующего токена, текст, строка и колонка
 
 
+@dataclass(slots=True)
+class DeclarationOrder:
+    """Виды, в которых в текущем модуле или методе уже началась следующая секция."""
+
+    statements: set[str] = field(default_factory=set)
+    methods: set[str] = field(default_factory=set)
+
+    def variable_allowed(self, modes: str) -> bool:
+        return self.methods.isdisjoint(modes) and self.statements.isdisjoint(modes)
+
+    def start_method(self, modes: str) -> bool:
+        self.methods.update(modes)
+        return self.statements.isdisjoint(modes)
+
+
 def _directive_word(text: str) -> str:
     match = DIRECTIVE_WORD.match(text)
     return match.group(1).lower() if match else ""

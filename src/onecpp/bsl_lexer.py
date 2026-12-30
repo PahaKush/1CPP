@@ -147,7 +147,16 @@ def scan_string(text: str, pos: int, *, decode: bool = False) -> StringScan:
 def annotation_span(text: str, end: int) -> tuple[int, int | None]:
     """Между именем аннотации и скобкой допустим отступ."""
     start = _INDENT.match(text, end).end()
-    return annotation_end(text, start) if text.startswith("(", start) else (end, None)
+    if text.startswith("(", start):
+        return annotation_end(text, start)
+    # Даже без скобок оставляем ошибочный символ в токене для разбора проекций.
+    if end < len(text) and text[end] in WORD_BLANKS:
+        end += 1
+    return end, None
+
+
+def annotation_blank_error(text: str) -> str | None:
+    return word_blank_error(text, WORD.match(text, 1).end())
 
 
 _ANNOTATION_LINE = re.compile(

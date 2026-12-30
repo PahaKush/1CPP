@@ -170,6 +170,8 @@ class _Parser(bsl.Parser):
 
 
 class _ModuleParser(_Parser):
+    check_declaration_order = True
+
     def statement(self):
         t = self.cur()
         if t.kind == "label" or t.kw == "goto":
@@ -204,7 +206,7 @@ def _variable(node, *, local=False):
     check_var_list(node.names, node.name_positions, bsl.BslError)
     if local and any(export for _, export in node.names):
         raise bsl.BslError("Экспорт допустим только у переменных модуля", node.line)
-    return ast.VarDecl(node.names, name_positions=node.name_positions, line=node.line, col=node.name_positions[0][1])
+    return ast.VarDecl(node.names, name_positions=node.name_positions, line=node.line, col=node.col)
 
 
 def _method(node):
@@ -214,7 +216,7 @@ def _method(node):
             raise bsl.BslError(f"Параметр {p.name} объявлен дважды", *p.name_position)
         seen.add(p.name.lower())
         default = _expr(p.default) if p.default is not None else None
-        params.append(ast.Param(p.name, p.by_val, default, line=p.line, col=p.name_position[1],
+        params.append(ast.Param(p.name, p.by_val, default, line=p.name_position[0], col=p.name_position[1],
                                 name_position=p.name_position))
     body = []
     for s, target in _Directives(module=True).items(node.body, body):
@@ -235,11 +237,7 @@ def parse_module(text: str) -> ast.Module:
             if not isinstance(node, (bsl.MethodDecl, bsl.Var)):
                 target.append(_stmt(node))
                 continue
-            if module.body or target:
-                raise bsl.BslError("Объявления должны предшествовать телу модуля", node.line)
             if isinstance(node, bsl.Var):
-                if module.methods:
-                    raise bsl.BslError("Перем модуля должна предшествовать методам", node.line)
                 decl = _variable(node)
                 module.variables.append(decl)
             else:
@@ -285,45 +283,45 @@ def parse_fragment(text: str, *, execute: bool) -> ast.Module:
 
 def _args(args: list[bsl.Node]) -> list[ast.Node]:
     # Пропуск передаёт умолчание вызываемого метода. Явное Неопределено передаёт значение.
-    return [ast.SkippedArg(line=a.line) if isinstance(a, bsl.Skip) else _expr(a) for a in args]
+    return [ast.SkippedArg(line=a.line, col=a.col) if isinstance(a, bsl.Skip) else _expr(a) for a in args]
 
 
 def _expr(node: bsl.Node) -> ast.Node:
-    line = node.line
+    line, col = node.name_position if isinstance(node, (bsl.Call, bsl.Method, bsl.Prop)) else (node.line, node.col)
     match node:
         case bsl.Name(name):
-            return ast.VarRef(name, line=line, col=node.col)
+            return ast.VarRef(name, line=line, col=col)
         case bsl.Lit("num", text):
-            return ast.NumberLit(text.removesuffix("."), line=line)
+            return ast.NumberLit(text.removesuffix("."), line=line, col=col)
         case bsl.Lit("str", text):
-            return ast.StringLit(text, line=line)
+            return ast.StringLit(text, line=line, col=col)
         case bsl.Lit("date", text):
-            return ast.DateLit(text, date_value(text, line, 0), line=line)
+            return ast.DateLit(text, date_value(text, line, col), line=line, col=col)
         case bsl.Lit("true" | "false", _):
-            return ast.BoolLit(node.kind == "true", line=line)
+            return ast.BoolLit(node.kind == "true", line=line, col=col)
         case bsl.Lit("undef", _):
-            return ast.UndefLit(line=line)
+            return ast.UndefLit(line=line, col=col)
         case bsl.Lit("null", _):
-            return ast.NullLit(line=line)
+            return ast.NullLit(line=line, col=col)
         case bsl.Un(op, operand):
-            return ast.UnaryOp("!" if op == "Не" else op, _expr(operand), line=line)
+            return ast.UnaryOp("!" if op == "Не" else op, _expr(operand), line=line, col=col)
         case bsl.Bin(op, left, right):
             return ast.BinOp(_expr(left), _BINARY.get(op, op), _expr(right), line=line)
         case bsl.Tern(cond, then, other):
-            return ast.Ternary(_expr(cond), _expr(then), _expr(other), line=line)
+            return ast.Ternary(_expr(cond), _expr(then), _expr(other), line=line, col=col)
         case bsl.Await(operand):
-            return ast.AwaitExpr(_expr(operand), line=line)
+            return ast.AwaitExpr(_expr(operand), line=line, col=col)
         case bsl.New(None, args):
-            return ast.NewDynamic(_args(args), line=line)
+            return ast.NewDynamic(_args(args), line=line, col=col)
         case bsl.New(name, args):
-            return ast.NewObj(name, _args(args or []), line=line, col=node.name_position[1],
+            return ast.NewObj(name, _args(args or []), line=line, col=col,
                               name_position=node.name_position)
         case bsl.Call(name, args):
-            return ast.FuncCall(name, _args(args), line=line, col=node.name_position[1])
+            return ast.FuncCall(name, _args(args), line=line, col=col)
         case bsl.Method(obj, name, args):
-            return ast.MethodCall(_expr(obj), name, _args(args), line=line, col=node.name_position[1])
+            return ast.MethodCall(_expr(obj), name, _args(args), line=line, col=col)
         case bsl.Prop(obj, name):
-            return ast.PropAccess(_expr(obj), name, line=line, col=node.name_position[1])
+            return ast.PropAccess(_expr(obj), name, line=line, col=col)
         case bsl.Index(obj, index):
             return ast.IndexAccess(_expr(obj), _expr(index), line=line)
         case _:

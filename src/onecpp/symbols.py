@@ -20,11 +20,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .ast_utils import walk
-from .nodes import ASSIGNMENTS, ForEachStmt, Node, Param, VarDecl, VarRef
+from .nodes import ASSIGNMENTS, ForEachStmt, Node, Param, PreprocIf, RegionMark, VarDecl, VarRef
 
 
-def declared_names(body: list) -> set[str]:
-    return {n.lower() for d in body if isinstance(d, VarDecl) for n, _ in d.names}
+def active_statements(body, symbols):
+    """Один уровень операторов после выбора ветвей препроцессора."""
+    for node in body:
+        if isinstance(node, PreprocIf):
+            yield from active_statements(node.active_body(symbols), symbols)
+        elif not isinstance(node, RegionMark):
+            yield node
+
+
+def declared_names(body: list, symbols=None) -> set[str]:
+    """Локальные Перем выбранного вида. Без вида учитываем безусловные объявления."""
+    items = body if symbols is None else active_statements(body, symbols)
+    return {n.lower() for d in items if isinstance(d, VarDecl) for n, _ in d.names}
+
+
+def method_shadow(method, symbols=None) -> set[str]:
+    return {p.name.lower() for p in method.params} | declared_names(method.body, symbols)
 
 
 def local_names(stmts: list[Node], module_vars=frozenset()) -> set[str]:
@@ -84,10 +99,11 @@ class Symbols:
         return (a in self.params or b in self.params) and self.may_alias(a) and self.may_alias(b)
 
 
-def scope_symbols(body: list, params: list[Param] | tuple = (), module_vars=frozenset(), outer=frozenset()) -> Symbols:
+def scope_symbols(body: list, params: list[Param] | tuple = (), module_vars=frozenset(), outer=frozenset(), *,
+                  symbols=None) -> Symbols:
     """Таблица области: body — её операторы, params — параметры метода (у тела модуля — нет), module_vars — Перем модуля,
     которые она видит, outer — записываемые имена снаружи модуля."""
-    declared = frozenset(declared_names(body))
+    declared = frozenset(declared_names(body, symbols))
     module_vars = frozenset(n.lower() for n in module_vars)
     outer = frozenset(n.lower() for n in outer)
     return Symbols({p.name.lower(): p for p in params}, declared, module_vars, outer)

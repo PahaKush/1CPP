@@ -358,14 +358,17 @@ class VM:
 
     # ---------- исключения ----------
 
-    def handle(self, err: rt.OneCError | rt.EmulatorLimit | ArithmeticError | MemoryError) -> int:
+    def handle(self, err: rt.OneCError | rt.EmulatorLimit | ArithmeticError | MemoryError,
+               position: tuple[int, int] | None = None) -> int:
         """Привязать ошибку к текущей инструкции. Только ошибку 1С передать в Попытка."""
         if isinstance(err, ArithmeticError):
             err = rt.EmulatorLimit(f"число вне пределов эмулятора ({type(err).__name__})")
         elif isinstance(err, MemoryError):
             err = rt.EmulatorLimit("эмулятору не хватило памяти")
         if not err.line and self.frames:
-            err.line, err.col = self.frames[-1].line, self.frames[-1].col
+            frame = self.frames[-1]
+            # В динамическом тексте сохраняем место вызова в исходном модуле.
+            err.line, err.col = position if position and frame.expression is None else (frame.line, frame.col)
         if isinstance(err, rt.EmulatorLimit):
             raise err from None
         boundary = self.handlers[-1].frames if self.handlers else 0
@@ -514,7 +517,7 @@ class VM:
             try:
                 pc = self.step(ins.op, ins.arg, pc)
             except _EXECUTION_ERRORS as err:
-                pc = self.handle(err)
+                pc = self.handle(err, ins.position)
             except VMError as err:
                 line = self.frames[-1].line if self.frames else 0
                 raise VMError(f"{err} (строка {line}, адрес {pc - 1})" if line else f"{err} (адрес {pc - 1})") from None

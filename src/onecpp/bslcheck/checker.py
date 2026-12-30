@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections import defaultdict
 from collections.abc import Container
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -18,16 +19,16 @@ from ..bsl_lexer import (
     ASYNC_WORDS,
     END_METHOD,
     METHOD_WORDS,
-    WORD,
     WORD_BLANKS,
     Tok,
+    annotation_blank_error,
     closed_date,
     number_touches_name,
     tokenize_normalized,
     unclosed_annotation,
     word_blank_error,
 )
-from ..bsl_views import PreprocLine, branch_next, mark_module, possible_views, project_views
+from ..bsl_views import DeclarationOrder, PreprocLine, branch_next, mark_module, possible_views, project_views
 from ..configuration import dump_module_kind, family_functions
 from ..context import (
     ALL_MODES,
@@ -458,7 +459,17 @@ def _brackets(toks: list[Tok], pre_at: dict[int, list[str]]) -> tuple[dict[int, 
 class _LocalMethod:
     modes: str
     shared: str
-    signature: tuple[str, int, int, bool]
+    signature: tuple[str, int, int, bool] | None
+
+    def register(self, table, key):
+        # При дубле имя по-прежнему занимает свои виды, выбирать сигнатуру нельзя.
+        previous = table.get(key)
+        if previous is None:
+            table[key] = self
+        else:
+            modes = "".join(dict.fromkeys(previous.modes + self.modes))
+            shared = "".join(dict.fromkeys(previous.shared + self.shared))
+            table[key] = _LocalMethod(modes, shared, None)
 
     def uncovered(self, current: str, without_context: Container[str]) -> str:
         """Виды вызова, где остаётся поиск в глобальном контексте."""
@@ -484,9 +495,9 @@ class _TokenFacts:
     new_close: set[int] = field(default_factory=set)
     parenthesized_targets: set[int] = field(default_factory=set)
     invalid_targets: set[int] = field(default_factory=set)
-    # None — своё имя, но однозначной сигнатуры нет.
+    # None — неопределённое условие или неоднозначный локальный заголовок вне формы и команды.
     methods: dict[str, _LocalMethod | None] = field(default_factory=dict)
-    remote: dict[tuple[str, str], _LocalMethod | None] = field(default_factory=dict)
+    remote: dict[tuple[str, str], _LocalMethod] = field(default_factory=dict)
     module_vars: dict[str, tuple[set[str], set[str]]] = field(default_factory=dict)
     conflicts: set[int] = field(default_factory=set)
     without_module_vars: dict[int, set[str]] = field(default_factory=dict)
@@ -500,13 +511,14 @@ class _TokenFacts:
 
     def declare_method(self, name, signature, kind, body_views, sides):
         shared = "".join(k for k in body_views if sides[k] in NO_CONTEXT_DIRECTIVES)
-        local = _LocalMethod(body_views, shared, signature) if signature else None
-        self.methods[name] = None if name in self.methods else local
+        local = _LocalMethod(body_views, shared, signature)
         if kind.directives:
+            local.register(self.methods, name)
             for server in remote_clients(kind.command):
                 if server in body_views and server_header_visible(sides[server], command=kind.command):
-                    key = (server, name)
-                    self.remote[key] = None if key in self.remote else local
+                    local.register(self.remote, (server, name))
+        else:
+            self.methods[name] = None if name in self.methods or not signature else local
 
     def visible_signatures(self, name, i, current, command):
         """Для каждого вида сначала ищем свой метод, затем серверный. Остаток проверит платформа."""
@@ -517,7 +529,8 @@ class _TokenFacts:
         if local is not None:
             uncovered = local.uncovered(current, shared)
             if uncovered != current:
-                signatures.append(local.signature)
+                if local.signature is not None:
+                    signatures.append(local.signature)
                 current = uncovered
         if current and self.remote and method not in self.with_both_sides:
             for server, (clients, no_context) in remote_clients(command).items():
@@ -527,7 +540,7 @@ class _TokenFacts:
                 allowed = no_context if server in remote.shared else ""
                 uncovered = "".join(k for k in current if k not in (allowed if k in shared else clients))
                 if uncovered != current:
-                    if remote.signature not in signatures:
+                    if remote.signature is not None and remote.signature not in signatures:
                         signatures.append(remote.signature)
                     current = uncovered
         return signatures, current
@@ -553,8 +566,7 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
     parens: dict[int, str] = {}
     # B011, B015: где компилируются операторы метода и методы модуля (маска препроцессора — ветки #Если
     # альтернативы: Перем под #Иначе после оператора под #Если не стоит в 1С после него)
-    body_pm: dict[int, set[str]] = {}
-    methods_pm: set[str] = set()
+    order = defaultdict(DeclarationOrder)
 
     def nx_text(k: int) -> str:
         return toks[k + 1].text if k + 1 < n else ""
@@ -637,7 +649,7 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
             no_context_var = is_module_var and any(pending_directives.get(k) in NO_CONTEXT_DIRECTIVES
                                                    for k in placement_views or ())
             _placement(t, i, in_method, placement_views, kind, no_context_var, nx_text(i).lower(),
-                       body_pm, methods_pm, facts.misplaced_var, facts.only_methods, facts.late_methods)
+                       order[in_method], facts.misplaced_var, facts.only_methods, facts.late_methods)
 
         if t.kind == "directive":
             word = directive_name(t.text)
@@ -712,6 +724,8 @@ def _collect_facts(toks, kind, module_views, views, certain, pre_at, reports) ->
                     facts.method_of[j] = in_method
                 for j, modes in header.params.items():
                     facts.name_pos[j] = True
+                    if j + 1 < header.end and toks[j + 1].text == "=":
+                        facts.assign_eq.add(j + 1)
                     declare(in_method, toks[j].low, j)
                     facts.declaration_modes[j] = modes
                 i = header.end
@@ -881,7 +895,7 @@ def _annotation_issues(t: Tok) -> list[Diagnostic]:
 
 
 def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, certain, pre_at, reports, *,
-                  services, remote=None) -> tuple[list[Diagnostic], dict[tuple[str, str], _LocalMethod | None]]:
+                  services, remote=None) -> tuple[list[Diagnostic], dict[tuple[str, str], _LocalMethod]]:
     n = len(toks)
     facts = _collect_facts(toks, kind, module_views, views, certain, pre_at, reports)
     if remote is not None:
@@ -929,9 +943,10 @@ def _check_tokens(toks, kind, extern, norm, line_starts, module_views, views, ce
                 j -= 1
         if t.kind == "other" and t.text in ("\u200b", "\ufeff"):
             add(t, "B016", f"Символ U+{ord(t.text):04X} в коде BSL не является пробелом")
-        if line_starts is not None and t.kind in ("ident", "number", "label", "directive"):
-            size = WORD.match(t.text, 1).end() if t.kind == "directive" else len(t.text)
-            if message := word_blank_error(norm, line_starts[t.line - 1] + t.col - 1 + size):
+        if t.kind == "directive" and (message := annotation_blank_error(t.text)):
+            add(t, "B016", message)
+        elif line_starts is not None and t.kind in ("ident", "number", "label"):
+            if message := word_blank_error(norm, line_starts[t.line - 1] + t.col - 1 + len(t.text)):
                 add(t, "B016", message)
         if t.kind == "date" and not closed_date(t.text):
             add(t, "B014", f"литерал даты {t.text} не закрыт — 1С: «Пропущен символ ''' (одинарная кавычка)»; "

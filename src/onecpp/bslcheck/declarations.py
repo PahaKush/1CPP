@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ..bsl_lexer import ASYNC_WORDS, END_METHOD, METHOD_WORDS, Tok
-from ..bsl_views import uniform_views
+from ..bsl_views import DeclarationOrder, uniform_views
 from ..context import ModuleKind
 from ..errors import raise_arity_error
 from ..signatures import COLLECTION_CONSTRUCTORS
@@ -69,33 +69,31 @@ def _var_names(toks: list[Tok], views: list[str], start: int, conditional: bool)
 
 
 def _placement(t: Tok, i: int, in_method: int, pm: str | None, kind: ModuleKind, no_context_var: bool, nx: str,
-               body_pm: dict[int, set[str]], methods_pm: set[str], misplaced_var: list[int],
+               order: DeclarationOrder, misplaced_var: list[int],
                only_methods: list[tuple[int, str]], late_methods: list[int]) -> None:
     if pm == "":
         return
     if in_method >= 0:
         if t.low in VAR_WORDS:
-            if pm is not None and set(pm) & body_pm.get(in_method, set()):
+            if pm is not None and not order.variable_allowed(pm):
                 misplaced_var.append(i)
         elif t.low not in BLOCK_END and pm is not None:
-            body_pm.setdefault(in_method, set()).update(pm)
+            order.statements.update(pm)
     elif t.low in METHOD_WORDS or t.low in ASYNC_WORDS and nx in METHOD_WORDS:
-        if pm is not None:
-            if t.low in METHOD_WORDS and set(pm) & body_pm.get(-1, set()):
-                late_methods.append(i)
-            methods_pm.update(pm)
+        if pm is not None and not order.start_method(pm) and t.low in METHOD_WORDS:
+            late_methods.append(i)
     elif t.low in VAR_WORDS:
         if kind.command and no_context_var:
             return
         if kind.methods_only or kind.directives and no_context_var:
             only_methods.append((i, ONLY_METHODS))
-        elif pm is not None and set(pm) & (methods_pm | body_pm.get(-1, set())):
+        elif pm is not None and not order.variable_allowed(pm):
             misplaced_var.append(i)
     elif t.low not in BLOCK_END:
         if kind.methods_only:
             only_methods.append((i, "Обнаружено логическое завершение исходного текста модуля"))
         elif pm is not None:
-            body_pm.setdefault(-1, set()).update(pm)
+            order.statements.update(pm)
 
 
 def _declaration_modes(base: str | None, pm: str | None) -> str | None:

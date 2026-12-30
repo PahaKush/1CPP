@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .preproc import branches_only
+from .preproc import active_body, branches_only
 
 
 @dataclass
@@ -206,6 +206,9 @@ class PreprocIf(Node):
 
     branches: list[tuple[object, list[Node]]]
     else_body: list[Node] | None
+
+    def active_body(self, symbols) -> list[Node]:
+        return active_body(self.branches, self.else_body, symbols)
 
 
 @dataclass

@@ -72,7 +72,6 @@ from .platform_data import (
 )
 from .preproc import (
     CONTEXTS,
-    active_body,
     exclusive,
     exhaustive,
     guard_active,
@@ -81,7 +80,7 @@ from .preproc import (
 )
 from .runtime import DATE_ARITIES, GLOBAL_PROCEDURES, builtin_arity, builtin_rejects_skip
 from .signatures import COLLECTION_CONSTRUCTORS
-from .symbols import declared_names
+from .symbols import active_statements, method_shadow
 from .symbols import local_names as local_names
 
 
@@ -134,15 +133,6 @@ def method_call_error(method: FuncDecl, count: int, *, statement: bool, qualifie
             return f"Обращение к процедуре {qualified} как к функции"
         return f"Процедура {method.name} не может быть вызвана как функция"
     return _arity_error(qualified or method.name, count, required_args(method), len(method.params))
-
-
-def active_statements(body, symbols):
-    """Один уровень операторов после выбора ветвей препроцессора."""
-    for node in body:
-        if isinstance(node, PreprocIf):
-            yield from active_statements(active_body(node.branches, node.else_body, symbols), symbols)
-        elif not isinstance(node, RegionMark):
-            yield node
 
 
 def check_methods_only(module: Module, context: ModuleContext | None = None) -> None:
@@ -461,13 +451,13 @@ def external_name_hint(context: ModuleContext | None) -> str:
 
 
 def undeclared_reads(module: Module, context: ModuleContext | None = None, *,
-                     extern=frozenset(), form: bool | None = None) -> list[str]:
+                     extern=frozenset(), form: bool | None = None, execution_view=None) -> list[str]:
     """Чтение переменной раньше первого присваивания по тексту — предупреждение W100, Х = Х + 1 без Х выше — W323.
 
     W100 в 1С — ошибка компиляции «Переменная не определена», но имя может оказаться именем конфигурации (общий
     модуль, реквизит), которого компилятор не знает, поэтому без конфигурации (--config) это предупреждение.
     """
-    undefined, own = read_analysis(module, extern, context, form)
+    undefined, own = read_analysis(module, extern, context, form, execution_view=execution_view)
     # С полной конфигурацией неизвестное имя проверяет E100. Самочтение остаётся W323.
     found = [] if context is not None and context.complete else [(u.node, "W100", W100_TEXT) for u in undefined]
     found.extend((n, "W323", W323_TEXT + external_name_hint(context)) for n in own)
@@ -566,7 +556,7 @@ def first_reads(stmts: list[Node], declared: set[str], *, platform: bool = True,
             declared.add(node.target.name.lower())
             return
         if isinstance(node, PreprocIf) and symbols is not None:
-            visit(active_body(node.branches, node.else_body, symbols))
+            visit(node.active_body(symbols))
             return
         if isinstance(node, PreprocIf):
             # 1С компилирует только активную ветку: присваивание в #Если ТонкийКлиент не объявляет имя для
@@ -600,7 +590,7 @@ def first_reads(stmts: list[Node], declared: set[str], *, platform: bool = True,
     return found
 
 
-def _visible_var(v: VarDecl, m: FuncDecl | None, symbols: frozenset[str], form: bool) -> bool:
+def visible_var(v: VarDecl, m: FuncDecl | None, symbols: frozenset[str], form: bool) -> bool:
     if v.preproc and not guard_active(v.preproc, symbols):
         return False
     if not form:
@@ -610,7 +600,7 @@ def _visible_var(v: VarDecl, m: FuncDecl | None, symbols: frozenset[str], form: 
 
 
 def sees_var(v: VarDecl, m: FuncDecl | None, form: bool) -> bool:
-    return any(_visible_var(v, m, symbols, form) for _, symbols in method_modes(None, m, None, form))
+    return any(visible_var(v, m, symbols, form) for _, symbols in method_modes(None, m, None, form))
 
 
 def module_vars_of(module: Module, m: FuncDecl | None, every: bool = False,
@@ -687,7 +677,7 @@ def method_modes(module: Module | None, m: FuncDecl | None, context: ModuleConte
 def visible_declarations(module: Module, m: FuncDecl | None, symbols: frozenset[str], form: bool):
     """Объявления Перем для одного вида компиляции метода либо тела модуля."""
     for d in module.variables:
-        if _visible_var(d, m, symbols, form):
+        if visible_var(d, m, symbols, form):
             yield d
 
 
@@ -739,7 +729,8 @@ def check_loop_steps(module: Module, extern, context: ModuleContext | None, form
 
 
 def read_analysis(module: Module, extern=frozenset(), context: ModuleContext | None = None,
-                  form: bool | None = None, *, context_of=None) -> tuple[list[UndefinedRead], list[VarRef]]:
+                  form: bool | None = None, *, context_of=None,
+                  execution_view: tuple[str, frozenset[str]] | None = None) -> tuple[list[UndefinedRead], list[VarRef]]:
     """Чтения до присваивания по тексту (по одному на имя в методе или теле модуля) с видами компиляции, где имя не
     определено, и чтения Х в правой части первого присваивания (Х = Х + 1 — 1С компилирует, значение Неопределено).
     extern — имена конфигурации, которых нет среди проверяемых модулей (onecpp check --extern), context — модуль в
@@ -758,7 +749,7 @@ def read_analysis(module: Module, extern=frozenset(), context: ModuleContext | N
         body = m.body if m is not None else module.body
         owner = context_of(m) if context_of else context
         split = owner.directives_split if context_of and owner else form
-        kinds = method_modes(module, m, owner, split)
+        kinds = [execution_view] if execution_view is not None else method_modes(module, m, owner, split)
         if not kinds:
             continue
         every = owner is not None and owner.complete
@@ -967,12 +958,11 @@ def analyze(module: Module, context: ModuleContext | None = None, extern=frozens
     return undeclared_reads(module, context, extern=extern)
 
 
-def method_scopes(module: Module):
+def method_scopes(module: Module, *, symbols=None):
     """(метод или None для тела модуля, операторы, имена, перекрывающие Перем модуля)."""
     for m in module.methods:
-        shadow = {p.name.lower() for p in m.params}
-        shadow |= declared_names(m.body)
-        yield m, m.body, shadow
+        if symbols is None or guard_active(m.preproc, symbols):
+            yield m, m.body, method_shadow(m, symbols)
     yield None, module.body, set()
 
 
